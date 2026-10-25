@@ -1,3 +1,14 @@
+import { runJobs } from '../src/commands/jobs.ts';
+import { MinionQueue } from '../src/core/minions/queue.ts';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { defaultCloneDir } from '../src/core/sources-ops.ts';
+import { currentRetentionDecision } from '../src/core/retention-policy.ts';
+import { randomUUID } from 'node:crypto';
+import { registerLocalWriter } from '../src/core/persistence/identity.ts';
+import { submissionAuthority } from '../src/core/persistence/authority.ts';
+import { admitWrite, compactWriteReceipts, getWriteRequestById } from '../src/core/persistence/journal.ts';
+import { cancelWriteRequest } from '../src/core/persistence/control.ts';
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { loadRetentionPolicy, withAutomaticRetention } from '../src/core/retention-policy.ts';
@@ -26,4 +37,53 @@ test('synthetic mounted operator policy drives actual engine strict non-default 
   expect((await engine.executeRaw("SELECT id FROM sources WHERE id='fixture-fresh'")).length).toBe(1);
   expect((await engine.executeRaw("SELECT id FROM sources WHERE id='fixture-expired'")).length).toBe(0);
   expect(sweep.held_classes).toContain('recovery-artifacts');
+});
+
+test('synthetic approved receipt history window compacts only expired intent and preserves permanent identity', async () => {
+  await registerLocalWriter(engine, 'cli');
+  const [source] = await engine.executeRaw<{ incarnation: string }>("SELECT incarnation FROM sources WHERE id='default'");
+  const authority = await submissionAuthority({ engine, remote: false, sourceId: 'default', config: { engine: 'pglite' },
+    dryRun: false, logger: { info() {}, warn() {}, error() {} } }, 'put_page', 'default', source.incarnation, 'receipt-fixture');
+  const requestId = randomUUID();
+  const row = await admitWrite(engine, { principal: authority.principal, operation: 'put_page', sourceId: 'default',
+    sourceIncarnation: source.incarnation, slug: 'receipt-fixture', requestId, callerIntent: { content: 'synthetic' },
+    intent: { content: 'synthetic' }, authority });
+  await cancelWriteRequest(engine, authority.principal, requestId);
+  await engine.executeRaw("UPDATE persistence_requests SET completed_at=now()-interval '95 hours' WHERE id=$1::uuid", [row.id]);
+  expect(await compactWriteReceipts(engine, 0)).toBe(0);
+  expect((await getWriteRequestById(engine, row.id))?.intent).not.toBeNull();
+  await engine.executeRaw("UPDATE persistence_requests SET completed_at=now()-interval '97 hours' WHERE id=$1::uuid", [row.id]);
+  expect(await compactWriteReceipts(engine, 0)).toBe(1);
+  expect(await getWriteRequestById(engine, row.id)).toMatchObject({ request_id: requestId, state: 'cancelled', compacted: true, intent: null });
+});
+
+test('approved source/page expiry retains physical clone content when source-content is held', async () => {
+  const source = 'approved-source-clone';
+  const clone = defaultCloneDir(`${source}-github`);
+  mkdirSync(clone, { recursive: true });
+  const file = join(clone, 'raw-source.md'); writeFileSync(file, 'retained native source bytes');
+  await engine.executeRaw(`INSERT INTO sources(id,name,local_path,config,archived,archived_at,archive_expires_at)
+    VALUES($1,$1,$2,$3::text::jsonb,true,now()-interval '97 hours',now()-interval '1 hour')`,
+    [source,clone,JSON.stringify({kind:'github',gh_managed:true})]);
+  expect(currentRetentionDecision('source-content').status).toBe('retention-held');
+  await runRetentionPurge(engine);
+  expect(await engine.executeRaw('SELECT id FROM sources WHERE id=$1', [source])).toHaveLength(0);
+  expect(readFileSync(file, 'utf8')).toBe('retained native source bytes');
+});
+
+test('approved receipt policy cannot be used as a manual job-history purge capability', async () => {
+  await expect(new MinionQueue(engine).prune({ olderThan: new Date() })).rejects.toMatchObject({ code: 'retention_held' });
+  await expect(runJobs(engine, ['prune', '--older-than', '1d'])).rejects.toMatchObject({ code: 'permission_denied' });
+});
+
+test('actual automatic job history expiry respects the approved window', async () => {
+  const queue = new MinionQueue(engine);
+  const fresh = await queue.add('retention-approved-fresh', {});
+  const expired = await queue.add('retention-approved-expired', {});
+  await engine.executeRaw("UPDATE minion_jobs SET status='completed',updated_at=now()-interval '95 hours' WHERE id=$1", [fresh.id]);
+  await engine.executeRaw("UPDATE minion_jobs SET status='completed',updated_at=now()-interval '97 hours' WHERE id=$1", [expired.id]);
+  const result = await runRetentionPurge(engine);
+  expect(result.purged_jobs_count).toBe(1);
+  expect(await queue.getJob(fresh.id)).not.toBeNull();
+  expect(await queue.getJob(expired.id)).toBeNull();
 });

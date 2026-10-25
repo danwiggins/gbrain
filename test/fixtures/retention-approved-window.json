@@ -5,6 +5,7 @@
   "classes": {
     "pages": { "hours": 96, "backupRecoveryDependency": "synthetic fixture backup only" },
     "sources": { "hours": 96, "backupRecoveryDependency": "synthetic fixture backup only" },
+    "receipt-history": { "hours": 96, "backupRecoveryDependency": "synthetic receipt backup only" },
     "checkpoints": { "hours": 168, "backupRecoveryDependency": "synthetic fixture resume manifest only" }
   }
 }

@@ -1,3 +1,4 @@
+import { denyManualPurge } from '../core/retention-policy.ts';
 import { authorizeLegacyJobs, parseLegacyJobIds } from '../core/minions/authorize-legacy.ts';
 /**
  * CLI handler for `gbrain jobs` subcommands.
@@ -1026,6 +1027,7 @@ export async function runJobs(engineOrNull: BrainEngine | null, args: string[]):
       // #2712: --dry-run previews the count without deleting. It used to be
       // silently ignored (the destructive default ran anyway).
       const dryRun = hasFlag(args, '--dry-run');
+      if (!dryRun) denyManualPurge();
       const count = await queue.prune({ olderThan: new Date(Date.now() - days * 86400000), dryRun });
       if (dryRun) {
         console.log(`[dry-run] Would prune ${count} jobs older than ${days} days. Nothing deleted.`);

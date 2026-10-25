@@ -1,4 +1,4 @@
-import { assertAutomaticRetention } from '../retention-policy.ts';
+import { currentRetentionDecision } from '../retention-policy.ts';
 import { topologyTransaction } from './topology-transaction.ts';
 import { existsSync, lstatSync, renameSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -70,10 +70,10 @@ async function guard(tx:BrainEngine,row:TopologyChange,record:TopologyCloneRecov
   await tx.executeRaw('SELECT id FROM sources WHERE id=ANY($1::text[]) ORDER BY id FOR UPDATE',[sources]);
   return sources;
 }
-async function releaseReservation(tx:BrainEngine,row:TopologyChange,record:TopologyCloneRecovery,state:'committed'|'failed'):Promise<void>{
-  if(!await releaseTopologyReservation(tx,row))return;
-  await tx.executeRaw(`UPDATE persistence_topology_changes SET state=$2,recovery=NULL,recovery_bytes=0,updated_at=now(),
-    outcome=COALESCE(outcome,'{}'::jsonb)||$3::text::jsonb WHERE id=$1::uuid`,[row.id,state,JSON.stringify(state==='failed'?{write_error:record.failureCode??'clone_interrupted'}:{})]);
+async function releaseReservation(tx:BrainEngine,row:TopologyChange,record:TopologyCloneRecovery,state:'committed'|'failed',retainedArtifact?:Record<string,unknown>):Promise<void>{
+  if(!await releaseTopologyReservation(tx,row,!!retainedArtifact))return;
+  await tx.executeRaw(`UPDATE persistence_topology_changes SET state=$2,recovery=NULL,recovery_bytes=CASE WHEN $4 THEN recovery_bytes ELSE 0 END,updated_at=now(),
+    outcome=COALESCE(outcome,'{}'::jsonb)||$3::text::jsonb WHERE id=$1::uuid`,[row.id,state,JSON.stringify(state==='failed'?{write_error:record.failureCode??'clone_interrupted'}:retainedArtifact?{cleanup_status:'retention-held',retained_artifact:retainedArtifact}:{}),!!retainedArtifact]);
   if(state==='failed'&&record.operation==='add')await tx.executeRaw('DELETE FROM persistence_source_bindings WHERE source_id=$1 AND source_incarnation=$2::uuid',[record.sourceId,record.incarnation]);
   await tx.executeRaw("UPDATE persistence_worktrees SET state='active' WHERE id=$1::uuid",[record.worktreeId]);
 }
@@ -171,9 +171,22 @@ export async function finishTopologyClone(engine:BrainEngine,id:string,hooks:Clo
     const aside=treeHash(record.aside);
     if(aside!==null&&aside!==record.beforeHash)throw new OperationError('recovery_required','The retained old checkout changed; cleanup requires inspection.');
     if(existsSync(record.stage))throw new OperationError('recovery_required','Unexpected staging bytes remain after clone commitment.');
-    if(aside!==null){assertAutomaticRetention('recovery-artifacts');assertRetainedRoot(record,record.aside);rmSync(record.aside,{recursive:true,force:true});}
+    let retainedArtifact:Record<string,unknown>|undefined;
+    if(aside!==null){
+      assertRetainedRoot(record,record.aside);
+      currentRetentionDecision('recovery-artifacts');
+      retainedArtifact={version:1,kind:'retained-clone',path:record.aside,hash:aside,
+        identity:topologyDirectoryIdentity(record.aside),source_id:record.sourceId,source_incarnation:record.incarnation,
+        worktree_id:record.worktreeId,owner_host_id:record.ownerHostId,owner_epoch:record.ownerEpoch,
+        reserved_recovery_bytes:Number(row.recovery_bytes)};
+    }
     flushTopologyDirectory(dirname(record.target));
-    await topologyTransaction(engine,async tx=>{await guard(tx,row,record);await releaseReservation(tx,row,record,'committed');});
+    await topologyTransaction(engine,async tx=>{
+      await guard(tx,row,record);
+      // Terminal receipt/retained artifact and active-fence release commit atomically.
+      // Retained bytes remain charged; only active request/intent reservations settle.
+      await releaseReservation(tx,row,record,'committed',retainedArtifact);
+    });
     return readChange(engine,id);
   });
 }

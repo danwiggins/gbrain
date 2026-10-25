@@ -46,16 +46,16 @@ production separation between root, engine UID, and service UIDs.
 | Deleted pages, versions and page FK dependents | Both engines' `purgeDeletedPages` require a current approved page window and engine maintenance context. Strict `deleted_at < now() - duration` uses the DB clock. No fallback to 72h. |
 | Single/batch hard page deletes | Both engines' `deletePage` and `deletePages` refuse manual irreversible deletion. Managed `page-prepare.ts` also validates purge parameters before artifact removal. Pending old purge cannot publish. |
 | CLI and transport purge | `commands/pages.ts`, `ops/pages.ts:purge_deleted_pages`, and `persistence/purge-params.ts` deny actual manual purge, including trusted local CLI. Read-only page preview remains available. |
-| Source archive expiry / cascading history | `destructive-guard.ts:purgeExpiredSources` requires maintenance authority and the effective approved source/page duration; selection and physical DELETE recheck archive age. Managed lifecycle rechecks before publication. |
+| Source archive expiry / cascading history | `destructive-guard.ts:purgeExpiredSources` requires maintenance authority and the effective approved source/page duration; selection and metadata DELETE recheck archive age. Physical clone directories are retained independently of source/page approvals. Managed lifecycle rechecks before publication. |
 | Source remove/purge aliases | `commands/sources.ts`, `sources-ops.ts:removeSource`, and `persistence/source-lifecycle.ts` refuse manual irreversible removal before credential/filesystem teardown. Existing terminal source receipts remain queryable. |
-| Source clone replacement and old checkout | Direct and lifecycle managed reclone refuse replacement; legacy reclone preserves existing paths. Pre-patch retained aside cleanup is held in `topology-recovery.ts`; recovery scans can continue to other roots. |
+| Source clone replacement and old checkout | Direct and lifecycle managed reclone refuse replacement; legacy reclone preserves existing paths. Pre-patch committed aside cleanup records a permanent retained artifact with hash/physical/owner identity; it releases the active writer fence while keeping the original recovery-byte reservation charged. Restart cannot charge or release it twice. |
 | Clone orphan sweep | Previous automatic `.tmp` clone deletion is removed from purge. Unclassified artifacts remain held, including under an otherwise approved policy. |
 | Provider reconcile and webhook deletions | `github-source.ts` and `google/google-source.ts` use `softDeletePages`, retain physical source files, and keep the rest of sync running. Native transcript overlap replacement uses `softDeletePage`. |
 | Native connector conversation spool | `connectors/spool.ts:removeSpool/pruneSpool` hold raw provider source by default and require a positive source-content age window before deleting. |
 | Transcript corpus, ledger and sidecars | `commands/hook.ts:gcOldFiles` and `context/corpus-segments.ts:gcCorpusArtifacts` hold by default; approved source-content windows include orphan sidecars and temporary corpus files. |
 | DB and filesystem resume checkpoints | `op-checkpoint.ts:purgeStaleCheckpoints` requires maintenance context and class duration. Brainstorm and skillopt TTL collectors hold by default and never shorten an approved duration. |
 | Durable page receipt compaction | `persistence/journal.ts:compactWriteReceipts` retains intent/error/history under hold; approved compaction cannot shorten the class duration. Permanent request IDs/outcomes remain retained as before. |
-| Minion terminal job history and attachments | `minions/queue.ts` holds prune by default, denies manual job/attachment deletion, and retains rows despite content-supplied `remove_on_complete`/`remove_on_fail`; approved prune uses at least the approved duration. |
+| Minion terminal job history and attachments | `minions/queue.ts` holds prune by default, denies manual job/attachment deletion, and retains rows despite content-supplied `remove_on_complete`/`remove_on_fail`; CLI prune is denied and the primitive requires engine automatic context. The retention runner uses at least the approved duration. Jobs carrying attachments remain held until their source artifacts have a qualified expiry path. |
 | Retry and lock-renewal audit history | Both audit TTL collectors hold by default and cannot shorten approved audit-history duration. |
 | Engine migration target reset | The raw pages/facts/simple-table reset operations in `commands/migrate-engine.ts` are fenced pending a separately governed operator migration/recovery operation. Source is preserved. |
 | Install/version migration orchestrator | `commands/migrations/index.ts` is a registry, not a deletion handler. Listed migrations perform versioned transformations; they do not run the removed 72h retention sweep. |
@@ -77,7 +77,10 @@ The following remain outside the retained knowledge/recovery set and keep runnin
   completion/recovery checks. Its before/after recovery record is cleared only after
   terminal commitment or verified restoration; canonical page versions and permanent
   receipts remain. An unresolved recovery record is not expired by age. Topology old
-  checkout bytes are treated more conservatively and remain held.
+  checkout bytes remain held with a permanent terminal receipt reference and charged
+  recovery capacity. Committed replacement roots become active; retaining an old copy
+  does not leave the writer in recovery forever. Diagnostics report retained artifact
+  count and reserved bytes separately from active recovery, without private paths.
 - Successful checkpoint clear removes resume bookkeeping only after the operation
   has committed its durable result. Failed/incomplete checkpoint TTL deletion is held.
 - Backup archive/snapshot staging is removed only after archive publication or while

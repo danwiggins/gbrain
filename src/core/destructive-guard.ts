@@ -1,4 +1,4 @@
-import { assertAutomaticRetention } from './retention-policy.ts';
+import { assertAutomaticRetention, currentRetentionDecision } from './retention-policy.ts';
 import { assertUnmanagedCanonicalWriter } from './persistence/maintenance.ts';
 import { managedPersistenceEnabled } from './persistence/ownership.ts';
 /**
@@ -18,11 +18,6 @@ import { managedPersistenceEnabled } from './persistence/ownership.ts';
 
 import type { BrainEngine } from './engine.ts';
 import { SOURCE_CONFIG_OBJECT_SQL } from './source-config-sql.ts';
-import { rmSync, lstatSync, realpathSync } from 'node:fs';
-import { resolve as resolvePath } from 'node:path';
-import { isPathContained } from './path-confine.ts';
-import { defaultCloneDir } from './sources-ops.ts';
-import { gbrainPath } from './config.ts';
 import { isUndefinedColumnError, isUndefinedTableError } from './utils.ts';
 
 // ── Types ───────────────────────────────────────────────────
@@ -498,7 +493,6 @@ export async function purgeExpiredSources(
   );
   const purged: string[] = [];
   const blocked: PurgeExpiredResult['blocked'] = [];
-  const cloneRoot = gbrainPath('clones');
   for (const candidate of candidates) {
     const { id } = candidate;
     assertAutomaticRetention('sources', retentionHours);
@@ -515,34 +509,9 @@ export async function purgeExpiredSources(
       );
       if (rows.length > 0) {
         purged.push(id);
-        // github-kind mirrors are gbrain-owned only when created at the
-        // default clone location. Never recursively delete an altered or
-        // symlinked path outside the managed clone root.
-        try {
-          const cfg = (typeof candidate.config === 'string'
-            ? JSON.parse(candidate.config)
-            : (candidate.config ?? {})) as Record<string, unknown>;
-          if (cfg.kind === 'github' && cfg.gh_managed === true && candidate.local_path) {
-            // STRICT containment: isPathContained accepts child === parent, so
-            // a corrupt row whose local_path IS the clone root would rm -rf
-            // every mirror. Require a real subtree AND pin the gh_managed
-            // creation shape — addSource only sets the marker when the dir is
-            // exactly defaultCloneDir('<id>-github').
-            const strictSubtree =
-              isPathContained(candidate.local_path, cloneRoot) &&
-              realpathSync(candidate.local_path) !== realpathSync(cloneRoot);
-            const expectedShape =
-              resolvePath(candidate.local_path) === resolvePath(defaultCloneDir(`${id}-github`));
-            if (strictSubtree && expectedShape) {
-              const lst = lstatSync(candidate.local_path);
-              if (!lst.isSymbolicLink()) {
-                rmSync(candidate.local_path, { recursive: true, force: true });
-              }
-            }
-          }
-        } catch {
-          // Best-effort cleanup; source deletion already completed.
-        }
+        // Source/page approval does not authorize deletion of physical source content.
+        // Retain clone bytes even when metadata expires; physical expiry is not qualified.
+        if (candidate.local_path) currentRetentionDecision('source-content');
       }
       // 0 rows = restored/already gone between SELECT and DELETE; neither
       // purged nor blocked.

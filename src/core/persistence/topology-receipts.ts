@@ -52,7 +52,7 @@ export async function recordTopologyChange(tx:BrainEngine, input:{principal:stri
   return row;
 }
 /** Caller retains owner/source guards and completes final state in this same transaction. */
-export async function releaseTopologyReservation(tx:BrainEngine,row:TopologyChange):Promise<boolean>{
+export async function releaseTopologyReservation(tx:BrainEngine,row:TopologyChange,retainRecoveryBytes=false):Promise<boolean>{
   // Revocation or removal prevents publication, never cleanup of its prior
   // durable reservation. Lock an extant principal without checking its grant.
   await tx.executeRaw('SELECT id FROM persistence_local_writers WHERE id=$1::uuid FOR SHARE',[row.principal_id]);
@@ -65,9 +65,9 @@ export async function releaseTopologyReservation(tx:BrainEngine,row:TopologyChan
     // Pre-accounting recovery rows have zero intent_bytes and did not reserve
     // an outstanding slot. New normalized JSON always occupies at least one byte.
     if(intentBytes>0 && !counter.key.startsWith('worktree:')) await tx.executeRaw('UPDATE persistence_counters SET outstanding_count=outstanding_count-1,intent_bytes=intent_bytes-$2 WHERE key=$1',[counter.key,intentBytes]);
-    if(counter.key!==principal) await tx.executeRaw('UPDATE persistence_counters SET recovery_bytes=recovery_bytes-$2 WHERE key=$1',[counter.key,Number(current.recovery_bytes)]);
+    if(!retainRecoveryBytes && counter.key!==principal) await tx.executeRaw('UPDATE persistence_counters SET recovery_bytes=recovery_bytes-$2 WHERE key=$1',[counter.key,Number(current.recovery_bytes)]);
   }
-  await tx.executeRaw('UPDATE persistence_topology_changes SET recovery=NULL,recovery_bytes=0,intent_bytes=0,updated_at=now() WHERE id=$1::uuid',[row.id]);
+  await tx.executeRaw('UPDATE persistence_topology_changes SET recovery=NULL,recovery_bytes=CASE WHEN $2 THEN recovery_bytes ELSE 0 END,intent_bytes=0,updated_at=now() WHERE id=$1::uuid',[row.id,retainRecoveryBytes]);
   return true;
 }
 export function topologyReceipt(row:TopologyChange):Record<string,unknown>{

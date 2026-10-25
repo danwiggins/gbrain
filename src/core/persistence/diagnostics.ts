@@ -67,10 +67,16 @@ export async function readWriterDiagnostics(engine: BrainEngine) {
   const effects = await engine.executeRaw(`SELECT e.kind,e.state,COUNT(*)::integer AS count,MIN(r.created_at) AS oldest_at
     FROM persistence_effects e JOIN persistence_requests r ON r.id=e.request_id
     WHERE e.state<>'committed' GROUP BY e.kind,e.state ORDER BY e.kind,e.state`);
+  const [retainedArtifacts] = await engine.executeRaw<{count:number;reserved_bytes:string}>(`SELECT COUNT(*)::integer AS count,
+    COALESCE(SUM(recovery_bytes),0)::text AS reserved_bytes FROM persistence_topology_changes
+    WHERE recovery IS NULL AND outcome->>'cleanup_status'='retention-held' AND outcome->'retained_artifact' IS NOT NULL`);
   const limits = await readJournalLimits(engine);
   const { persistenceConsumerStatus } = await import('./service.ts');
   const ingress = persistenceConsumerStatus(engine);
   return { ...brain, sampled_at: new Date().toISOString(), publication_concurrency: publicationConcurrency(engine),
-    ingress, worktrees, counters, queue, effects, limits, capacity: capacityDiagnostics(counters, limits),
+    ingress, worktrees, counters, queue, effects, limits,
+    retained_artifacts: { ...retainedArtifacts, status: 'retention-held', active_writer_fence_released: true,
+      next_action: 'Retained clone artifacts still consume recovery capacity. Preserve their bytes and receipt references; separately qualify operator expiry or increase the recovery byte cap.' },
+    capacity: capacityDiagnostics(counters, limits),
     blockers: blockers.map(row => ({ ...row, next_action: writerNextAction(row.blocked_reason ?? row.error_code) })) };
 }

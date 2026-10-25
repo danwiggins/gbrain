@@ -1,4 +1,4 @@
-import { currentRetentionDecision, denyManualPurge } from '../retention-policy.ts';
+import { assertAutomaticRetention, currentRetentionDecision, denyManualPurge } from '../retention-policy.ts';
 /**
  * MinionQueue — Postgres-native job queue inspired by BullMQ.
  *
@@ -1262,6 +1262,7 @@ export class MinionQueue {
     if (!opts?.dryRun) {
       const decision = currentRetentionDecision('receipt-history');
       if (decision.status === 'retention-held') return 0;
+      assertAutomaticRetention('receipt-history');
       olderThan = new Date(Math.min(olderThan.getTime(), Date.now() - decision.hours! * 3600_000));
     }
 
@@ -1270,7 +1271,8 @@ export class MinionQueue {
     if (opts?.dryRun) {
       const rows = await this.engine.executeRaw<{ count: string }>(
         `SELECT count(*)::text as count FROM minion_jobs
-         WHERE status = ANY($1) AND updated_at < $2`,
+         WHERE status = ANY($1) AND updated_at < $2
+         AND NOT EXISTS (SELECT 1 FROM minion_attachments a WHERE a.job_id=minion_jobs.id)`,
         [statuses, olderThan.toISOString()]
       );
       return parseInt(rows[0]?.count ?? '0', 10);
@@ -1280,6 +1282,7 @@ export class MinionQueue {
       `WITH pruned AS (
          DELETE FROM minion_jobs
          WHERE status = ANY($1) AND updated_at < $2
+         AND NOT EXISTS (SELECT 1 FROM minion_attachments a WHERE a.job_id=minion_jobs.id)
          RETURNING id
        )
        SELECT count(*)::text as count FROM pruned`,

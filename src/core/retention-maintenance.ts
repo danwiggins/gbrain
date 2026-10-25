@@ -1,3 +1,4 @@
+import { MinionQueue } from './minions/queue.ts';
 import type { BrainEngine } from './engine.ts';
 import { RETENTION_CLASSES, currentRetentionDecision, withAutomaticRetention, type RetentionDecision } from './retention-policy.ts';
 import { purgeExpiredSources } from './destructive-guard.ts';
@@ -18,8 +19,9 @@ export async function runRetentionPurge(engine: BrainEngine, dryRun = false): Pr
   const pages = await withAutomaticRetention('pages', hours => engine.purgeDeletedPages(hours));
   const sources = await withAutomaticRetention('sources', hours => purgeExpiredSources(engine, hours));
   const checkpoints = await withAutomaticRetention('checkpoints', hours => purgeStaleCheckpoints(engine, hours / 24));
+  const jobs = await withAutomaticRetention('receipt-history', hours => new MinionQueue(engine).prune({ olderThan: new Date(Date.now() - hours * 3600_000) }));
   const heldResult = (value: unknown): value is RetentionDecision => !!value && typeof value === 'object' && 'status' in value;
-  for (const [dataClass, result] of [['pages', pages], ['sources', sources], ['checkpoints', checkpoints]] as const) {
+  for (const [dataClass, result] of [['pages', pages], ['sources', sources], ['checkpoints', checkpoints], ['receipt-history', jobs]] as const) {
     if (heldResult(result) && !held.includes(dataClass)) held.push(dataClass);
   }
   return { status: held.length ? 'retention-held' : 'completed', held_classes: held,
@@ -27,6 +29,7 @@ export async function runRetentionPurge(engine: BrainEngine, dryRun = false): Pr
     purged_sources_count: heldResult(sources) ? 0 : sources.purged.length,
     purged_sources_blocked: heldResult(sources) ? [] : sources.blocked,
     purged_checkpoints_count: heldResult(checkpoints) ? 0 : checkpoints,
+    purged_jobs_count: heldResult(jobs) ? 0 : jobs,
     // Unqualified recovery/audit filesystem GC remains held independently of page/source windows.
     purged_orphan_clones_count: 0, purged_brainstorm_checkpoints_count: 0, purged_batch_retry_audit_files_count: 0 };
 }
