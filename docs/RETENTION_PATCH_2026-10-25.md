@@ -48,7 +48,7 @@ production separation between root, engine UID, and service UIDs.
 | CLI and transport purge | `commands/pages.ts`, `ops/pages.ts:purge_deleted_pages`, and `persistence/purge-params.ts` deny actual manual purge, including trusted local CLI. Read-only page preview remains available. |
 | Source archive expiry / cascading history | `destructive-guard.ts:purgeExpiredSources` requires maintenance authority and the effective approved source/page duration; selection and metadata DELETE recheck archive age. Physical clone directories are retained independently of source/page approvals. Managed lifecycle rechecks before publication. |
 | Source remove/purge aliases | `commands/sources.ts`, `sources-ops.ts:removeSource`, and `persistence/source-lifecycle.ts` refuse manual irreversible removal before credential/filesystem teardown. Existing terminal source receipts remain queryable. |
-| Source clone replacement and old checkout | Direct and lifecycle managed reclone refuse replacement; legacy reclone preserves existing paths. Pre-patch committed aside cleanup records a permanent retained artifact with hash/physical/owner identity; it releases the active writer fence while keeping the original recovery-byte reservation charged. Restart cannot charge or release it twice. |
+| Source clone replacement and old checkout | Direct and lifecycle managed reclone refuse replacement; legacy reclone preserves existing paths. Pre-patch committed aside cleanup records a permanent retained artifact with hash/physical/owner identity; it releases the active writer fence while keeping measured retained bytes plus bounded metadata charged and releasing unused staging budget. Restart cannot charge or release it twice. |
 | Clone orphan sweep | Previous automatic `.tmp` clone deletion is removed from purge. Unclassified artifacts remain held, including under an otherwise approved policy. |
 | Provider reconcile and webhook deletions | `github-source.ts` and `google/google-source.ts` use `softDeletePages`, retain physical source files, and keep the rest of sync running. Native transcript overlap replacement uses `softDeletePage`. |
 | Native connector conversation spool | `connectors/spool.ts:removeSpool/pruneSpool` hold raw provider source by default and require a positive source-content age window before deleting. |
@@ -78,8 +78,8 @@ The following remain outside the retained knowledge/recovery set and keep runnin
   completion/recovery checks. Its before/after recovery record is cleared only after
   terminal commitment or verified restoration; canonical page versions and permanent
   receipts remain. An unresolved recovery record is not expired by age. Topology old
-  checkout bytes remain held with a permanent terminal receipt reference and charged
-  recovery capacity. Committed replacement roots become active; retaining an old copy
+  checkout bytes remain held with a permanent terminal receipt reference and measured charged
+  recovery capacity; unused clone staging budget is released atomically. Committed replacement roots become active; retaining an old copy
   does not leave the writer in recovery forever. Diagnostics report retained artifact
   count and reserved bytes separately from active recovery, without private paths.
 - PGLite reinit preserves the old database through `backupUnmanagedPglite` and refuses managed datastores; it is not an irreversible retention purge.

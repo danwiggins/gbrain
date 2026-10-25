@@ -52,7 +52,7 @@ export async function recordTopologyChange(tx:BrainEngine, input:{principal:stri
   return row;
 }
 /** Caller retains owner/source guards and completes final state in this same transaction. */
-export async function releaseTopologyReservation(tx:BrainEngine,row:TopologyChange,retainRecoveryBytes=false):Promise<boolean>{
+export async function releaseTopologyReservation(tx:BrainEngine,row:TopologyChange,retainedRecoveryBytes=0):Promise<boolean>{
   // Revocation or removal prevents publication, never cleanup of its prior
   // durable reservation. Lock an extant principal without checking its grant.
   await tx.executeRaw('SELECT id FROM persistence_local_writers WHERE id=$1::uuid FOR SHARE',[row.principal_id]);
@@ -60,14 +60,17 @@ export async function releaseTopologyReservation(tx:BrainEngine,row:TopologyChan
   const counters=await lockCounters(tx,['brain',principal,...row.worktree_ids.map(id=>`worktree:${id}`)]);
   const [current]=await tx.executeRaw<TopologyChange>('SELECT * FROM persistence_topology_changes WHERE id=$1::uuid FOR UPDATE',[row.id]);
   if(!current?.recovery)return false;
+  if(!Number.isSafeInteger(retainedRecoveryBytes)||retainedRecoveryBytes<0||retainedRecoveryBytes>Number(current.recovery_bytes))
+    throw new OperationError('recovery_required','Retained recovery bytes exceed the durable reservation.');
+  const releasedRecoveryBytes=Number(current.recovery_bytes)-retainedRecoveryBytes;
   const intentBytes=Number(current.intent_bytes);
   for(const counter of counters){
     // Pre-accounting recovery rows have zero intent_bytes and did not reserve
     // an outstanding slot. New normalized JSON always occupies at least one byte.
     if(intentBytes>0 && !counter.key.startsWith('worktree:')) await tx.executeRaw('UPDATE persistence_counters SET outstanding_count=outstanding_count-1,intent_bytes=intent_bytes-$2 WHERE key=$1',[counter.key,intentBytes]);
-    if(!retainRecoveryBytes && counter.key!==principal) await tx.executeRaw('UPDATE persistence_counters SET recovery_bytes=recovery_bytes-$2 WHERE key=$1',[counter.key,Number(current.recovery_bytes)]);
+    if(counter.key!==principal) await tx.executeRaw('UPDATE persistence_counters SET recovery_bytes=recovery_bytes-$2 WHERE key=$1',[counter.key,releasedRecoveryBytes]);
   }
-  await tx.executeRaw('UPDATE persistence_topology_changes SET recovery=NULL,recovery_bytes=CASE WHEN $2 THEN recovery_bytes ELSE 0 END,intent_bytes=0,updated_at=now() WHERE id=$1::uuid',[row.id,retainRecoveryBytes]);
+  await tx.executeRaw('UPDATE persistence_topology_changes SET recovery=NULL,recovery_bytes=$2,intent_bytes=0,updated_at=now() WHERE id=$1::uuid',[row.id,retainedRecoveryBytes]);
   return true;
 }
 export function topologyReceipt(row:TopologyChange):Record<string,unknown>{
