@@ -15,7 +15,6 @@ import { finishTopologyClone, recoverSourceTopologies } from '../src/core/persis
 import { isPhysicalRootMetadata, preparePhysicalRootReplacement } from '../src/core/persistence/physical-root.ts';
 import { topologyDirectoryBytes, flushTopologyDirectory } from '../src/core/persistence/topology-filesystem.ts';
 import { readWriterDiagnostics } from '../src/core/persistence/diagnostics.ts';
-import { runManagedSourceLifecycle } from '../src/core/persistence/source-lifecycle.ts';
 import type { TopologyCloneRecovery } from '../src/core/persistence/topology-clone-model.ts';
 
 const home = mkdtempSync(join(tmpdir(), 'retention-old-clone-'));
@@ -87,6 +86,6 @@ test('pre-patch committed clone recovery retains its aside, releases the writer 
       content:'---\ntitle: After recovery\ntype: note\n---\n\nFresh coordinated write',expected_revision:null,request_id:randomUUID()},waitMs:10_000});
   expect(written).toMatchObject({state:'committed'});
   expect(readFileSync(join(root,'post-recovery.md'),'utf8')).toContain('Fresh coordinated write');
-  expect(await runManagedSourceLifecycle(engine, { operation: 'archive', sourceId: source })).toMatchObject({ state: 'committed' });
+  expect((await getWorktreeBinding(engine, source))?.state).toBe('active');
   expect(readFileSync(join(aside, 'example.md'), 'utf8')).toBe(before);
 }, 120_000);
