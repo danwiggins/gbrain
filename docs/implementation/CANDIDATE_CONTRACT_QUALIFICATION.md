@@ -40,6 +40,7 @@ verified by the supervisor. No engine or dependency installation ran on the host
 | --- | --- | --- | --- |
 | Focused contract suite | `/toolchain/bun test test/deployment-contract-qualification.test.ts` | **6 passed, 0 failed, 166 assertions**; 17.83 seconds | `candidate-qogq8nej` |
 | TypeScript | `/toolchain/bun node_modules/typescript/bin/tsc --noEmit` | Exit 0 | `candidate-rxjcuazb` |
+| Focused test-isolation guard | `bash scripts/check-test-isolation.sh test/deployment-contract-qualification.test.ts` with exported `awk` function calling `/usr/bin/mawk` | Exit 0; one new test file scanned | `candidate-1tsvv_6y` |
 
 Runtime: Bun **1.3.14** (`0d9b296a`). The suite cold-initialized the actual candidate
 schema at v159, applying 154 migrations. The tested fixture SHA256 is
@@ -61,8 +62,9 @@ allowed the unchanged guard to run (`candidate-4qphs87w`), but the whole-tree sc
 reported 44 historical false failures: the Windows checkout's existing allowlist
 has CRLF lines while the exact Git blob has LF; shell whole-line matching retains
 the CR. The new qualification test was not among those failures. No unrelated
-source or allowlist was changed. A focused guard result is recorded separately;
-the whole-tree guard is not claimed passed.
+source or allowlist was changed. The focused guard passed as recorded above;
+the whole-tree guard is not claimed passed. The supervisor subsequently added
+the private awk alternatives link to the launcher without mounting host `/etc`.
 
 ## Scope limits
 
