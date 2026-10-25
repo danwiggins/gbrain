@@ -1658,154 +1658,19 @@ async function runPhaseEmbed(engine: BrainEngine, dryRun: boolean, signal?: Abor
   }
 }
 
-/**
- * v0.26.5 — purge phase. Hard-deletes:
- *  - source rows where `archived = true AND archive_expires_at <= now()`
- *    (paired with the cascade FK to `pages`, this also drops the source's pages)
- *  - page rows where `deleted_at` is older than 72h
- *
- * Cascade on `pages` covers `content_chunks`, `page_links`, `chunk_relations`.
- * `dryRun` short-circuits — no DELETEs are issued.
- *
- * Mirrors the operator escape hatches: `gbrain sources purge` (no id) and
- * `gbrain pages purge-deleted` both call the same library functions, so
- * scripted purges and the autopilot phase converge on a single behavior.
- */
-/**
- * v0.28 P1: sweep $GBRAIN_HOME/clones/.tmp/ for entries older than the
- * configured TTL. addSource / recloneIfMissing clone into temp first then
- * rename atomically; if the process is SIGKILL'd between clone and rename,
- * the temp dir orphans. Without this sweep, a brain server accumulates
- * gigabytes over months. Mirrors the page/source soft-delete TTL pattern
- * so behavior is uniform across the purge phase.
- */
-async function purgeOrphanClones(staleHours: number): Promise<{ count: number; bytes: number; names: string[] }> {
-  const fs = await import('fs');
-  const cfg = await import('./config.ts');
-  const tmpRoot = cfg.gbrainPath('clones', '.tmp');
-  if (!fs.existsSync(tmpRoot)) return { count: 0, bytes: 0, names: [] };
-  const STALE_MS = staleHours * 3600 * 1000;
-  const now = Date.now();
-  const removed: string[] = [];
-  let bytes = 0;
-  for (const ent of fs.readdirSync(tmpRoot, { withFileTypes: true })) {
-    const full = `${tmpRoot}/${ent.name}`;
-    try {
-      const st = fs.lstatSync(full);
-      if (now - st.mtimeMs <= STALE_MS) continue;
-      // Approximate size via stat (rough — recursive walk would be slow on
-      // a stuck-clone with thousands of files; the bytes field is just
-      // operator-visible feedback, not load-bearing).
-      try { bytes += st.size; } catch { /* skip */ }
-      fs.rmSync(full, { recursive: true, force: true });
-      removed.push(ent.name);
-    } catch {
-      /* skip unreadable / racing-with-another-process */
-    }
-  }
-  return { count: removed.length, bytes, names: removed };
-}
-
+/** Retention holds are explicit results and do not stop other maintenance phases. */
 async function runPhasePurge(engine: BrainEngine, dryRun: boolean): Promise<PhaseResult> {
   try {
-    if (dryRun) {
-      return {
-        phase: 'purge',
-        status: 'ok',
-        duration_ms: 0,
-        summary: 'dry-run: skipped purge sweep',
-        details: { dry_run: true, purged_sources_count: 0, purged_pages_count: 0, purged_orphan_clones_count: 0 },
-      };
-    }
-    const { purgeExpiredSources } = await import('./destructive-guard.ts');
-    // gbrain#4115: {purged, blocked} — a RESTRICT-FK-held source (revoked
-    // oauth_client, v64) is reported and skipped instead of aborting the sweep.
-    const purgeResult = await purgeExpiredSources(engine);
-    const purgedSources = purgeResult.purged;
-    const purgedPages = await engine.purgeDeletedPages(SOFT_DELETE_TTL_HOURS_FOR_PURGE);
-    const purgedClones = await purgeOrphanClones(SOFT_DELETE_TTL_HOURS_FOR_PURGE);
-    // v0.36+ folded scope item +C: GC stale op_checkpoints rows.
-    // 7-day TTL is deliberately generous; any reasonable long-running op
-    // finishes inside that window. Cheap (few KB per row).
-    let purgedCheckpoints = 0;
-    try {
-      const { purgeStaleCheckpoints } = await import('./op-checkpoint.ts');
-      purgedCheckpoints = await purgeStaleCheckpoints(engine, 7);
-    } catch {
-      // Non-fatal: op_checkpoints table may not exist yet on pre-v67 brains.
-    }
-    // v0.37.x — TX3 / A5: GC stale brainstorm checkpoints (filesystem-side).
-    // 7-day mtime window mirrors op_checkpoints. Wrapped in try/catch
-    // because the brainstorm dir may not exist on a brain that's never
-    // run a brainstorm.
-    let purgedBrainstormCheckpoints = 0;
-    try {
-      const { gcStaleCheckpoints } = await import('./brainstorm/checkpoint.ts');
-      purgedBrainstormCheckpoints = gcStaleCheckpoints(7);
-    } catch {
-      // Non-fatal.
-    }
-    // v0.41.18.0 codex H-8 — actual 30-day pruning of batch-retry audit JSONL.
-    // The pre-v0.41.18 plan promised this "by convention"; this is the real
-    // implementation. Never throws — best-effort GC.
-    let purgedBatchRetryAuditFiles = 0;
-    try {
-      const { pruneOldBatchRetryAuditFiles } = await import('./audit/batch-retry-audit.ts');
-      purgedBatchRetryAuditFiles = pruneOldBatchRetryAuditFiles(30).removed;
-    } catch {
-      // Non-fatal.
-    }
-    // v0.43 (#2095) — 90-day GC of the volunteered-context feedback log.
-    // Conversation-adjacent telemetry must never grow unbounded. Best-effort:
-    // purgeStaleVolunteerEvents returns 0 on pre-v117 brains (no table).
-    let purgedVolunteerEvents = 0;
-    try {
-      const { purgeStaleVolunteerEvents } = await import('./context/volunteer-events.ts');
-      purgedVolunteerEvents = await purgeStaleVolunteerEvents(engine);
-    } catch {
-      // Non-fatal.
-    }
-    return {
-      phase: 'purge',
-      status: 'ok',
-      duration_ms: 0,
-      summary:
-        `purged ${purgedSources.length} source(s)` +
-        (purgeResult.blocked.length > 0 ? ` (${purgeResult.blocked.length} FK-blocked, see details)` : '') +
-        `, ${purgedPages.count} page(s), ` +
-        `${purgedClones.count} orphan clone temp dir(s), ${purgedCheckpoints} stale op_checkpoint(s), ` +
-        `${purgedBrainstormCheckpoints} stale brainstorm checkpoint(s), ` +
-        `${purgedBatchRetryAuditFiles} stale batch-retry audit file(s), ` +
-        `and ${purgedVolunteerEvents} stale volunteer event(s)`,
-      details: {
-        purged_sources_count: purgedSources.length,
-        purged_sources_blocked: purgeResult.blocked,
-        purged_pages_count: purgedPages.count,
-        purged_orphan_clones_count: purgedClones.count,
-        purged_orphan_clone_names: purgedClones.names,
-        purged_sources: purgedSources,
-        purged_page_slugs: purgedPages.slugs,
-        purged_checkpoints_count: purgedCheckpoints,
-        purged_brainstorm_checkpoints_count: purgedBrainstormCheckpoints,
-        purged_batch_retry_audit_files_count: purgedBatchRetryAuditFiles,
-        purged_volunteer_events_count: purgedVolunteerEvents,
-      },
-    };
+    const { runRetentionPurge } = await import('./retention-maintenance.ts');
+    const result = await runRetentionPurge(engine, dryRun);
+    return { phase: 'purge', status: result.status === 'retention-held' ? 'skipped' : 'ok', duration_ms: 0,
+      summary: result.status === 'retention-held' ? 'retention-held: irreversible maintenance held by operator policy' : 'approved retention maintenance completed',
+      details: result };
   } catch (e) {
-    return {
-      phase: 'purge',
-      status: 'fail',
-      duration_ms: 0,
-      summary: 'purge phase failed',
-      details: {},
-      error: makeErrorFromException(e),
-    };
+    return { phase: 'purge', status: 'fail', duration_ms: 0, summary: 'retention maintenance failed',
+      details: {}, error: makeErrorFromException(e) };
   }
 }
-
-/** v0.26.5: matches SOFT_DELETE_TTL_HOURS in destructive-guard.ts. Inlined here
- *  to avoid a static import (purge phase is only loaded in the autopilot path). */
-const SOFT_DELETE_TTL_HOURS_FOR_PURGE = 72;
 
 async function runPhaseOrphans(engine: BrainEngine, sourceId?: string): Promise<PhaseResult> {
   try {

@@ -1,3 +1,5 @@
+import { currentRetentionDecision, olderThanRetentionWindow } from '../retention-policy.ts';
+import { statSync } from 'node:fs';
 /**
  * spool.ts — transient spool of fetched conversations in native-export shape.
  *
@@ -58,7 +60,10 @@ export function writeSpool(
 
 /** Delete a single spool file (best-effort; called in the orchestrator finally). */
 export function removeSpool(path: string): void {
+  const decision = currentRetentionDecision('source-content');
+  if (decision.status === 'retention-held') return;
   try {
+    if (!olderThanRetentionWindow((Date.now() - statSync(path).mtimeMs) / 3600_000, decision)) return;
     rmSync(path);
   } catch {
     // best-effort
@@ -70,6 +75,8 @@ export function removeSpool(path: string): void {
  * all). Filenames are the caller's monotonic stamps, so lexical sort == age.
  */
 export function pruneSpool(provider: ConnectorProviderName, keep = 0): number {
+  const decision = currentRetentionDecision('source-content');
+  if (decision.status === 'retention-held') return 0;
   let removed = 0;
   try {
     const dir = spoolDir(provider);
@@ -79,6 +86,7 @@ export function pruneSpool(provider: ConnectorProviderName, keep = 0): number {
     const doomed = keep > 0 ? files.slice(0, Math.max(0, files.length - keep)) : files;
     for (const f of doomed) {
       try {
+        if (!olderThanRetentionWindow((Date.now() - statSync(join(dir, f)).mtimeMs) / 3600_000, decision)) continue;
         rmSync(join(dir, f));
         removed++;
       } catch {

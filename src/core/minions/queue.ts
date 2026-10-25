@@ -1,3 +1,4 @@
+import { currentRetentionDecision, denyManualPurge } from '../retention-policy.ts';
 /**
  * MinionQueue — Postgres-native job queue inspired by BullMQ.
  *
@@ -767,6 +768,7 @@ export class MinionQueue {
 
   /** Remove a job. Only terminal statuses can be removed. */
   async removeJob(id: number): Promise<boolean> {
+    denyManualPurge();
     const rows = await this.engine.executeRaw<Record<string, unknown>>(
       `DELETE FROM minion_jobs WHERE id = $1 AND status IN ('completed', 'dead', 'cancelled', 'failed') RETURNING id`,
       [id]
@@ -1256,7 +1258,12 @@ export class MinionQueue {
   /** Prune old jobs in terminal statuses. Returns count of deleted rows. */
   async prune(opts?: { olderThan?: Date; status?: MinionJobStatus[]; dryRun?: boolean }): Promise<number> {
     const statuses = opts?.status ?? ['completed', 'dead', 'cancelled'];
-    const olderThan = opts?.olderThan ?? new Date(Date.now() - 30 * 86400000);
+    let olderThan = opts?.olderThan ?? new Date(Date.now() - 30 * 86400000);
+    if (!opts?.dryRun) {
+      const decision = currentRetentionDecision('receipt-history');
+      if (decision.status === 'retention-held') return 0;
+      olderThan = new Date(Math.min(olderThan.getTime(), Date.now() - decision.hours! * 3600_000));
+    }
 
     // #2712: dryRun counts the would-be-pruned rows without deleting.
     // Silent-ignoring a safety flag on a delete path is data loss.
@@ -2447,6 +2454,7 @@ export class MinionQueue {
 
   /** Delete an attachment by job + filename. Returns true if a row was removed. */
   async deleteAttachment(jobId: number, filename: string): Promise<boolean> {
+    denyManualPurge();
     const rows = await this.engine.executeRaw<{ id: number }>(
       `DELETE FROM minion_attachments WHERE job_id = $1 AND filename = $2 RETURNING id`,
       [jobId, filename]

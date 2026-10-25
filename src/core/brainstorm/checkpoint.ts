@@ -1,3 +1,4 @@
+import { currentRetentionDecision } from '../retention-policy.ts';
 /**
  * v0.37.x — brainstorm checkpoint (P7) with full idea bodies.
  *
@@ -166,6 +167,9 @@ export function listRuns(): Array<{ run_id: string; question: string; mtime: num
  * purge phase) wraps in try/catch.
  */
 export function gcStaleCheckpoints(maxAgeDays = 7): number {
+  const decision = currentRetentionDecision('checkpoints');
+  if (decision.status === 'retention-held') return 0;
+  maxAgeDays = Math.max(maxAgeDays, decision.hours! / 24);
   const dir = checkpointDir();
   if (!existsSync(dir)) return 0;
   const cutoff = Date.now() - maxAgeDays * 24 * 60 * 60 * 1000;

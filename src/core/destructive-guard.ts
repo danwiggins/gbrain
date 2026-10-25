@@ -1,3 +1,4 @@
+import { assertAutomaticRetention } from './retention-policy.ts';
 import { assertUnmanagedCanonicalWriter } from './persistence/maintenance.ts';
 import { managedPersistenceEnabled } from './persistence/ownership.ts';
 /**
@@ -469,11 +470,15 @@ export interface PurgeExpiredResult {
  */
 export async function purgeExpiredSources(
   engine: BrainEngine,
+  retentionHours?: number,
 ): Promise<PurgeExpiredResult> {
+  assertAutomaticRetention('sources', retentionHours);
+  if (retentionHours === undefined) throw new Error('Missing approved source retention duration.');
   if(await managedPersistenceEnabled(engine)){
     const {runManagedSourceLifecycle}=await import('./persistence/source-lifecycle.ts');
     const candidates=await engine.executeRaw<{id:string;incarnation:string}>(`SELECT id,incarnation FROM sources WHERE archived=true
-      AND archive_expires_at IS NOT NULL AND archive_expires_at<=now() ORDER BY id`);
+      AND archive_expires_at IS NOT NULL AND archive_expires_at<=now()
+      AND archived_at < now()-($1::double precision*interval '1 hour') ORDER BY id`,[retentionHours]);
     const result:PurgeExpiredResult={purged:[],blocked:[]};
     for(const source of candidates){
       try{const receipt=await runManagedSourceLifecycle(engine,{operation:'purge',sourceId:source.id,expectedIncarnation:source.incarnation,confirmDestructive:true,expiredOnly:true});if(!receipt.noop)result.purged.push(source.id);}
@@ -487,7 +492,9 @@ export async function purgeExpiredSources(
      WHERE archived = true
        AND archive_expires_at IS NOT NULL
        AND archive_expires_at <= now()
+       AND archived_at < now()-($1::double precision*interval '1 hour')
      ORDER BY id`,
+    [retentionHours],
   );
   const purged: string[] = [];
   const blocked: PurgeExpiredResult['blocked'] = [];
@@ -501,8 +508,9 @@ export async function purgeExpiredSources(
            AND archived = true
            AND archive_expires_at IS NOT NULL
            AND archive_expires_at <= now()
+           AND archived_at < now()-($2::double precision*interval '1 hour')
          RETURNING id`,
-        [id],
+        [id, retentionHours],
       );
       if (rows.length > 0) {
         purged.push(id);

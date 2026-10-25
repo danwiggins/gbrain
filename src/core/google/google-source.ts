@@ -1,3 +1,4 @@
+import { currentRetentionDecision } from '../retention-policy.ts';
 import { assertUnmanagedCanonicalWriter } from '../persistence/maintenance.ts';
 /**
  * google-source — Gmail/Calendar/Contacts sync for the `google` source kind.
@@ -264,13 +265,13 @@ async function deletePageByRelPath(
     [deps.sourceId, relPath],
   );
   if (rows.length > 0) {
-    await deps.engine.deletePages(rows.map((r) => r.slug), { sourceId: deps.sourceId });
+    await deps.engine.softDeletePages(rows.map((r) => r.slug), { sourceId: deps.sourceId });
     summary.deleted += rows.length;
   }
   // Same containment guard as the write path: a hostile/corrupt DB path
   // carrying `../` must never unlink outside the managed dir.
   const target = join(deps.cfg.dir, relPath);
-  if (isWriteTargetContained(target, deps.cfg.dir)) rmSync(target, { force: true });
+  if (isWriteTargetContained(target, deps.cfg.dir)) currentRetentionDecision('source-content');
 }
 
 // ── Contacts sweep ───────────────────────────────────────────────────────────
@@ -890,12 +891,12 @@ async function reconcileGmailDeletes(
     deps.log(`[google] mass-delete guard refused ${stale.length} deletes for source ${deps.sourceId}`);
     return;
   }
-  await deps.engine.deletePages(stale.map((s) => s.slug), { sourceId: deps.sourceId });
+  await deps.engine.softDeletePages(stale.map((s) => s.slug), { sourceId: deps.sourceId });
   for (const s of stale) {
     if (!s.source_path) continue;
     // Containment guard mirrors the write path (defense-in-depth on DB rows).
     const target = join(deps.cfg.dir, s.source_path);
-    if (isWriteTargetContained(target, deps.cfg.dir)) rmSync(target, { force: true });
+    if (isWriteTargetContained(target, deps.cfg.dir)) currentRetentionDecision('source-content');
   }
   summary.deleted += stale.length;
 }

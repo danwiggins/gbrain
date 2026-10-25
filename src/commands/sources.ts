@@ -1,3 +1,4 @@
+import { denyManualPurge } from '../core/retention-policy.ts';
 /**
  * gbrain sources — manage multi-source brain configuration (v0.18.0).
  *
@@ -755,6 +756,7 @@ async function runList(engine: BrainEngine, args: string[]): Promise<void> {
 // ── Subcommand: remove ──────────────────────────────────────
 
 async function runRemove(engine: BrainEngine, args: string[]): Promise<void> {
+  if (!args.includes('--dry-run')) denyManualPurge();
   const id = args[0];
   if (!id) {
     console.error('Usage: gbrain sources remove <id> [--yes] [--confirm-destructive] [--dry-run] [--keep-storage]');
@@ -829,6 +831,7 @@ async function runRemove(engine: BrainEngine, args: string[]): Promise<void> {
         );
         if (Number(rows[0]?.n ?? 0) > 0) throw new SourceReferencedError();
       }
+      denyManualPurge();
       await tx.executeRaw(`DELETE FROM sources WHERE id = $1`, [id]);
     });
   } catch (e) {
@@ -1015,6 +1018,7 @@ async function runRestore(engine: BrainEngine, args: string[]): Promise<void> {
 // ── Subcommand: purge ───────────────────────────────────────
 
 async function runPurge(engine: BrainEngine, args: string[]): Promise<void> {
+  denyManualPurge();
   const id = args[0];
   const confirmDestructive = args.includes('--confirm-destructive');
 
@@ -1041,7 +1045,8 @@ async function runPurge(engine: BrainEngine, args: string[]): Promise<void> {
       process.exit(5);
     }
 
-    await engine.executeRaw(`DELETE FROM sources WHERE id = $1`, [id]);
+    denyManualPurge();
+  await engine.executeRaw(`DELETE FROM sources WHERE id = $1`, [id]);
     console.log(`Permanently deleted source "${id}" (${impact.pageCount} pages cascaded).`);
     return;
   }

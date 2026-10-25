@@ -2916,28 +2916,9 @@ export async function registerBuiltinHandlers(
   });
 
   worker.register('purge', async (job) => {
-    const scope = (typeof job.data.scope === 'string' && ['pages', 'sources', 'all'].includes(job.data.scope))
-      ? (job.data.scope as 'pages' | 'sources' | 'all')
-      : 'all';
-    const olderThanHours = typeof job.data.olderThanHours === 'number' ? job.data.olderThanHours : 72;
-    const dryRun = !!job.data.dryRun;
-    let pagesPurged = 0;
-    let sourcesPurged: string[] = [];
-    if (scope === 'pages' || scope === 'all') {
-      const result = await engine.purgeDeletedPages(olderThanHours);
-      pagesPurged = result.count;
-    }
-    let sourcesBlocked: Array<{ id: string; reason: string }> = [];
-    if (scope === 'sources' || scope === 'all') {
-      const { purgeExpiredSources } = await import('../core/destructive-guard.ts');
-      const purgeResult = await purgeExpiredSources(engine);
-      sourcesPurged = purgeResult.purged;
-      sourcesBlocked = purgeResult.blocked;
-    }
-    // GC stale op_checkpoints rows (folded scope item +C from review).
-    const { purgeStaleCheckpoints } = await import('../core/op-checkpoint.ts');
-    const checkpointsPurged = await purgeStaleCheckpoints(engine, 7);
-    return { pagesPurged, sourcesPurged, sourcesBlocked, checkpointsPurged, dryRun };
+    const { runRetentionPurge } = await import('../core/retention-maintenance.ts');
+    // Job data cannot supply policy, a shorter TTL, a manual capability or override a hold.
+    return runRetentionPurge(engine, job.data.dryRun === true);
   });
 
   // Phase-wrapper handlers — each delegates to runCycle({ phases: [name] }).

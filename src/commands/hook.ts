@@ -1,3 +1,4 @@
+import { currentRetentionDecision } from '../core/retention-policy.ts';
 /**
  * hook.ts — `gbrain hook <event>`: the harness-side hook command
  * (agent-bootstrap plan: D5, A3, A9, G3, G4, G15, B3, B4, ENG-1, S3#2,
@@ -1593,6 +1594,9 @@ function firstString(j: Record<string, unknown> | null, keys: string[]): string 
 }
 
 function gcOldFiles(dir: string, maxAgeMs: number): void {
+  const decision = currentRetentionDecision('source-content');
+  if (decision.status === 'retention-held') return;
+  maxAgeMs = Math.max(maxAgeMs, decision.hours! * 3600_000);
   try {
     const cutoff = Date.now() - maxAgeMs;
     for (const name of readdirSync(dir)) {

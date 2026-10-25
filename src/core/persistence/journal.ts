@@ -1,3 +1,4 @@
+import { currentRetentionDecision } from '../retention-policy.ts';
 import { randomUUID } from 'node:crypto';
 import type { BrainEngine } from '../engine.ts';
 import { assertRecoveryStagingAbsent } from './staging.ts';
@@ -242,6 +243,9 @@ export async function markRecovering(engine: SqlEngine, row: WriteRequest, reaso
 }
 export async function compactWriteReceipts(engine: BrainEngine, retentionDays = 30): Promise<number> {
   if (!Number.isFinite(retentionDays) || retentionDays < 0) throw new TypeError('Invalid receipt retention.');
+  const decision = currentRetentionDecision('receipt-history');
+  if (decision.status === 'retention-held') return 0;
+  retentionDays = Math.max(retentionDays, decision.hours! / 24);
   const rows = await engine.executeRaw<WriteRequest>(`SELECT * FROM persistence_requests
     WHERE state IN ('committed','conflict','failed','cancelled') AND recovery IS NULL AND NOT compacted
     AND completed_at < now()-($1::double precision*interval '1 day') ORDER BY sequence LIMIT 100`, [retentionDays]);

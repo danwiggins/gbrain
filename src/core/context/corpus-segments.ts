@@ -1,3 +1,4 @@
+import { currentRetentionDecision } from '../retention-policy.ts';
 /**
  * corpus-segments.ts — Cathedral 5 (checkpoint compaction): content-addressed
  * pre-compaction corpus segments + the per-session ledger + the session-end
@@ -452,6 +453,9 @@ export function gcCorpusArtifacts(
   maxAgeMs: number,
   sidecarSuffixes: string[],
 ): void {
+  const decision = currentRetentionDecision('source-content');
+  if (decision.status === 'retention-held') return;
+  maxAgeMs = Math.max(maxAgeMs, decision.hours! * 3600_000);
   try {
     const cutoff = Date.now() - maxAgeMs;
     for (const name of readdirSync(dir)) {
@@ -470,7 +474,7 @@ export function gcCorpusArtifacts(
         for (const suffix of sidecarSuffixes) {
           if (!name.endsWith(suffix)) continue;
           const base = p.slice(0, -suffix.length);
-          if (!existsSync(base)) rmSync(p, { force: true });
+          if (!existsSync(base) && statSync(p).mtimeMs < cutoff) rmSync(p, { force: true });
           break;
         }
       } catch {

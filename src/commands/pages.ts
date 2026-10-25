@@ -1,3 +1,4 @@
+import { denyManualPurge } from '../core/retention-policy.ts';
 /**
  * gbrain pages — page-level operator commands. v0.26.5+.
  *
@@ -44,6 +45,7 @@ async function runPurgeDeleted(engine: BrainEngine, args: string[]): Promise<voi
     return;
   }
 
+  denyManualPurge();
   const result = await engine.purgeDeletedPages(olderThanHours);
   if (json) {
     console.log(JSON.stringify({ older_than_hours: olderThanHours, count: result.count, slugs: result.slugs }, null, 2));

@@ -395,7 +395,7 @@ export async function runTranscriptsIngest(
               const m = /^-p(\d+)$/.exec(suffix);
               const num = m ? Number(m[1]) : NaN;
               if (Number.isFinite(num) && num > rendered.parts.length) {
-                await engine.deletePage(row.slug, { sourceId: opts.sourceId });
+                await engine.softDeletePage(row.slug, { sourceId: opts.sourceId });
                 result.partsDeleted++;
               }
             }

@@ -1,3 +1,4 @@
+import { denyManualPurge } from './retention-policy.ts';
 import { assertUnmanagedCanonicalWriter } from './persistence/maintenance.ts';
 import { managedPersistenceEnabled } from './persistence/ownership.ts';
 /**
@@ -961,6 +962,7 @@ export async function removeSource(
   }
 
 
+  denyManualPurge();
   await assertUnmanagedCanonicalWriter(engine, 'sources remove');
 
   // Confirmation gate (caller should usually have already shown the impact
@@ -1011,6 +1013,7 @@ export async function removeSource(
     }
   }
 
+  denyManualPurge();
   await engine.executeRaw(`DELETE FROM sources WHERE id = $1`, [opts.id]);
 
   return {
@@ -1103,6 +1106,7 @@ export async function recloneIfMissing(
 
   const state = validateRepoState(src.local_path, remoteUrl);
   if (state === 'healthy') return false;
+  if (existsSync(src.local_path)) denyManualPurge();
 
   // #1881 ownership guard — abort BEFORE any filesystem op. recloneIfMissing
   // deletes local_path; gbrain may only do that to a clone it created, never a

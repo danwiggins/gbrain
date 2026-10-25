@@ -1,3 +1,4 @@
+import { assertAutomaticRetention, denyManualPurge } from './retention-policy.ts';
 import { registerManagedFilesystemEngine } from './persistence/filesystem-guard.ts';
 import { trackPgliteDatabase, PgliteClosingError, notifyPgliteOpened } from './pglite-lifecycle.ts';
 import { mutatePageTag } from './page-state/tags.ts';
@@ -1826,6 +1827,7 @@ export class PGLiteEngine implements BrainEngine {
   }
 
   async deletePage(slug: string, opts?: { sourceId?: string }): Promise<void> {
+    denyManualPurge();
     const sourceId = opts?.sourceId ?? 'default';
     await this.db.query(
       'DELETE FROM pages WHERE slug = $1 AND source_id = $2',
@@ -1840,6 +1842,7 @@ export class PGLiteEngine implements BrainEngine {
    * proves this).
    */
   async deletePages(slugs: string[], opts: { sourceId: string }): Promise<string[]> {
+    denyManualPurge();
     if (slugs.length === 0) return [];
     if (slugs.length > DELETE_BATCH_SIZE) {
       throw new Error(
@@ -1939,6 +1942,7 @@ export class PGLiteEngine implements BrainEngine {
     // Clamp to non-negative integer; cascade through FKs (content_chunks,
     // page_links, chunk_relations) on DELETE.
     const hours = Math.max(0, Math.floor(olderThanHours));
+    if (!opts?.dryRun) assertAutomaticRetention('pages', hours);
     if (opts?.dryRun) {
       // SAME WHERE predicate as the DELETE below (same cutoff arithmetic,
       // same DB now() clock source) — only the verb differs, so preview and

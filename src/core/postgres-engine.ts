@@ -1,3 +1,4 @@
+import { assertAutomaticRetention, denyManualPurge } from './retention-policy.ts';
 import { tryAcquirePoolLongHold, PoolCapacityError } from './pool-budget.ts';
 import { mutatePageTag } from './page-state/tags.ts';
 import type { PageKey, PageSnapshot, PageSnapshotOptions, PageWriteOptions } from './page-state/types.ts';
@@ -799,6 +800,7 @@ export class PostgresEngine implements BrainEngine {
   }
 
   async deletePage(slug: string, opts?: { sourceId?: string }): Promise<void> {
+    denyManualPurge();
     const sql = this.sql;
     const sourceId = opts?.sourceId ?? 'default';
     await sql`DELETE FROM pages WHERE slug = ${slug} AND source_id = ${sourceId}`;
@@ -811,6 +813,7 @@ export class PostgresEngine implements BrainEngine {
    * so the caller can filter pagesAffected.
    */
   async deletePages(slugs: string[], opts: { sourceId: string }): Promise<string[]> {
+    denyManualPurge();
     if (slugs.length === 0) return [];
     if (slugs.length > DELETE_BATCH_SIZE) {
       throw new Error(
@@ -909,6 +912,7 @@ export class PostgresEngine implements BrainEngine {
     // Clamp to non-negative integer; runaway purge protection. The DELETE
     // cascades through content_chunks, page_links, chunk_relations via FKs.
     const hours = Math.max(0, Math.floor(olderThanHours));
+    if (!opts?.dryRun) assertAutomaticRetention('pages', hours);
     if (opts?.dryRun) {
       // SAME WHERE predicate as the DELETE below (same cutoff arithmetic,
       // same DB now() clock source) — only the verb differs, so preview and

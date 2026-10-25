@@ -1,3 +1,4 @@
+import { currentRetentionDecision } from '../retention-policy.ts';
 /**
  * Lock-renewal audit JSONL primitive (v0.41.22.2).
  *
@@ -251,6 +252,9 @@ export function pruneOldLockRenewalAuditFiles(
   daysToKeep = 30,
   now: Date = new Date(),
 ): { removed: number; kept: number } {
+  const decision = currentRetentionDecision('audit-history');
+  if (decision.status === 'retention-held') return { removed: 0, kept: 0 };
+  daysToKeep = Math.max(daysToKeep, decision.hours! / 24);
   const dir = resolveAuditDir();
   const cutoff = now.getTime() - daysToKeep * 86400_000;
   let removed = 0;

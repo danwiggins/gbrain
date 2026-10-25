@@ -1,3 +1,4 @@
+import { assertAutomaticRetention } from './retention-policy.ts';
 import { createHash } from 'crypto';
 import type { BrainEngine } from './engine.ts';
 import { withRetry, BULK_RETRY_OPTS, RetryAbortError } from './retry.ts';
@@ -490,6 +491,7 @@ export async function purgeStaleCheckpoints(
   engine: BrainEngine,
   ttlDays = 7,
 ): Promise<number> {
+  assertAutomaticRetention('checkpoints', ttlDays * 24);
   try {
     // Delete stale parents; the op_checkpoint_paths FK (ON DELETE CASCADE)
     // drops their child rows automatically. The FK also guarantees no child

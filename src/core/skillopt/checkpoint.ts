@@ -1,3 +1,4 @@
+import { currentRetentionDecision } from '../retention-policy.ts';
 /**
  * SkillOpt run checkpoint. Lightweight per-run state for --resume support.
  *
@@ -86,6 +87,9 @@ export function deleteCheckpoint(skillsDir: string, skillName: string, runId: st
  * dream cycle's purge phase. Returns the count of removed files.
  */
 export function gcStaleCheckpoints(skillsDir: string, maxAgeDays: number = 7): number {
+  const decision = currentRetentionDecision('checkpoints');
+  if (decision.status === 'retention-held') return 0;
+  maxAgeDays = Math.max(maxAgeDays, decision.hours! / 24);
   if (!fs.existsSync(skillsDir)) return 0;
   const cutoffMs = Date.now() - maxAgeDays * 86400 * 1000;
   let removed = 0;

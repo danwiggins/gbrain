@@ -1,3 +1,4 @@
+import { assertAutomaticRetention, denyManualPurge } from '../retention-policy.ts';
 import { topologyTransaction } from './topology-transaction.ts';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
@@ -80,6 +81,9 @@ export async function runManagedSourceLifecycle(engine:BrainEngine,input:SourceL
   const intent={...input,requestId:undefined,dryRun:undefined};
   const prior=await priorTopologyChange(engine,principal,requestId,intent);
   if(prior) return topologyReceipt(prior);
+  if(input.operation==='remove') denyManualPurge();
+  if(input.operation==='purge') assertAutomaticRetention('sources');
+  if(input.operation==='reclone') denyManualPurge();
   if(input.requireGitContent&&input.path&&(!isInsideGitRepo(input.path)||!hasTrackedContent(input.path)))
     throw new OperationError('not_a_git_repo','The source path must contain committed Git content. Use --force to register an ordinary directory.');
   if(input.operation==='reclone'||input.operation==='add'&&input.remoteUrl){

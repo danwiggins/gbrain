@@ -1,3 +1,4 @@
+import { currentRetentionDecision } from './retention-policy.ts';
 import { assertUnmanagedCanonicalWriter } from './persistence/maintenance.ts';
 /**
  * github-source — GitHub issues/PR sync for the `github` source kind.
@@ -1132,15 +1133,15 @@ async function deleteStalePages(
   const batchSize = 500;
   for (let i = 0; i < plan.staleSlugs.length; i += batchSize) {
     const batch = plan.staleSlugs.slice(i, i + batchSize);
-    await deps.engine.deletePages(batch, { sourceId: deps.sourceId });
+    await deps.engine.softDeletePages(batch, { sourceId: deps.sourceId });
     // We own these files (unlike git sources): remove them so a re-add of
     // the same number starts from a clean page.
     for (const slug of batch) {
       const rel = bySlug.get(slug);
       if (!rel) continue;
       try {
-        const { rmSync } = await import('node:fs');
-        rmSync(join(deps.cfg.dir, rel), { force: true });
+        // Retained with its tombstone; no qualified physical source purge exists yet.
+        currentRetentionDecision('source-content');
       } catch { /* best-effort */ }
     }
   }
@@ -1453,10 +1454,11 @@ async function refreshSingleItem(
       [deps.sourceId, slug],
     );
     if (rows.length > 0) {
-      await deps.engine.deletePages([slug], { sourceId: deps.sourceId });
+      await deps.engine.softDeletePages([slug], { sourceId: deps.sourceId });
       summary.deleted += rows.length;
     }
-    rmSync(filePath, { force: true });
+    // Preserve the source artifact behind the retained tombstone.
+    currentRetentionDecision('source-content');
     return;
   }
   const data = await fetchItemData(repo, item.number, item.kind, deps.client, { signal: deps.opts.signal });

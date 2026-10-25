@@ -1,3 +1,4 @@
+import { assertAutomaticRetention } from '../retention-policy.ts';
 import { topologyTransaction } from './topology-transaction.ts';
 import { existsSync, lstatSync, renameSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -170,7 +171,7 @@ export async function finishTopologyClone(engine:BrainEngine,id:string,hooks:Clo
     const aside=treeHash(record.aside);
     if(aside!==null&&aside!==record.beforeHash)throw new OperationError('recovery_required','The retained old checkout changed; cleanup requires inspection.');
     if(existsSync(record.stage))throw new OperationError('recovery_required','Unexpected staging bytes remain after clone commitment.');
-    if(aside!==null){assertRetainedRoot(record,record.aside);rmSync(record.aside,{recursive:true,force:true});}
+    if(aside!==null){assertAutomaticRetention('recovery-artifacts');assertRetainedRoot(record,record.aside);rmSync(record.aside,{recursive:true,force:true});}
     flushTopologyDirectory(dirname(record.target));
     await topologyTransaction(engine,async tx=>{await guard(tx,row,record);await releaseReservation(tx,row,record,'committed');});
     return readChange(engine,id);
@@ -191,7 +192,7 @@ export async function recoverSourceTopologies(engine:BrainEngine,opts:{hostId?:s
   let recovered=0;
   for(const row of rows){
     try{await withTopologyLocks(engine,row.source_id,async()=>{const done=await finishTopologyClone(engine,row.id);if(!done.recovery)recovered++;},undefined,0);}
-    catch(error){if(!(error instanceof OperationError&&['write_pending','recovery_required'].includes(error.code)))throw error;}
+    catch(error){if(!(error instanceof OperationError&&['write_pending','recovery_required','retention_held'].includes(error.code)))throw error;}
   }
   return recovered;
 }

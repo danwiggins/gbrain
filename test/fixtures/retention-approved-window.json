@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "state": "approved-window",
+  "approval": { "record": "synthetic-qualification-only-no-production-authorization", "approvedBy": "isolated-fixture", "approvedAt": "2026-10-25T00:00:00Z" },
+  "classes": {
+    "pages": { "hours": 72, "backupRecoveryDependency": "synthetic fixture backup only" },
+    "sources": { "hours": 72, "backupRecoveryDependency": "synthetic fixture backup only" },
+    "checkpoints": { "hours": 168, "backupRecoveryDependency": "synthetic fixture resume manifest only" }
+  }
+}
