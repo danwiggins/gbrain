@@ -1,4 +1,4 @@
-﻿/** Actual native HTTP/OAuth qualification. Must run through engine_sandbox.py. */
+/** Actual native HTTP/OAuth qualification. Must run through engine_sandbox.py. */
 import { test, expect } from 'bun:test';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -98,8 +98,9 @@ test('native client_credentials HTTP contract, authorization, attribution and re
     expect(whoA.source_id).toBe('default');
     expect(whoA.federated_read).toEqual(['default']);
     const initialized = await rpc(a, 'initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'qualification', version: '1' } });
-    console.log('NATIVE_INITIALIZE', JSON.stringify(initialized));
-    console.log('NATIVE_WHOAMI', JSON.stringify(whoA));
+    expect(initialized.protocolVersion).toBe('2025-03-26');
+    console.log('NATIVE_INITIALIZE', JSON.stringify({ protocolVersion: initialized.protocolVersion, serverInfo: initialized.serverInfo }));
+    console.log('NATIVE_WHOAMI', JSON.stringify({ transport: whoA.transport, scopes: whoA.scopes, source_id: whoA.source_id, federated_read: whoA.federated_read, allowed_operations: whoA.allowed_operations }));
     // The generated registry is the source for this negative scope matrix.
     const adminOps = operations.filter(op => op.scope === 'admin' && !op.localOnly);
     expect(adminOps.length).toBeGreaterThan(10);
@@ -111,9 +112,14 @@ test('native client_credentials HTTP contract, authorization, attribution and re
     const catalog = await rpc(a, 'tools/list');
     for (const op of adminOps) expect(catalog.tools.map((t: any) => t.name)).not.toContain(op.name);
     expect(catalog.tools.map((t: any) => t.name)).toContain('put_page');
-    const control = await call(operator, 'get_config');
-    expect(decoded(control).error).not.toBe('insufficient_scope');
+    const control = await call(operator, 'get_stats');
+    expect(control.isError).not.toBe(true);
+    expect(decoded(control).pages).toBeDefined();
     for (const token of [a, b]) {
+      for (const path of ['/admin/api/api-keys', '/admin/api/register-client', '/admin/api/rescope-client', '/admin/api/update-client-ttl']) {
+        const denied = await fetch(`${BASE}${path}`, { method: 'POST', headers: { ...headers, Authorization: `Bearer ${token}` }, body: '{}' });
+        expect(denied.status).toBe(401);
+      }
       const denial = await fetch(`${BASE}/admin/api/revoke-client`, { method: 'POST',
         headers: { ...headers, Authorization: `Bearer ${token}` }, body: JSON.stringify({ clientId: clients[2].id }) });
       expect(denial.status).toBe(401);
@@ -127,7 +133,7 @@ test('native client_credentials HTTP contract, authorization, attribution and re
     const firstResult = await call(a, 'put_page', create);
     expect(firstResult.isError).not.toBe(true);
     const first = decoded(firstResult);
-    console.log('NATIVE_CREATE', JSON.stringify(first));
+    console.log('NATIVE_CREATE', JSON.stringify({ state: first.state, revision: first.revision, request_id: first.request_id, source_id: first.source_id, persistence: first.persistence }));
     expect(first.state).toBe('committed');
     const update = { ...create, content: 'Second shared body', expected_revision: first.revision, request_id: randomUUID() };
     const secondResult = await call(b, 'put_page', update);
@@ -150,6 +156,8 @@ test('native client_credentials HTTP contract, authorization, attribution and re
     expect(foreign.isError).toBe(true);
     expect(decoded(foreign).error).toBe('not_found');
     expect(decoded(await call(a, 'get_write_request', { request_id: create.request_id })).state).toBe('committed');
+    const versions = decoded(await call(b, 'get_versions', { slug: create.slug }));
+    expect(versions.some((v: any) => v.compiled_truth === 'First shared body')).toBe(true);
     const login = await fetch(`${BASE}/admin/login`, { method: 'POST', headers, body: JSON.stringify({ token: BOOTSTRAP }) });
     expect(login.status).toBe(200);
     const cookie = login.headers.get('set-cookie')!.split(';')[0];
@@ -169,7 +177,7 @@ test('native client_credentials HTTP contract, authorization, attribution and re
     expect(Date.now() - revokedAt).toBeLessThan(60_000);
     expect(decoded(await call(b, 'get_write_request', { request_id: update.request_id })).state).toBe('committed');
     const stopped = once(server, 'exit'); server.kill('SIGTERM'); await stopped; server = undefined;
-    const config = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'));
+    const config = JSON.parse(readFileSync(join(home, '.gbrain', 'config.json'), 'utf8'));
     const engine = new PGLiteEngine();
     await engine.connect(config);
     try {
