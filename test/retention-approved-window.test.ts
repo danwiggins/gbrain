@@ -1,3 +1,4 @@
+import { runCycle } from '../src/core/cycle.ts';
 import { runJobs } from '../src/commands/jobs.ts';
 import { MinionQueue } from '../src/core/minions/queue.ts';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -86,4 +87,12 @@ test('actual automatic job history expiry respects the approved window', async (
   expect(result.purged_jobs_count).toBe(1);
   expect(await queue.getJob(fresh.id)).not.toBeNull();
   expect(await queue.getJob(expired.id)).toBeNull();
+});
+
+test('partially approved purge reports real work and held classes honestly', async () => {
+  await engine.putPage('partial-approved-purge', { type: 'note', title: 'Fixture', compiled_truth: 'fixture', timeline: '', frontmatter: {} });
+  await engine.softDeletePage('partial-approved-purge');
+  await engine.executeRaw("UPDATE pages SET deleted_at=now()-interval '97 hours' WHERE slug='partial-approved-purge'");
+  const report = await runCycle(engine, { brainDir: null, phases: ['purge'] });
+  expect(report.phases[0]).toMatchObject({ status: 'warn', details: { status: 'retention-held', purged_pages_count: 1 } });
 });

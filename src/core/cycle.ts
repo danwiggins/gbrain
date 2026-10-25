@@ -1663,8 +1663,9 @@ async function runPhasePurge(engine: BrainEngine, dryRun: boolean): Promise<Phas
   try {
     const { runRetentionPurge } = await import('./retention-maintenance.ts');
     const result = await runRetentionPurge(engine, dryRun);
-    return { phase: 'purge', status: result.status === 'retention-held' ? 'skipped' : 'ok', duration_ms: 0,
-      summary: result.status === 'retention-held' ? 'retention-held: irreversible maintenance held by operator policy' : 'approved retention maintenance completed',
+    const changed = ['purged_pages_count','purged_sources_count','purged_checkpoints_count','purged_jobs_count'].some(key => Number(result[key] ?? 0) > 0);
+    return { phase: 'purge', status: result.status === 'retention-held' ? changed ? 'warn' : 'skipped' : 'ok', duration_ms: 0,
+      summary: result.status === 'retention-held' ? changed ? 'approved retention maintenance ran; other classes retention-held' : 'retention-held: irreversible maintenance held by operator policy' : 'approved retention maintenance completed',
       details: result };
   } catch (e) {
     return { phase: 'purge', status: 'fail', duration_ms: 0, summary: 'retention maintenance failed',
