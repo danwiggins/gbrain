@@ -22,13 +22,14 @@ import { dispatchToolCall } from '../src/mcp/dispatch.ts';
 import { mintLegacyToken } from '../src/core/token-mint.ts';
 
 const home = mkdtempSync(join(tmpdir(), 'gbrain-deployment-policy-'));
-const engine = new PGLiteEngine();
+let engine: PGLiteEngine;
 const sourceId = 'deployment-policy';
 const config = { engine: 'pglite' as const, embedding_disabled: true };
 const context = (remote = false): OperationContext => ({ engine, config, sourceId, remote, dryRun: false,
   logger: { info() {}, warn() {}, error() {} } });
 const page = (body: string) => ({ type: 'note', title: 'Example', compiled_truth: body, timeline: '', frontmatter: {} });
 beforeAll(async () => withEnv({ GBRAIN_HOME: home }, async () => {
+  engine = new PGLiteEngine();
   await engine.connect({}); await engine.initSchema();
   await engine.executeRaw('INSERT INTO sources(id,name) VALUES($1,$1)', [sourceId]);
   await registerLocalWriter(engine, 'cli'); await registerLocalWriter(engine, 'stdio');

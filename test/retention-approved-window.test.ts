@@ -14,8 +14,8 @@ import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { loadRetentionPolicy, withAutomaticRetention } from '../src/core/retention-policy.ts';
 import { runRetentionPurge } from '../src/core/retention-maintenance.ts';
-const engine = new PGLiteEngine();
-beforeAll(async () => { await engine.connect({}); await engine.initSchema(); }, 120_000);
+let engine: PGLiteEngine;
+beforeAll(async () => { engine = new PGLiteEngine(); await engine.connect({}); await engine.initSchema(); }, 120_000);
 afterAll(() => engine.disconnect());
 test('synthetic mounted operator policy drives actual engine strict non-default 96h boundary; manual callers still denied', async () => {
   expect(loadRetentionPolicy().state).toBe('approved-window');

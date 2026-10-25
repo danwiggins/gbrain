@@ -13,9 +13,9 @@ import { MinionQueue } from '../src/core/minions/queue.ts';
 
 const root = mkdtempSync(join(tmpdir(), 'retention-hold-'));
 const db = join(root, 'brain');
-let engine = new PGLiteEngine();
+let engine: PGLiteEngine;
 const input = { type: 'note', title: 'Retention fixture', compiled_truth: 'retained body', timeline: '', frontmatter: {} };
-beforeAll(async () => { await engine.connect({ database_path: db }); await engine.initSchema(); }, 120_000);
+beforeAll(async () => { engine = new PGLiteEngine(); await engine.connect({ database_path: db }); await engine.initSchema(); }, 120_000);
 afterAll(async () => { await engine.disconnect(); rmSync(root, { recursive: true, force: true }); });
 
 describe('operator retention policy', () => {
