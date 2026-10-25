@@ -1,0 +1,187 @@
+﻿/** Actual native HTTP/OAuth qualification. Must run through engine_sandbox.py. */
+import { test, expect } from 'bun:test';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { operations } from '../../src/core/operations.ts';
+import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
+import { keylessBrainEnv } from '../helpers/provider-env.ts';
+
+const BASE = 'http://127.0.0.1:19871';
+const BOOTSTRAP = 'synthetic-qualification-admin-only-0123456789abcdef';
+const headers = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
+function rpcBody(text: string): any {
+  const value = text.trim();
+  if (value.startsWith('{')) return JSON.parse(value);
+  const lines = value.split('\n').filter(line => line.startsWith('data:'));
+  if (!lines.length) throw new Error(`Missing JSON-RPC payload: ${value.slice(0, 200)}`);
+  return JSON.parse(lines.at(-1)!.slice(5));
+}
+function decoded(result: any): any {
+  expect(result.content?.[0]?.type).toBe('text');
+  return JSON.parse(result.content[0].text);
+}
+
+test('native client_credentials HTTP contract, authorization, attribution and revocation', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'gbrain-native-http-qualification-'));
+  const env = keylessBrainEnv(process.env, home, {
+    DATABASE_URL: undefined, GBRAIN_DATABASE_URL: undefined, GBRAIN_REMOTE_CLIENT_SECRET: undefined,
+    GBRAIN_MCP_FORCE_SURFACE: undefined, GBRAIN_ADMIN_BOOTSTRAP_TOKEN: BOOTSTRAP,
+  });
+  let server: ChildProcess | undefined;
+  let logs = '';
+  const clients: { id: string; secret: string }[] = [];
+  const cli = (args: string[]) => {
+    const child = spawnSync(process.execPath, ['--no-env-file', 'run', 'src/cli.ts', ...args], {
+      cwd: process.cwd(), env, encoding: 'utf8', timeout: 90_000,
+    });
+    if (child.status !== 0) throw new Error(`Native CLI ${args[0]} failed: ${child.stderr.slice(-1800)}`);
+    return child.stdout;
+  };
+  const rpc = async (token: string, method: string, params: any = {}) => {
+    const response = await fetch(`${BASE}/mcp`, { method: 'POST',
+      headers: { ...headers, Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    });
+    expect(response.status).toBe(200);
+    const body = rpcBody(await response.text());
+    expect(body.error).toBeUndefined();
+    return body.result;
+  };
+  const call = (token: string, name: string, args: any = {}) => rpc(token, 'tools/call', { name, arguments: args });
+  const mint = async (client: { id: string; secret: string }, scope = 'read write') => {
+    const response = await fetch(`${BASE}/token`, { method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'client_credentials', client_id: client.id,
+        client_secret: client.secret, scope }),
+    });
+    expect(response.status).toBe(200);
+    const body: any = await response.json();
+    expect(body.token_type.toLowerCase()).toBe('bearer');
+    expect(body.scope.split(' ').sort()).toEqual(scope.split(' ').sort());
+    return body.access_token as string;
+  };
+  try {
+    cli(['init', '--pglite', '--no-embedding', '--non-interactive']);
+    for (const name of ['content-a', 'content-b', 'operator-fixture']) {
+      const output = cli(['auth', 'register-client', `qualification-${name}`,
+        '--grant-types', 'client_credentials', '--scopes', name === 'operator-fixture' ? 'admin' : 'read write',
+        '--source', 'default', '--federated-read', 'default',
+        '--token-endpoint-auth-method', 'client_secret_post']);
+      const id = output.match(/Client ID:\s+(\S+)/)?.[1];
+      const secret = output.match(/Client Secret:\s+(\S+)/)?.[1];
+      if (!id || !secret) throw new Error('Native CLI did not yield client credentials');
+      clients.push({ id, secret });
+      cli(['auth', 'rescope-client', id, '--surface', 'full']);
+    }
+    server = spawn(process.execPath, ['--no-env-file', 'run', 'src/cli.ts', 'serve', '--http',
+      '--bind', '127.0.0.1', '--port', '19871', '--public-url', BASE, '--surface', 'full'],
+      { cwd: process.cwd(), env, stdio: ['ignore', 'pipe', 'pipe'] });
+    server.stderr?.on('data', chunk => { logs = (logs + chunk.toString()).slice(-8000); });
+    let ready = false;
+    for (let i = 0; i < 120; i++) {
+      if (server.exitCode !== null) throw new Error(`Server exited before readiness: ${logs}`);
+      try { if ((await fetch(`${BASE}/health`)).ok) { ready = true; break; } } catch {}
+      await Bun.sleep(250);
+    }
+    if (!ready) throw new Error(`Server readiness failed: ${logs}`);
+    const [a, b, operator] = await Promise.all([mint(clients[0]), mint(clients[1]), mint(clients[2], 'admin')]);
+    expect(clients[0].id).not.toBe(clients[1].id);
+    const whoA = decoded(await call(a, 'whoami'));
+    const whoB = decoded(await call(b, 'whoami'));
+    expect(whoA.client_id).toBe(clients[0].id);
+    expect(whoB.client_id).toBe(clients[1].id);
+    expect(whoA.transport).toBe('oauth');
+    expect(whoA.source_id).toBe('default');
+    expect(whoA.federated_read).toEqual(['default']);
+    const initialized = await rpc(a, 'initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'qualification', version: '1' } });
+    console.log('NATIVE_INITIALIZE', JSON.stringify(initialized));
+    console.log('NATIVE_WHOAMI', JSON.stringify(whoA));
+    // The generated registry is the source for this negative scope matrix.
+    const adminOps = operations.filter(op => op.scope === 'admin' && !op.localOnly);
+    expect(adminOps.length).toBeGreaterThan(10);
+    for (const op of adminOps) {
+      const result = await call(a, op.name);
+      expect(result.isError).toBe(true);
+      expect(decoded(result).error).toBe('insufficient_scope');
+    }
+    const catalog = await rpc(a, 'tools/list');
+    for (const op of adminOps) expect(catalog.tools.map((t: any) => t.name)).not.toContain(op.name);
+    expect(catalog.tools.map((t: any) => t.name)).toContain('put_page');
+    const control = await call(operator, 'get_config');
+    expect(decoded(control).error).not.toBe('insufficient_scope');
+    for (const token of [a, b]) {
+      const denial = await fetch(`${BASE}/admin/api/revoke-client`, { method: 'POST',
+        headers: { ...headers, Authorization: `Bearer ${token}` }, body: JSON.stringify({ clientId: clients[2].id }) });
+      expect(denial.status).toBe(401);
+    }
+    for (const path of ['/ingest', '/webhooks/github']) {
+      const denial = await fetch(`${BASE}${path}`, { method: 'POST', headers: { ...headers, Authorization: `Bearer ${a}` }, body: '{}' });
+      expect(denial.status).toBe(403);
+      expect((await denial.json() as any).error).toBe('permission_denied');
+    }
+    const create = { slug: 'qualification/shared', content: 'First shared body', request_id: randomUUID(), source_id: 'default' };
+    const firstResult = await call(a, 'put_page', create);
+    expect(firstResult.isError).not.toBe(true);
+    const first = decoded(firstResult);
+    console.log('NATIVE_CREATE', JSON.stringify(first));
+    expect(first.state).toBe('committed');
+    const update = { ...create, content: 'Second shared body', expected_revision: first.revision, request_id: randomUUID() };
+    const secondResult = await call(b, 'put_page', update);
+    expect(secondResult.isError).not.toBe(true);
+    const second = decoded(secondResult);
+    expect(second.state).toBe('committed');
+    expect(second.revision).not.toBe(first.revision);
+    const stale = await call(a, 'put_page', { ...update, content: 'Stale lost update', request_id: randomUUID() });
+    expect(stale.isError).toBe(true);
+    expect(decoded(stale).error).toBe('revision_conflict');
+    expect(decoded(await call(a, 'put_page', create)).revision).toBe(first.revision);
+    const reused = await call(a, 'put_page', { ...create, content: 'Changed intent' });
+    expect(reused.isError).toBe(true);
+    for (const token of [a, b, operator]) {
+      const forced = await call(token, 'put_page', { slug: 'qualification/forced', content: 'Must not persist', force: true, request_id: randomUUID() });
+      expect(forced.isError).toBe(true);
+      expect(decoded(forced).error).toBe('permission_denied');
+    }
+    const foreign = await call(b, 'get_write_request', { request_id: create.request_id });
+    expect(foreign.isError).toBe(true);
+    expect(decoded(foreign).error).toBe('not_found');
+    expect(decoded(await call(a, 'get_write_request', { request_id: create.request_id })).state).toBe('committed');
+    const login = await fetch(`${BASE}/admin/login`, { method: 'POST', headers, body: JSON.stringify({ token: BOOTSTRAP }) });
+    expect(login.status).toBe(200);
+    const cookie = login.headers.get('set-cookie')!.split(';')[0];
+    const revokedAt = Date.now();
+    const revoke = await fetch(`${BASE}/admin/api/revoke-client`, { method: 'POST',
+      headers: { ...headers, Cookie: cookie }, body: JSON.stringify({ clientId: clients[0].id }) });
+    expect(revoke.status).toBe(200);
+    expect(await revoke.json()).toEqual({ revoked: true });
+    for (const name of ['whoami', 'get_write_request', 'put_page']) {
+      const res = await fetch(`${BASE}/mcp`, { method: 'POST', headers: { ...headers, Authorization: `Bearer ${a}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: create } }) });
+      expect(res.status).toBe(401);
+    }
+    const revokedMint = await fetch(`${BASE}/token`, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'client_credentials', client_id: clients[0].id, client_secret: clients[0].secret, scope: 'read write' }) });
+    expect(revokedMint.status).toBe(401);
+    expect(Date.now() - revokedAt).toBeLessThan(60_000);
+    expect(decoded(await call(b, 'get_write_request', { request_id: update.request_id })).state).toBe('committed');
+    const stopped = once(server, 'exit'); server.kill('SIGTERM'); await stopped; server = undefined;
+    const config = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'));
+    const engine = new PGLiteEngine();
+    await engine.connect(config);
+    try {
+      const rows = await engine.executeRaw<any>('SELECT request_id,principal_kind,principal_id,state FROM persistence_requests WHERE request_id=ANY($1::uuid[])', [[create.request_id, update.request_id]]);
+      expect(rows).toHaveLength(2);
+      expect(rows.find(row => row.request_id === create.request_id)).toMatchObject({ principal_kind: 'oauth_client', principal_id: clients[0].id, state: 'committed' });
+      expect(rows.find(row => row.request_id === update.request_id)).toMatchObject({ principal_kind: 'oauth_client', principal_id: clients[1].id, state: 'committed' });
+      expect((await engine.getPage(create.slug, { sourceId: 'default' }))!.compiled_truth).toBe('Second shared body');
+      console.log('HTTP_QUALIFICATION', JSON.stringify({ admin_scope_operations_denied: adminOps.map(op => op.name).sort(), native_oauth: true, helper_injection: false, retained_receipts_after_revocation: rows.length, production_gates_passed: [] }));
+    } finally { await engine.disconnect(); }
+  } finally {
+    if (server) { const stopped = once(server, 'exit'); server.kill('SIGTERM'); await stopped; }
+    rmSync(home, { recursive: true, force: true });
+  }
+}, 300_000);
