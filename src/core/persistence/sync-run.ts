@@ -1,3 +1,4 @@
+import { persistenceEngine } from './deployment-runtime.ts';
 import { randomUUID } from 'node:crypto';
 import type { BrainEngine } from '../engine.ts';
 import type { SyncOpts, SyncResult } from '../../commands/sync.ts';
@@ -73,6 +74,7 @@ async function freezeEntry(engine: BrainEngine, cursor: Cursor, key: string): Pr
 
 /** One immutable page is admitted at a time; foreground writes can never sit behind a whole scan. */
 export async function performManagedSync(engine: BrainEngine, opts: SyncOpts, slice?: { maxPages: number; maxMs: number }): Promise<SyncResult> {
+  engine = persistenceEngine(engine);
   assertPersistenceAccepting(engine);
   validateManagedSyncOptions(opts);
   const context = await resolveManagedSyncContext(engine, opts);

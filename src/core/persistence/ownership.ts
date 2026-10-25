@@ -1,3 +1,4 @@
+import { isDeploymentRuntime } from './deployment-runtime.ts';
 import { randomUUID } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -29,6 +30,7 @@ export function containsPath(root: string, path: string): boolean {
   return !isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`);
 }
 export async function managedPersistenceEnabled(engine: SqlEngine): Promise<boolean> {
+  if (isDeploymentRuntime(engine as BrainEngine)) return true;
   const [row] = await engine.executeRaw<{ enabled: boolean }>('SELECT enabled FROM persistence_brain WHERE singleton=1');
   return row?.enabled === true;
 }

@@ -1,3 +1,4 @@
+import { assertDeploymentOperation } from './persistence/deployment-policy.ts';
 /**
  * Contract-first operation definitions. Single source of truth for CLI, MCP, and tools-json.
  * Each operation defines its schema, handler, and optional CLI hints.
@@ -313,6 +314,11 @@ const OP_AREAS: Record<string, string> = {
   request_tools: 'discovery',
 };
 for (const op of operations) {
+  const handler = op.handler;
+  op.handler = async (ctx, params) => {
+    assertDeploymentOperation(op, params);
+    return handler(ctx, params);
+  };
   if (op.area === undefined && OP_AREAS[op.name] !== undefined) {
     op.area = OP_AREAS[op.name];
   }

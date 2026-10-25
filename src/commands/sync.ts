@@ -3454,7 +3454,7 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
           await importOnePath(engine, path);
         }
       } else {
-        const { PostgresEngine } = await import('../core/postgres-engine.ts');
+        const { createEngine } = await import('../core/engine-factory.ts');
         const { resolvePoolSize } = await import('../core/db.ts');
         const workerPoolSize = Math.min(2, resolvePoolSize(2));
         const workerCount = Math.min(effectiveConcurrency, importsToDo.length);
@@ -3463,14 +3463,14 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
         // Q4 (v0.22.13): banner on stderr so stdout stays clean for --json.
         serr(`  Parallel sync: ${workerCount} workers for ${importsToDo.length} files`);
 
-        const workerEngines: InstanceType<typeof PostgresEngine>[] = [];
+        const workerEngines: BrainEngine[] = [];
         try {
           // Connect workers one-by-one rather than Promise.all so a partial
           // failure leaves us with the connected ones in workerEngines for
           // the finally-block cleanup. The original code lost track of
           // already-connected engines on any one failure.
           for (let i = 0; i < workerCount; i++) {
-            const eng = new PostgresEngine();
+            const eng = await createEngine({ engine: 'postgres' });
             await eng.connect({ database_url: databaseUrl, poolSize: workerPoolSize });
             workerEngines.push(eng);
           }

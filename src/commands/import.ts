@@ -726,7 +726,7 @@ export async function runImport(
           await processFile(engine, file);
         }
       } else {
-        const { PostgresEngine } = await import('../core/postgres-engine.ts');
+        const { createEngine } = await import('../core/engine-factory.ts');
         const { resolvePoolSize } = await import('../core/db.ts');
         // Each child keeps the established two-connection pool. GBRAIN_POOL_SIZE
         // controls the parent pool; GBRAIN_MAX_CONNECTIONS clamps the child
@@ -738,11 +738,11 @@ export async function runImport(
         // leaves us with the connected ones already pushed onto workerEngines
         // for the finally-block cleanup. The prior Promise.all could leak any
         // engine that connected before another's connect() rejected.
-        const workerEngines: InstanceType<typeof PostgresEngine>[] = [];
+        const workerEngines: BrainEngine[] = [];
         try {
           for (let i = 0; i < actualWorkers; i++) {
             if (signal?.aborted) break;
-            const eng = new PostgresEngine();
+            const eng = await createEngine({ engine: 'postgres' });
             await eng.connect({ database_url: databaseUrl, poolSize: workerPoolSize });
             workerEngines.push(eng);
           }

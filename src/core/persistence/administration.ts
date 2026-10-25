@@ -1,3 +1,4 @@
+import { persistenceEngine } from './deployment-runtime.ts';
 /** Trusted local administration, shared by direct CLI and its authenticated resident proxy. */
 import { isAbsolute, join } from 'node:path';
 import type { BrainEngine } from '../engine.ts';
@@ -56,6 +57,7 @@ async function registrationGrant(engine: BrainEngine, params: Record<string, unk
 
 export async function runPersistenceAdministration(engine: BrainEngine, operation: PersistenceAdminOperation,
   params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  engine = persistenceEngine(engine);
   if (operation === 'writer_sync') return (await import('./sync-administration.ts')).runAuthenticatedSyncSlice(engine, params);
   if (operation === 'source_add' || operation === 'source_lifecycle') {
     const { managedPersistenceEnabled } = await import('./ownership.ts');

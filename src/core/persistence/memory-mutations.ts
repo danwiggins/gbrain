@@ -1,3 +1,4 @@
+import { persistenceEngine } from './deployment-runtime.ts';
 import { randomUUID } from 'node:crypto';
 import type { OperationContext } from '../ops/contract.ts';
 import { OperationError, verbError } from '../ops/contract.ts';
@@ -46,6 +47,7 @@ async function submission(ctx: OperationContext, operation: string, params: Reco
 }
 
 export async function submitRememberMutation(ctx: OperationContext, params: Record<string, unknown>, waitMs?: number): Promise<Record<string, unknown>> {
+  ctx = { ...ctx, engine: persistenceEngine(ctx.engine) };
   registerMutationPreparer('remember', prepareMemoryMutation);
   const sub = await submission(ctx, 'remember', params);
   if (sub.prior) return writeResponse(await waitForWrite(ctx.engine, sub.prior, ctx.config, waitMs));
@@ -95,6 +97,7 @@ interface WithdrawalTarget { id: number; entity_slug: string | null; source_mark
 
 /** Withdrawal commits independently of filesystem ownership and request FIFO. */
 export async function submitForgetMutation(ctx: OperationContext, operation: 'forget' | 'forget_fact', params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  ctx = { ...ctx, engine: persistenceEngine(ctx.engine) };
   const sub = await submission(ctx, operation, params);
   if (sub.prior) return writeResponse(sub.prior);
   const { p, sourceId, principal, callerIntent, requestId } = sub;

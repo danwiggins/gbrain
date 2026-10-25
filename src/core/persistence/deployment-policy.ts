@@ -38,3 +38,13 @@ export function denyUncoordinatedUpload(): never {
   throw new OperationError('permission_denied', 'This upload path is disabled pending a reviewed durable mutation contract.',
     'Use put_page or capture with a retained request_id and the revision actually edited.');
 }
+
+/** All registry callers, including unrestricted OAuth clients and local agents. */
+export function assertDeploymentOperation(operation: { name: string; scope?: string }, params: Record<string, unknown>): void {
+  if (operation.name === 'request_tools' && params.mutating === true) {
+    throw new OperationError('permission_denied', 'Dynamic mutation-surface enrollment is disabled by deployment policy.');
+  }
+  if (operation.scope !== 'read' && operation.scope !== undefined && !PAGE_MUTATIONS.has(operation.name)) {
+    throw new OperationError('permission_denied', 'This operation is disabled pending a reviewed durable persistence contract.');
+  }
+}

@@ -1,3 +1,4 @@
+import { deploymentRuntime } from './persistence/deployment-runtime.ts';
 import type { BrainEngine } from './engine.ts';
 import type { EngineConfig } from './types.ts';
 import { registerChatUsageSink, makeEngineChatUsageSink } from './ai/chat-usage.ts';
@@ -43,5 +44,5 @@ export async function createEngine(config: EngineConfig): Promise<BrainEngine> {
     await origDisconnect();
   };
 
-  return engine;
+  return deploymentRuntime(engine);
 }

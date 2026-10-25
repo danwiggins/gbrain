@@ -1,3 +1,4 @@
+import { persistenceEngine } from './deployment-runtime.ts';
 import { assertAutomaticRetention, denyManualPurge } from '../retention-policy.ts';
 import { topologyTransaction } from './topology-transaction.ts';
 import { randomUUID } from 'node:crypto';
@@ -68,6 +69,7 @@ export async function installTopologyBinding(tx:BrainEngine,sourceId:string,inca
 
 /** One source transition; shared-root members are fenced and invalidated together. */
 export async function runManagedSourceLifecycle(engine:BrainEngine,input:SourceLifecycleInput):Promise<Record<string,unknown>>{
+  engine = persistenceEngine(engine);
   if(!['add','claim','archive','restore','remove','purge','rebind','reclone'].includes(input.operation)) throw new OperationError('invalid_params','Unknown source lifecycle operation.');
   for(const key of ['dryRun','refederate','confirmDestructive','createDirectory','expiredOnly','requireGitContent'] as const) if(input[key]!==undefined&&typeof input[key]!=='boolean') throw new OperationError('invalid_params',`${key} must be a boolean.`);
   for(const key of ['path','name','expectedIncarnation','requestId','remoteUrl'] as const) if(input[key]!==undefined&&(typeof input[key]!=='string'||input[key]!.length>8192)) throw new OperationError('invalid_params',`${key} must be a bounded string.`);

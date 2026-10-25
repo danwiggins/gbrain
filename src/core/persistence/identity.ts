@@ -1,3 +1,4 @@
+import { persistenceEngine } from './deployment-runtime.ts';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync, fsyncSync, linkSync, unlinkSync, renameSync } from 'node:fs';
@@ -58,6 +59,7 @@ async function brainIdentity(engine: SqlEngine): Promise<string> {
   return brain.brain_id;
 }
 export async function registerLocalWriter(engine: BrainEngine, lane: 'cli' | 'stdio', grant = defaultGrant(), replace = false): Promise<LocalRegistration> {
+  engine = persistenceEngine(engine);
   const brain = await brainIdentity(engine);
   const path = join(persistenceHome(), `${brain}.${lane}.json`);
   if (!replace) return ensureLocalWriter(engine, lane, grant, path);
@@ -135,6 +137,7 @@ export async function verifyLocalWriter(engine: SqlEngine, local: LocalRegistrat
   return { principal: { kind: row.lane === 'cli' ? 'local_cli' : 'local_stdio', id: local.id }, grant: row.grant_ceiling, remote: row.lane !== 'cli' };
 }
 export async function revokeLocalWriter(engine: BrainEngine, id: string): Promise<boolean> {
+  engine = persistenceEngine(engine);
   const rows = await engine.executeRaw('UPDATE persistence_local_writers SET revoked_at=COALESCE(revoked_at,now()) WHERE id=$1::uuid RETURNING id', [id]);
   return rows.length === 1;
 }

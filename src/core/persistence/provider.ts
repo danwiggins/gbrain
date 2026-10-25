@@ -1,3 +1,4 @@
+import { persistenceEngine } from './deployment-runtime.ts';
 import type { BrainEngine } from '../engine.ts';
 import type { GBrainConfig } from '../config.ts';
 import { operations } from '../operations.ts';
@@ -13,6 +14,7 @@ import { runPersistenceAdministration } from './administration.ts';
 
 /** Resident lifecycle owns the consumer; each connection proves its own durable registration. */
 export async function createPersistenceIpcProvider(engine: BrainEngine, config: GBrainConfig): Promise<PersistenceIpcProvider> {
+  engine = persistenceEngine(engine);
   for (const lane of ['cli', 'stdio'] as const) {
     try { await registerLocalWriter(engine, lane); }
     catch (error) {

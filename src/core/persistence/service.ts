@@ -1,3 +1,4 @@
+import { persistenceEngine } from './deployment-runtime.ts';
 import type { BrainEngine } from '../engine.ts';
 import type { GBrainConfig } from '../config.ts';
 import { OperationError } from '../ops/contract.ts';
@@ -14,6 +15,7 @@ const services = new WeakMap<BrainEngine, Service>();
 const preparers = new Map<string, PrepareMutation>();
 export function registerMutationPreparer(operation: string, prepare: PrepareMutation): void { preparers.set(operation, prepare); }
 export function startPersistenceConsumer(engine: BrainEngine, config: GBrainConfig): PersistenceConsumer {
+  engine = persistenceEngine(engine);
   const prior = services.get(engine);
   if (prior) {
     if (prior.stopping) throw new OperationError('unavailable', 'The persistence owner is closing.');
@@ -42,6 +44,7 @@ export function startPersistenceConsumer(engine: BrainEngine, config: GBrainConf
   return consumer;
 }
 export async function stopPersistenceConsumer(engine: BrainEngine): Promise<void> {
+  engine = persistenceEngine(engine);
   const service = services.get(engine);
   if (!service) return;
   service.stopping = true;
@@ -49,6 +52,7 @@ export async function stopPersistenceConsumer(engine: BrainEngine): Promise<void
 }
 /** Reset fixtures and drained lifecycle owners may discard a stopped service. */
 export async function disposePersistenceConsumer(engine: BrainEngine): Promise<void> {
+  engine = persistenceEngine(engine);
   const service = services.get(engine);
   await stopPersistenceConsumer(engine);
   if (service && services.get(engine) === service) discardStoppedService(engine, service);
@@ -57,18 +61,22 @@ function discardStoppedService(engine: BrainEngine, service: Service): void {
   service.unregisterStop?.(); service.unregisterReopen?.(); services.delete(engine);
 }
 export function foregroundWriteCompletions(engine: BrainEngine, worktreeId: string): number {
+  engine = persistenceEngine(engine);
   return services.get(engine)?.consumer.foregroundCompletions(worktreeId) ?? 0;
 }
 export function persistenceConsumerStatus(engine: BrainEngine) {
+  engine = persistenceEngine(engine);
   const service = services.get(engine);
   return service ? { state: service.stopping ? 'closing' : 'open', ...service.consumer.status() }
     : { state: 'not_running', accepting: false, active_preparations: 0, active_worktrees: 0 };
 }
 export function assertPersistenceAccepting(engine: BrainEngine): void {
+  engine = persistenceEngine(engine);
   if (services.get(engine)?.stopping) throw new OperationError('unavailable', 'The persistence owner is closing. Retry the same request_id after restart.');
 }
 /** The waiter never owns a provider, database connection, or kernel lock. */
 export async function waitForWrite(engine: BrainEngine, row: WriteRequest, config: GBrainConfig, waitMs = 5000): Promise<WriteRequest> {
+  engine = persistenceEngine(engine);
   if (isTerminal(row)) return row;
   startPersistenceConsumer(engine, config);
   const deadline = performance.now() + waitMs;

@@ -1,3 +1,4 @@
+import { isDeploymentRuntime } from './deployment-runtime.ts';
 import { existsSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { acquireLock, releaseLock } from '../pglite-lock.ts';
@@ -7,6 +8,8 @@ import type { SqlEngine } from './model.ts';
 
 /** Refuse unsupported multi-stage writers before providers, files or git change. */
 export async function assertUnmanagedCanonicalWriter(engine: SqlEngine, operation: string): Promise<void> {
+  if (isDeploymentRuntime(engine as import('../engine.ts').BrainEngine)) throw new OperationError('writer_coordinator_required',
+    `${operation} is disabled in the deployment runtime until it has a reviewed durable persistence contract.`);
   const rows = await engine.executeRaw<{ enabled: boolean }>('SELECT enabled FROM persistence_brain WHERE singleton=1');
   if (rows?.[0]?.enabled) throw new OperationError('writer_coordinator_required',
     `${operation} cannot mutate a managed brain through the legacy writer.`,

@@ -1,3 +1,4 @@
+import { persistenceEngine } from './persistence/deployment-runtime.ts';
 import type { BrainEngine } from './engine.ts';
 
 /**
@@ -30,6 +31,7 @@ export type SqlQuery = (strings: TemplateStringsArray, ...values: SqlValue[]) =>
  * auto-stringify path that caused the original silent-data-loss incident.
  */
 export function sqlQueryForEngine(engine: BrainEngine): SqlQuery {
+  engine = persistenceEngine(engine);
   return async (strings: TemplateStringsArray, ...values: SqlValue[]) => {
     for (const value of values) {
       assertSqlValue(value);
