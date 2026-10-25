@@ -8,6 +8,7 @@
 import type { Operation } from './contract.ts';
 import { OperationError } from './contract.ts';
 import { validateFilename, validatePageSlug, validateUploadPath } from './context.ts';
+import { denyUncoordinatedUpload } from '../persistence/deployment-policy.ts';
 
 // --- File Operations ---
 
@@ -52,6 +53,7 @@ const file_upload: Operation = {
   scope: 'admin',
   localOnly: true,
   handler: async (ctx, p) => {
+    denyUncoordinatedUpload();
     if (ctx.dryRun) return { dry_run: true, action: 'file_upload', path: p.path };
 
     const { readFileSync, statSync } = await import('fs');

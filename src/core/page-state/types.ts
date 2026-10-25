@@ -1,4 +1,5 @@
 import type { GetPageOpts, Page } from '../types.ts';
+import { assertDeploymentForce } from '../persistence/deployment-policy.ts';
 
 /** Opaque logical revisions are independent of timestamps and filesystem hashes. */
 export interface PageMutationPrecondition {
@@ -47,7 +48,7 @@ export function assertPageRevision(snapshot: Pick<PageSnapshot, 'revision'> | nu
     throw new TypeError('expectedRevision must be a UUID revision');
   }
   if (force && expectedRevision !== undefined) throw new TypeError('force and expectedRevision are mutually exclusive');
-  if (force) return;
+  assertDeploymentForce(force);
   const current = snapshot?.revision ?? null;
   if (current !== (expectedRevision?.toLowerCase() ?? null)) throw new PageRevisionConflictError(expectedRevision ?? null, current);
 }

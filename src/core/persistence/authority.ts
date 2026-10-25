@@ -7,6 +7,7 @@ import { coerceLegacyPermissions, normalizeTokenScopes, parseLegacyTokenScope, p
 import { readLocalWriter, currentVerifiedLocalWriter, verifyLocalWriter, type LocalGrant } from './identity.ts';
 import type { Principal, SqlEngine, WriteAuthority, WriteRequest } from './model.ts';
 import { authorizePageVisibility, excludesPrivateWrites } from './page-visibility.ts';
+import { assertDeploymentStoredMutation } from './deployment-policy.ts';
 
 function deny(message: string): never { throw new OperationError('permission_denied', message, 'Inspect the current writer registration and source/operation grants.'); }
 function strings(value: unknown): value is string[] { return Array.isArray(value) && value.every(v => typeof v === 'string'); }
@@ -87,6 +88,7 @@ export async function authorizeWrite(engine: SqlEngine, a: WriteAuthority, opera
   deny('Application authority is unavailable through submitted write requests.');
 }
 export async function authorizeStoredRequest(engine: SqlEngine, row: WriteRequest, lock = false): Promise<void> {
+  assertDeploymentStoredMutation(row);
   const [source] = await engine.executeRaw<{ incarnation: string; archived: boolean }>(
     `SELECT incarnation,archived FROM sources WHERE id=$1${lock ? ' FOR SHARE' : ''}`, [row.source_id]);
   if (!source || source.archived || source.incarnation !== row.source_incarnation) throw new OperationError('source_changed', 'The accepted source is no longer active.');

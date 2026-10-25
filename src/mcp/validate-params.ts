@@ -19,6 +19,10 @@ import { suggestNearest } from '../core/levenshtein.ts';
 
 /** Validate required params exist and have the expected type. Returns null on success, error message on failure. */
 export function validateParams(op: Operation, params: Record<string, unknown>): string | null {
+  if ((op.mutating || op.scope === 'write' || op.scope === 'admin') && params.force !== undefined) {
+    if (typeof params.force !== 'boolean') return 'Parameter "force" must be a boolean';
+    if (!op.params.force) return 'Parameter "force" is not supported by this mutation';
+  }
   for (const [key, def] of Object.entries(op.params)) {
     if (def.required && (params[key] === undefined || params[key] === null)) {
       return `Missing required parameter: ${key}`;
@@ -70,7 +74,9 @@ export function validateParams(op: Operation, params: Record<string, unknown>): 
 export function normalizeOptionalParams(op: Operation, params: Record<string, unknown>): Record<string, unknown> {
   let out: Record<string, unknown> | null = null;
   for (const [key, def] of Object.entries(op.params)) {
-    if (def.required) continue;
+    // Preconditions are never absent idioms: a malformed force must not be
+    // silently removed before the deployment admission policy can inspect it.
+    if (def.required || key === 'force') continue;
     const val = params[key];
     const isAbsentIdiom = val === null || (val === '' && def.type === 'string');
     if (!isAbsentIdiom) continue;

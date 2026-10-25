@@ -8,6 +8,7 @@ import { refreshManagedFilesystemRoots } from './filesystem-guard.ts';
 import { rebuildPendingPageProjections } from '../page-state/projections.ts';
 import { publicationConcurrency } from './pool-capacity.ts';
 import { runPersistenceEffects } from './effects.ts';
+import { assertDeploymentStoredMutation } from './deployment-policy.ts';
 
 export type PrepareMutation = (engine: BrainEngine, row: WriteRequest, config: GBrainConfig) => Promise<PreparedMutation>;
 export class PersistenceConsumer {
@@ -128,6 +129,7 @@ export class PersistenceConsumer {
     }, 10_000);
     interval.unref?.();
     try {
+      assertDeploymentStoredMutation(row);
       const prepared = await this.prepare(this.engine, row, this.config);
       if (!claimLive || this.stopping) { await releaseUnpublishedClaim(this.engine, row, 'consumer_stopping'); return; }
       const done = await publishMutation(this.engine, row, prepared, this.hostId);

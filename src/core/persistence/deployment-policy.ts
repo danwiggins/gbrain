@@ -1,0 +1,40 @@
+import { OperationError } from '../ops/contract.ts';
+import { isTerminal, type WriteRequest } from './model.ts';
+
+/** Deployment-owned code policy. Neither grants, config rows nor request bodies can relax it. */
+export function assertDeploymentForce(force: unknown): void {
+  if (force !== undefined && typeof force !== 'boolean') {
+    throw new OperationError('invalid_params', 'force must be a boolean.');
+  }
+  if (force === true) {
+    throw new OperationError('permission_denied', 'Forced content mutations are disabled by deployment policy.',
+      'Read the current revision and submit a conditional edit with a new request_id.');
+  }
+}
+
+const PAGE_MUTATIONS = new Set([
+  'put_page', 'capture', 'delete_page', 'restore_page', 'revert_version',
+  'add_tag', 'remove_tag', 'add_timeline_entry', 'remember', 'forget', 'forget_fact',
+  'takes_add', 'takes_update', 'takes_supersede', 'takes_resolve',
+]);
+const SYNC_KINDS = new Set(['managed_sync_import', 'managed_sync_delete', 'managed_sync_checkpoint']);
+
+/** Canonical operation names only. A new alias must map here before it can be admitted. */
+export function assertDeploymentMutation(operation: string, intent: Record<string, unknown>): void {
+  assertDeploymentForce(intent.force);
+  if (!PAGE_MUTATIONS.has(operation) && !(operation === 'submit_job' && SYNC_KINDS.has(String(intent.kind)))) {
+    throw new OperationError('permission_denied', 'This mutation has no reviewed deployment persistence contract.');
+  }
+}
+
+/** Terminal receipts are historical facts, including compacted receipts without intent. */
+export function assertDeploymentStoredMutation(row: Pick<WriteRequest, 'state' | 'operation' | 'intent'>): void {
+  if (isTerminal(row)) return;
+  if (!row.intent) throw new OperationError('storage_error', 'A pending mutation lost its retained intent.');
+  assertDeploymentMutation(row.operation, row.intent);
+}
+
+export function denyUncoordinatedUpload(): never {
+  throw new OperationError('permission_denied', 'This upload path is disabled pending a reviewed durable mutation contract.',
+    'Use put_page or capture with a retained request_id and the revision actually edited.');
+}

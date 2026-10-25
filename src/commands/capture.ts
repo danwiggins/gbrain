@@ -155,7 +155,7 @@ Options:
   --json               JSON output for agents
   --request-id UUID     Retry the same logical capture with its original UUID
   --expected-revision UUID  Replace only this version of an existing page
-  --force              Explicitly replace an existing page without a revision
+  --force              Rejected by deployment policy; use --expected-revision
   --help, -h           Show this help
 
 Notes:
@@ -167,7 +167,7 @@ Notes:
     before hashing). The daemon's 24h LRU dedup uses this hash.
   - source_kind in the DB is ALWAYS 'capture-cli' for invocations of this
     command. --source maps to the source_id DB column, NOT to source_kind.
-    Replacing an existing slug requires --expected-revision or --force.
+    Replacing an existing slug requires --expected-revision.
     Keep --request-id unchanged when retrying the same capture.
 
 Examples:

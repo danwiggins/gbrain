@@ -14,6 +14,7 @@ import { withCoordinatedWrite } from './context.ts';
 import { isTerminal, type WriteRequest } from './model.ts';
 import { prepareMemoryMutation } from './memory-prepare.ts';
 import { retryWriteAdmission } from './admission-retry.ts';
+import { assertDeploymentMutation } from './deployment-policy.ts';
 
 export { prepareMemoryMutation } from './memory-prepare.ts';
 /** Only semantic appends without an explicit caller revision can be recomputed. */
@@ -40,6 +41,7 @@ async function submission(ctx: OperationContext, operation: string, params: Reco
     await authorizeStoredRequest(ctx.engine, prior);
     assertReplayIntent(prior, intentDigest({ operation, sourceId, slug: prior.slug, callerIntent }));
   }
+  if (!prior) assertDeploymentMutation(operation, p);
   return { p, requestId, sourceId, principal, callerIntent, prior };
 }
 

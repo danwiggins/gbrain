@@ -18,11 +18,11 @@ export function parseMutationPrecondition(params: Record<string, unknown>): Muta
       'Read the current page and pass its revision unchanged.');
   }
   if (params.force !== undefined && typeof params.force !== 'boolean') {
-    throw new OperationError('invalid_params', 'force must be a boolean.', 'Pass force: true only for an intentional overwrite.');
+    throw new OperationError('invalid_params', 'force must be a boolean.', 'Use the observed revision for a conditional edit.');
   }
   if (expected !== undefined && params.force === true) {
     throw new OperationError('invalid_params', 'expected_revision and force: true are mutually exclusive.',
-      'Use the observed revision for a conditional edit or force: true for an intentional overwrite.');
+      'Use the observed revision for a conditional edit. Forced replacement is disabled by deployment policy.');
   }
   const requestId = parseWriteRequestId(params.request_id);
   return {

@@ -39,7 +39,7 @@ test('remote force cannot overwrite a private target or learn its revision', asy
     const original = await engine.putPage('private', page('private'), { sourceId });
     await expect(submitPageMutation(context(engine), { operation: 'put_page', params: {
       slug: 'private', content: 'Replacement', force: true, request_id: randomUUID(),
-    } })).rejects.toMatchObject({ code: 'page_not_found' });
+    } })).rejects.toMatchObject({ code: 'permission_denied' });
     expect((await engine.getPage('private', { sourceId }))!.knowledge_revision).toBe(original.knowledge_revision);
   }
 });

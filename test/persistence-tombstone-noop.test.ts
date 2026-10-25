@@ -139,7 +139,7 @@ test('restore and repeated delete preserve unexpected tombstone-path bytes, incl
         const localEdit = 'Unexpected replacement file must survive restore and repeated delete.\n';
         writeFileSync(file, localEdit);
         for (const precondition of [{ expected_revision: tombstone.revision }, { force: true }]) {
-          await expect(submit(operation, { slug, ...precondition })).rejects.toMatchObject({ code: 'source_changed' });
+          await expect(submit(operation, { slug, ...precondition })).rejects.toMatchObject({ code: 'force' in precondition ? 'permission_denied' : 'source_changed' });
           expect(readFileSync(file, 'utf8')).toBe(localEdit);
           expect(await engine.readPageSnapshot(slug, { sourceId, includeDeleted: true })).toEqual(tombstone);
         }

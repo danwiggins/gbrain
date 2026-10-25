@@ -6,6 +6,7 @@ import { digest, jsonBytes, requireUuid } from './digest.ts';
 import { authorizeWrite } from './authority.ts';
 import { readJournalLimits } from './limits.ts';
 import { retryWriteAdmission } from './admission-retry.ts';
+import { assertDeploymentMutation, assertDeploymentStoredMutation } from './deployment-policy.ts';
 import {
   isTerminal, principalKey, requestPrincipal,
   type JournalLimits, type Principal, type RecoveryRecord, type RequestState,
@@ -112,7 +113,13 @@ async function prepareAdmission(engine: BrainEngine, input: WriteAdmission, over
       if(topology.length) throw new OperationError('idempotency_conflict','This request_id belongs to a source lifecycle operation.');
     }
     const prior = await getWriteRequest(tx, input.principal, requestId);
-    if (prior) return assertReplayIntent(prior, fingerprint);
+    if (prior) {
+      assertReplayIntent(prior, fingerprint);
+      assertDeploymentStoredMutation(prior);
+      return prior;
+    }
+    assertDeploymentMutation(input.operation, input.callerIntent);
+    assertDeploymentMutation(input.operation, input.intent);
     for (const row of counters) {
       const brain = row.key === 'brain';
       if (Number(row.outstanding_count) + 1 > (brain ? limits.brainOutstanding : limits.principalOutstanding)) throw capacityError(`${brain ? 'brain' : 'principal'} outstanding requests`);

@@ -221,13 +221,13 @@ describe('canonical page state, both engines', () => {
   });
 });
 
-test('revision preconditions distinguish absent, existing and explicit force', () => {
+test('revision preconditions distinguish absent and existing pages and reject deployment force', () => {
   const revision = '10000000-0000-4000-8000-000000000000';
   expect(() => assertPageRevision(null)).not.toThrow();
   expect(() => assertPageRevision({ revision })).toThrow(PageRevisionConflictError);
   expect(() => assertPageRevision(null, { expectedRevision: revision })).toThrow(PageRevisionConflictError);
   expect(() => assertPageRevision({ revision }, { expectedRevision: revision })).not.toThrow();
-  expect(() => assertPageRevision(null, { force: true })).not.toThrow();
+  expect(() => assertPageRevision(null, { force: true })).toThrow('disabled by deployment policy');
   expect(() => assertPageRevision(null, { force: true, expectedRevision: revision })).toThrow('mutually exclusive');
   expect(() => assertPageRevision(null, { expectedRevision: 'not-a-revision' })).toThrow('UUID');
 });

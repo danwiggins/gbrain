@@ -7,7 +7,7 @@
 
 import type { Operation } from './contract.ts';
 import { readPolicyOpts } from './context.ts';
-import { enforceClientSlugFence } from './context.ts';
+import { denyUncoordinatedUpload } from '../persistence/deployment-policy.ts';
 
 // --- Raw Data ---
 
@@ -21,14 +21,7 @@ const put_raw_data: Operation = {
   },
   mutating: true,
   scope: 'write',
-  handler: async (ctx, p) => {
-    enforceClientSlugFence(ctx, p.slug as string, 'put_raw_data');
-    if (ctx.dryRun) return { dry_run: true, action: 'put_raw_data', slug: p.slug, source: p.source };
-    // v0.31.8 (D7 + D21): thread ctx.sourceId.
-    const sourceOpts = ctx.sourceId ? { sourceId: ctx.sourceId } : {};
-    await ctx.engine.putRawData(p.slug as string, p.source as string, p.data as object, sourceOpts);
-    return { status: 'ok' };
-  },
+  handler: async () => denyUncoordinatedUpload(),
 };
 
 const get_raw_data: Operation = {

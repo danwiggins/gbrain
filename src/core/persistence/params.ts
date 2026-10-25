@@ -26,11 +26,11 @@ export const PAGE_MUTATION_PARAMS: Record<string, ParamDef> = {
   },
   expected_revision: {
     type: 'string',
-    description: 'Revision returned by the page read. Required when replacing an existing page unless force is true. Omit both for create-only writes.',
+    description: 'Revision returned by the page read. Required when replacing an existing page. Omit for create-only writes.',
   },
   force: {
     type: 'boolean',
-    description: 'Explicitly overwrite the current revision. Mutually exclusive with expected_revision; does not bypass authorization or the empty-content guard.',
+    description: 'Deployment policy rejects true. Retained for explicit validation and historical receipt replay; use expected_revision for replacements.',
   },
   request_id: WRITE_REQUEST_PARAM,
 };

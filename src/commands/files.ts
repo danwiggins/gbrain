@@ -1,4 +1,5 @@
 import { assertManagedFilesystemWrite } from '../core/persistence/filesystem-guard.ts';
+import { denyUncoordinatedUpload } from '../core/persistence/deployment-policy.ts';
 import { readFileSync, readdirSync, statSync, lstatSync, existsSync, writeFileSync, unlinkSync, mkdirSync, copyFileSync } from 'fs';
 import { join, relative, extname, basename, dirname, resolve } from 'path';
 import { createHash } from 'crypto';
@@ -94,6 +95,7 @@ async function requireStorageBackend(
 
 export async function runFiles(engine: BrainEngine, args: string[]) {
   const subcommand = args[0];
+  if (['upload', 'upload-raw', 'sync', 'mirror', 'unmirror', 'redirect', 'restore', 'clean'].includes(subcommand)) denyUncoordinatedUpload();
 
   switch (subcommand) {
     case 'list':

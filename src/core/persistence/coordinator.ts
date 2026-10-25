@@ -19,6 +19,7 @@ import { queuePublicationEffects } from './effect-journal.ts';
 import { authorizePageVisibility } from './page-visibility.ts';
 import { withNoRepoWriteThroughWarning } from '../write-through.ts';
 import { assertRecoveryStagingAbsent, cleanupRecoveryStaging, recoveryStagingFile, upgradeRecoveryStaging } from './staging.ts';
+import { assertDeploymentStoredMutation } from './deployment-policy.ts';
 
 export interface PreparedMutation {
   sourceExclusive?: boolean;
@@ -92,6 +93,7 @@ export async function publishMutation(engine: BrainEngine, row: WriteRequest, pr
   let published = false;
   let transactionBodyCompleted = false;
   try {
+    assertDeploymentStoredMutation(row);
     if (row.worktree_id) {
       binding = await getWorktreeBinding(engine, row.source_id, hostId);
       if (!binding || binding.owner_host_id !== hostId || !binding.local_path) {
@@ -244,6 +246,14 @@ export async function recoverPublication(engine: BrainEngine, id: string, hostId
       // A delivered or durable terminal outcome is immutable. Only its known
       // temporary files are cleaned; its canonical file is never restored.
       if (isTerminal(current)) return { ...current, blocked_reason: null };
+      // Recover the old bytes even when publication is now prohibited. Never
+      // requeue a rejected older intent, and never alter a terminal receipt.
+      let policyFailure: { code: string; message: string } | undefined;
+      try { assertDeploymentStoredMutation(current); }
+      catch (error) {
+        if (!(error instanceof OperationError)) throw error;
+        policyFailure = { code: error.code, message: error.message };
+      }
       const actual = fileHash(record.path);
       if (actual !== record.beforeHash && actual !== record.afterHash) {
         await tx.executeRaw(`UPDATE persistence_requests SET state='recovering',blocked_reason='unexpected_file_bytes',updated_at=now() WHERE id=$1::uuid`, [id]);
@@ -256,7 +266,7 @@ export async function recoverPublication(engine: BrainEngine, id: string, hostId
       }
       // Withdrawal is authoritative DB state and is never rolled back here.
       assertRecoveryStagingAbsent(record);
-      const failure = terminalError ?? (current.error_code ? {code:current.error_code,message:current.error_message ?? 'Publication failed before database completion.'} : undefined);
+      const failure = policyFailure ?? terminalError ?? (current.error_code ? {code:current.error_code,message:current.error_message ?? 'Publication failed before database completion.'} : undefined);
       if (failure) return completeWrite(tx, current, conflictCode(failure.code) ? 'conflict' : 'failed', {}, failure);
       for (const key of ['brain', `worktree:${current.worktree_id}`]) await tx.executeRaw('UPDATE persistence_counters SET recovery_bytes=recovery_bytes-$2 WHERE key=$1', [key, Number(current.recovery_bytes)]);
       const [queued] = await tx.executeRaw<WriteRequest>(`UPDATE persistence_requests SET state='queued',execution_token=NULL,
