@@ -1,3 +1,4 @@
+import { denyManualPurge } from '../core/retention-policy.ts';
 /**
  * `gbrain bootstrap` — the dispatcher tying the bootstrap lane modules into
  * one CLI family (agent-bootstrap plan: D3, G9, B1, CX2-5, A7).
@@ -1757,6 +1758,7 @@ async function runHarness(rest: string[], home: string, runner: ExecRunner, dete
 
 async function runUninstall(ws: string, rest: string[], home: string, runner: ExecRunner): Promise<number> {
   const deleteBrain = rest.includes('--delete-brain');
+  if (deleteBrain) denyManualPurge();
   const yes = rest.includes('--yes');
   const homeFlag = flagValue(rest, '--home');
   const effectiveHome = homeFlag ? resolve(homeFlag) : home;

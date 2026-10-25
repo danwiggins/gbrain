@@ -1,3 +1,4 @@
+import { denyManualPurge } from '../retention-policy.ts';
 /**
  * `gbrain bootstrap uninstall` — receipt-keyed removal of bootstrap-created
  * state [G2, S3#5, A2, CX2-12].
@@ -142,6 +143,7 @@ export interface UninstallResult {
 }
 
 export async function uninstallWorkspace(workspaceDir: string, opts: UninstallOptions = {}): Promise<UninstallResult> {
+  if (opts.deleteBrain === true) denyManualPurge();
   const gbrainHomeDir = opts.gbrainHomeDir ?? configDir();
 
   // --- Home guards, before touching ANYTHING under it -----------------------

@@ -57,6 +57,7 @@ production separation between root, engine UID, and service UIDs.
 | Durable page receipt compaction | `persistence/journal.ts:compactWriteReceipts` retains intent/error/history under hold; approved compaction cannot shorten the class duration. Permanent request IDs/outcomes remain retained as before. |
 | Minion terminal job history and attachments | `minions/queue.ts` holds prune by default, denies manual job/attachment deletion, and retains rows despite content-supplied `remove_on_complete`/`remove_on_fail`; CLI prune is denied and the primitive requires engine automatic context. The retention runner uses at least the approved duration. Jobs carrying attachments remain held until their source artifacts have a qualified expiry path. |
 | Retry and lock-renewal audit history | Both audit TTL collectors hold by default and cannot shorten approved audit-history duration. |
+| Whole-brain uninstall | `commands/bootstrap.ts` and `core/bootstrap/uninstall.ts` deny `--delete-brain` / `deleteBrain: true` before harness teardown or filesystem deletion, including `--yes`. |
 | Engine migration target reset | The raw pages/facts/simple-table reset operations in `commands/migrate-engine.ts` are fenced pending a separately governed operator migration/recovery operation. Source is preserved. |
 | Install/version migration orchestrator | `commands/migrations/index.ts` is a registry, not a deletion handler. Listed migrations perform versioned transformations; they do not run the removed 72h retention sweep. |
 | Bootstrap probe pages | `bootstrap/verify.ts` cleans up by reversible tombstones, rather than bypassing the hard-delete boundary. |
@@ -81,6 +82,7 @@ The following remain outside the retained knowledge/recovery set and keep runnin
   recovery capacity. Committed replacement roots become active; retaining an old copy
   does not leave the writer in recovery forever. Diagnostics report retained artifact
   count and reserved bytes separately from active recovery, without private paths.
+- PGLite reinit preserves the old database through `backupUnmanagedPglite` and refuses managed datastores; it is not an irreversible retention purge.
 - Successful checkpoint clear removes resume bookkeeping only after the operation
   has committed its durable result. Failed/incomplete checkpoint TTL deletion is held.
 - Backup archive/snapshot staging is removed only after archive publication or while

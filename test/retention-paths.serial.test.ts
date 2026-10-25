@@ -1,3 +1,5 @@
+import { uninstallWorkspace } from '../src/core/bootstrap/uninstall.ts';
+import { runBootstrap } from '../src/commands/bootstrap.ts';
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -79,4 +81,15 @@ test('manual CLI, transport operation and direct lifecycle cannot grant purge au
   const purge = pagesOperations.find(op => op.name === 'purge_deleted_pages')!;
   await expect(purge.handler({ engine, remote: false } as any, { older_than_hours: 0 })).rejects.toMatchObject({ code: 'permission_denied' });
   await expect(runManagedSourceLifecycle(engine, { operation: 'remove', sourceId: 'retained-source', confirmDestructive: true })).rejects.toMatchObject({ code: 'permission_denied' });
+});
+
+test('whole-brain uninstall cannot bypass manual purge policy or tear down harness state first', async () => {
+  const sentinel = join(root, 'manual-delete-sentinel'); writeFileSync(sentinel, 'retained');
+  await expect(uninstallWorkspace(root, { deleteBrain: true, confirm: async () => true, gbrainHomeDir: root, homeExplicit: true }))
+    .rejects.toMatchObject({ code: 'permission_denied' });
+  let externalCalls = 0;
+  const code = await runBootstrap(['uninstall', '--delete-brain', '--yes', '--workspace', root, '--home', root],
+    { runner: (async () => { externalCalls++; throw new Error('must not tear down harness'); }) as any });
+  expect(code).not.toBe(0); expect(externalCalls).toBe(0);
+  expect(readFileSync(sentinel, 'utf8')).toBe('retained');
 });
