@@ -260,7 +260,12 @@ export async function compactWriteReceipts(engine: BrainEngine, retentionDays = 
     const [effects]=await tx.executeRaw<{bytes:string}>(`SELECT COALESCE(SUM(octet_length(data::text)+octet_length(kind)+1024),0)::text AS bytes
       FROM persistence_effects WHERE request_id=$1::uuid`,[row.id]);
     const retained=Math.min(Number(current.terminal_reservation),jsonBytes(current.authority)+jsonBytes(current.outcome??{})+Number(effects.bytes)+1024);
-    await tx.executeRaw('UPDATE persistence_requests SET intent=NULL,compacted=true,error_message=NULL,terminal_reservation=$2 WHERE id=$1::uuid',[row.id,retained]);
+    const livePolicy = currentRetentionDecision('receipt-history');
+    if (livePolicy.status === 'retention-held') return 0;
+    const changed = await tx.executeRaw(`UPDATE persistence_requests SET intent=NULL,compacted=true,error_message=NULL,terminal_reservation=$2
+      WHERE id=$1::uuid AND completed_at < now()-($3::double precision*interval '1 day') RETURNING id`,
+      [row.id,retained,Math.max(retentionDays, livePolicy.hours! / 24)]);
+    if (!changed.length) return 0;
     for(const key of keys) await tx.executeRaw('UPDATE persistence_counters SET terminal_bytes=terminal_bytes-$2 WHERE key=$1',[key,Number(current.terminal_reservation)-retained]);
     return 1;
   });
