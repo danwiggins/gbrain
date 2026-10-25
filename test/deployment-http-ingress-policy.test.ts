@@ -24,7 +24,7 @@ test('Express rejects raw writes before body parsing, credentials, providers or 
     const res = { setHeader() {}, getHeader() {}, headersSent: false,
       status(code: number) { status = code; return this; },
       json(value: unknown) { payload = value; resolve(); return this; } };
-    app.handle(req as never, res as never, reject);
+    app(req as never, res as never, reject);
   });
   expect(status).toBe(403); expect(payload).toMatchObject({ error: 'permission_denied' }); expect(advanced).toBe(false);
 });

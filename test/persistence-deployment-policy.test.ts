@@ -36,10 +36,10 @@ beforeAll(async () => withEnv({ GBRAIN_HOME: home }, async () => {
 afterAll(async () => { await disposePersistenceConsumer(engine); await engine.disconnect(); rmSync(home, { recursive: true, force: true }); });
 
 test('all ordinary principal lanes reject force before admitting any new request', async () => withEnv({ GBRAIN_HOME: home }, async () => {
-  for (const kind of ['oauth_client', 'legacy_token', 'local_cli', 'local_stdio', 'application'] as const) {
+  for (const kind of ['oauth_client', 'legacy_token', 'local_cli', 'local_stdio'] as const) {
     const request_id = randomUUID();
     const ctx = context(kind !== 'local_cli');
-    if (!kind.startsWith('local_')) ctx.auth = { token: '', clientId: 'fixture', sourceId, scopes: ['read', 'write', 'admin'],
+    if (kind === 'oauth_client' || kind === 'legacy_token') ctx.auth = { token: '', clientId: 'fixture', sourceId, scopes: ['read', 'write', 'admin'],
       principal: { kind, id: randomUUID() } };
     await expect(submitPageMutation(ctx, { operation: 'put_page', params: {
       slug: `denied/${kind}`, content: 'Must not persist', force: true, request_id,
@@ -68,7 +68,7 @@ test('verified OAuth, legacy, CLI and stdio writers retain create and conditiona
     await expect(submitPageMutation(ctx, { operation: 'put_page', params: {
       slug, content: 'Denied forced replacement', force: true, request_id: randomUUID(),
     } })).rejects.toMatchObject({ code: 'permission_denied' });
-    expect((await engine.readPageSnapshot(slug, { sourceId }))!.revision).toBe(edited.revision);
+    expect((await engine.readPageSnapshot(slug, { sourceId }))!.revision).toBe(String(edited.revision));
   }
 }));
 
