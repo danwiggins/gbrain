@@ -83,7 +83,7 @@ test('pre-patch committed clone recovery retains its aside, releases the writer 
   // A real coordinated filesystem page write must reserve fresh recovery bytes and finish.
   const written=await submitPageMutation({engine,remote:false,sourceId:source,config:{engine:'pglite'},dryRun:false,
     logger:{info(){},warn(){},error(){}}},{operation:'put_page',params:{slug:'post-recovery',
-      content:'---\ntitle: After recovery\ntype: note\n---\n\nFresh coordinated write',expected_revision:null,request_id:randomUUID()},waitMs:10_000});
+      content:'---\ntitle: After recovery\ntype: note\n---\n\nFresh coordinated write',request_id:randomUUID()},waitMs:10_000});
   expect(written).toMatchObject({state:'committed'});
   expect(readFileSync(join(root,'post-recovery.md'),'utf8')).toContain('Fresh coordinated write');
   expect((await getWorktreeBinding(engine, source))?.state).toBe('active');
