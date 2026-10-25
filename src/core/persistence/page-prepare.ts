@@ -127,7 +127,7 @@ export async function preparePageMutation(engine: BrainEngine, row: WriteRequest
       }
       if (!noop) { await tx.createVersion(row.slug, source); await tx.softDeletePage(row.slug, source); }
       return { status: 'soft_deleted', slug: row.slug, source_id: row.source_id, noop,
-        recoverable_until: 'now + 72h via restore_page (remove immediately instead: gbrain delete <slug> --purge, local CLI only)' };
+        recoverable_until: 'retained under deployment retention hold; an operator-approved window may expire it' };
     } };
   }
   let content = preparedIntent?.content ?? p.content as string;

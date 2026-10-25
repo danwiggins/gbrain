@@ -53,7 +53,7 @@ test('verified OAuth, legacy, CLI and stdio writers retain create and conditiona
   const clientId = `policy-${randomUUID()}`;
   await engine.executeRaw('INSERT INTO oauth_clients(client_id,client_secret_hash,client_name,scope,source_id) VALUES($1,$2,$3,$4,$5)',
     [clientId, 'test-only', 'example-client', 'admin', sourceId]);
-  const token = await mintLegacyToken(engine, { name: 'policy-fixture', scopes: ['read', 'write'], sourceGrant: [sourceId] });
+  const token = await mintLegacyToken(engine, { name: 'policy-fixture', scopes: ['read', 'write'], takesHolders: ['world'], sourceGrant: [sourceId] });
   const oauth = context(true), legacy = context(true);
   oauth.auth = { token: '', clientId, sourceId, scopes: ['admin'], principal: { kind: 'oauth_client', id: clientId } };
   legacy.auth = { token: '', clientId: token.id, sourceId, scopes: ['read', 'write'], principal: { kind: 'legacy_token', id: token.id } };

@@ -11,6 +11,7 @@
  */
 
 import express from 'express';
+import { rejectUncoordinatedHttpIngress } from '../core/persistence/http-ingress-policy.ts';
 import type { Socket } from 'net';
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import cookieParser from 'cookie-parser';
@@ -2777,6 +2778,7 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
     '/ingest',
     ingestRateLimiter,
     requireBearerAuth({ verifier: resourceVerifier, requiredScopes: ['write'], resourceMetadataUrl }),
+    rejectUncoordinatedHttpIngress,
     express.raw({ type: '*/*', limit: ingestMaxBytes }),
     async (req: Request, res: Response) => {
       const startTime = Date.now();
@@ -3154,6 +3156,7 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
   app.post(
     '/webhooks/github',
     githubWebhookLimiter,
+    rejectUncoordinatedHttpIngress,
     express.raw({ type: '*/*', limit: '1mb' }),
     async (req: Request, res: Response) => {
       // D3 pre-DB short-circuit: missing signature → 401 without any

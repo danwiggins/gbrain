@@ -248,11 +248,7 @@ test('raw bytes changing after preparation conflict without publishing and the s
 }),120_000);
 
 test('continuous foreground arrivals cannot starve a bounded sync batch', async () => withEnv({GBRAIN_HOME:home},async()=>{
-  const { registerMutationPreparer, startPersistenceConsumer, foregroundWriteCompletions } = await import('../src/core/persistence/service.ts');
-  registerMutationPreparer('test_sync_foreground',async()=>{
-    await new Promise(resolve=>setTimeout(resolve,40));
-    return {observedRevision:null,noop:true,apply:async()=>({status:'complete'})};
-  });
+  const { startPersistenceConsumer, foregroundWriteCompletions } = await import('../src/core/persistence/service.ts');
   for(const engine of engines){
     await disposePersistenceConsumer(engine);
     const f=await fixture(engine,{'a.md':'A sync observation amid continuous interactive traffic.\n'});
@@ -263,9 +259,10 @@ test('continuous foreground arrivals cannot starve a bounded sync batch', async 
     const admitted:Promise<unknown>[]=[];
     const enqueue=async()=>{
       const n=submitted++;
-      await admitWrite(engine,{operation:'test_sync_foreground',sourceId:f.id,sourceIncarnation:binding.source_incarnation,
+      const intent={content:`Foreground observation ${n}.`};
+      await admitWrite(engine,{operation:'put_page',sourceId:f.id,sourceIncarnation:binding.source_incarnation,
         slug:`foreground-${n}`,pageId:null,worktreeId:binding.worktree_id,topologyGeneration:binding.topology_generation,
-        principal:authority.writer.principal,authority:authority.writer,callerIntent:{n},intent:{n}});
+        principal:authority.writer.principal,authority:authority.writer,callerIntent:intent,intent});
     };
     for(let i=0;i<8;i++)await enqueue();
     const timer=setInterval(()=>{
