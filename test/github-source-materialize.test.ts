@@ -333,7 +333,7 @@ describe('github-source materialize', () => {
     }
   });
 
-  test('deleted webhook item removes its page without fetching a missing item', async () => {
+  test('deleted webhook item tombstones its page and retains source bytes without fetching a missing item', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ghsrc-item-delete-'));
     const fx = makeFixture();
     const fetchImpl = buildFetch(fx);
@@ -352,7 +352,8 @@ describe('github-source materialize', () => {
         expect(res.deleted).toBe(1);
         expect(fx.calls.length).toBe(before);
         expect(await pageSlugs(engine)).not.toContain('gh/acme/app/3');
-        expect(existsSync(join(dir, 'gh', REPO, '3.md'))).toBe(false);
+        expect(existsSync(join(dir, 'gh', REPO, '3.md'))).toBe(true);
+        expect((await engine.getPage('gh/acme/app/3', { sourceId: 'ghsrc', includeDeleted: true }))?.deleted_at).toBeTruthy();
       });
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -505,7 +506,7 @@ describe('github-source materialize', () => {
     }
   });
 
-  test('full reconcile deletes pages for vanished items', async () => {
+  test('full reconcile tombstones vanished items and retains their source bytes', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ghsrc-recon-'));
     const fx = makeFixture();
     const fetchImpl = buildFetch(fx);
@@ -519,7 +520,8 @@ describe('github-source materialize', () => {
         expect(res.deleted).toBe(1);
         const slugs = await pageSlugs(engine);
         expect(slugs).not.toContain('gh/acme/app/3');
-        expect(existsSync(join(dir, 'gh', REPO, '3.md'))).toBe(false);
+        expect(existsSync(join(dir, 'gh', REPO, '3.md'))).toBe(true);
+        expect((await engine.getPage('gh/acme/app/3', { sourceId: 'ghsrc', includeDeleted: true }))?.deleted_at).toBeTruthy();
       });
     } finally {
       rmSync(dir, { recursive: true, force: true });

@@ -1808,10 +1808,8 @@ export class MinionQueue {
       // The child_done we just inserted lives in the *parent's* inbox row,
       // so it survives the child cascade-delete.
       if (completed.remove_on_complete) {
-        await tx.executeRaw(
-          `DELETE FROM minion_jobs WHERE id = $1`,
-          [completed.id]
-        );
+        // Immediate deletion cannot meet any positive retention window; scheduled prune owns expiry.
+        currentRetentionDecision('receipt-history');
       }
 
       return completed;
@@ -1943,10 +1941,8 @@ export class MinionQueue {
 
       // remove_on_fail cleanup AFTER parent hook.
       if (terminal && failed.remove_on_fail) {
-        await tx.executeRaw(
-          `DELETE FROM minion_jobs WHERE id = $1`,
-          [failed.id]
-        );
+        // Immediate deletion cannot meet any positive retention window; scheduled prune owns expiry.
+        currentRetentionDecision('receipt-history');
       }
 
       return failed;

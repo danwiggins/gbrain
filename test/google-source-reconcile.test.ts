@@ -448,7 +448,8 @@ describe('gmail --full reconcile', () => {
         expect(after).toContain(aSlug);
         expect(after).toContain('emails/2020/01/2020-01-05-ancient-thread-deadbeef'); // survives
         expect(after).not.toContain(bSlug);
-        expect(existsSync(join(dir, `${bSlug}.md`))).toBe(false); // file removed too
+        expect(existsSync(join(dir, `${bSlug}.md`))).toBe(true); // retained under hold
+        expect((await engine.getPage(bSlug, { sourceId: 'gsrc', includeDeleted: true }))?.deleted_at).toBeTruthy();
         expect(existsSync(join(dir, `${aSlug}.md`))).toBe(true);
       });
     } finally {

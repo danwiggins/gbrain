@@ -501,6 +501,7 @@ export async function purgeExpiredSources(
   const cloneRoot = gbrainPath('clones');
   for (const candidate of candidates) {
     const { id } = candidate;
+    assertAutomaticRetention('sources', retentionHours);
     try {
       const rows = await engine.executeRaw<{ id: string }>(
         `DELETE FROM sources

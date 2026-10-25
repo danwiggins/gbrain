@@ -64,7 +64,8 @@ describe('journaled memory publication, both engines', () => {
       expect(first).toMatchObject({ status: 'inserted', entity_slug: slug, protocol_version: 1, state: 'committed', degraded_dedup: true });
       await engine.transaction(tx => withCoordinatedWrite(tx, [sourceId], async () => {
         await tx.executeRaw('DELETE FROM facts WHERE id=$1', [Number(first.id)]);
-        await tx.deletePage(slug, { sourceId });
+        // Simulate operator DB loss; ordinary hard-delete primitives are held by deployment policy.
+        await tx.executeRaw('DELETE FROM pages WHERE source_id=$1 AND slug=$2', [sourceId, slug]);
       }));
       const replay = await operationsByName.remember!.handler(context(engine), params);
       expect(replay).toEqual(first);

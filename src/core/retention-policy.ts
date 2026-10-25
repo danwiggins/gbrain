@@ -10,7 +10,7 @@ export type RetentionPolicy = { version: 1; state: 'hold' } | {
   classes: Partial<Record<RetentionClass, { hours: number; backupRecoveryDependency: string }>>;
 };
 export interface RetentionDecision { status: 'retention-held' | 'approved-window'; reason: string; hours?: number }
-const automatic = new AsyncLocalStorage<ReadonlySet<RetentionClass>>();
+const automatic = new AsyncLocalStorage<ReadonlyMap<RetentionClass, number>>();
 // Deliberately no content config, DB key, request field, CLI flag or environment override.
 export const OPERATOR_RETENTION_POLICY_PATH = process.platform === 'win32'
   ? 'C:\\ProgramData\\GBrain\\retention-policy.json' : '/etc/gbrain/retention-policy.json';
@@ -20,7 +20,8 @@ export function parseRetentionPolicy(value: unknown): RetentionPolicy {
   const p = value as RetentionPolicy;
   if (!p || typeof p !== 'object' || p.version !== 1) throw new Error('invalid policy version');
   if (p.state === 'hold' && Object.keys(p).every(k => ['version', 'state'].includes(k))) return p;
-  if (p.state !== 'approved-window' || !p.approval || !p.classes || Array.isArray(p.classes)) throw new Error('invalid policy state');
+  if (p.state !== 'approved-window' || !p.approval || typeof p.approval !== 'object' || Array.isArray(p.approval)
+    || !p.classes || typeof p.classes !== 'object' || Array.isArray(p.classes)) throw new Error('invalid policy state');
   if (Object.keys(p).some(k => !['version','state','approval','classes'].includes(k))
     || Object.keys(p.approval).some(k => !['record','approvedBy','approvedAt'].includes(k))
     || Object.keys(p.classes).some(k => !RETENTION_CLASSES.includes(k as RetentionClass))) throw new Error('unknown policy field');
@@ -77,15 +78,24 @@ export function currentRetentionDecision(dataClass: RetentionClass): RetentionDe
 export async function withAutomaticRetention<T>(dataClass: RetentionClass, action: (hours: number) => Promise<T>): Promise<T | RetentionDecision> {
   const decision = currentRetentionDecision(dataClass);
   if (decision.status === 'retention-held') return decision;
-  return automatic.run(new Set([dataClass]), () => action(decision.hours!));
+  // Source deletion cascades into retained pages/versions; both classes must authorize it.
+  const pages = dataClass === 'sources' ? currentRetentionDecision('pages') : undefined;
+  if (pages?.status === 'retention-held') return { status: 'retention-held', reason: 'source cascade requires an approved page window' };
+  const hours = Math.max(decision.hours!, pages?.hours ?? 0);
+  return automatic.run(new Map([[dataClass, hours]]), () => action(hours));
 }
 export function assertAutomaticRetention(dataClass: RetentionClass, hours?: number): void {
   const decision = currentRetentionDecision(dataClass);
-  if (!automatic.getStore()?.has(dataClass) || decision.status !== 'approved-window'
-    || hours !== undefined && (!Number.isFinite(hours) || hours < decision.hours!)) {
+  const admittedHours = automatic.getStore()?.get(dataClass);
+  const requestedHours = hours ?? admittedHours;
+  const pages = dataClass === 'sources' ? currentRetentionDecision('pages') : undefined;
+  if (admittedHours === undefined || decision.status !== 'approved-window' || pages?.status === 'retention-held'
+    || requestedHours === undefined || !Number.isFinite(requestedHours)
+    || requestedHours < Math.max(decision.hours ?? Infinity, pages?.hours ?? 0)
+    || admittedHours < Math.max(decision.hours ?? Infinity, pages?.hours ?? 0)) {
     throw new OperationError('retention_held', 'Irreversible deletion is held by deployment retention policy. Manual purge requires a separately governed operator operation.');
   }
 }
-export function denyManualPurge(): never {
+export function denyManualPurge(): void {
   throw new OperationError('permission_denied', 'Manual irreversible purge is disabled for content, service and local CLI callers. A separately governed operator operation is required.');
 }

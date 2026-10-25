@@ -11,12 +11,17 @@ export async function runRetentionPurge(engine: BrainEngine, dryRun = false): Pr
     decisions[dataClass] = currentRetentionDecision(dataClass);
     if (decisions[dataClass].status === 'retention-held') held.push(dataClass);
   }
+  // Retained clone/recovery artifacts have no qualified expiry handler yet.
+  if (!held.includes('recovery-artifacts')) held.push('recovery-artifacts');
   if (dryRun) return { status: held.length ? 'retention-held' : 'dry-run', dry_run: true, held_classes: held,
     purged_pages_count: 0, purged_sources_count: 0, purged_checkpoints_count: 0 };
   const pages = await withAutomaticRetention('pages', hours => engine.purgeDeletedPages(hours));
   const sources = await withAutomaticRetention('sources', hours => purgeExpiredSources(engine, hours));
   const checkpoints = await withAutomaticRetention('checkpoints', hours => purgeStaleCheckpoints(engine, hours / 24));
   const heldResult = (value: unknown): value is RetentionDecision => !!value && typeof value === 'object' && 'status' in value;
+  for (const [dataClass, result] of [['pages', pages], ['sources', sources], ['checkpoints', checkpoints]] as const) {
+    if (heldResult(result) && !held.includes(dataClass)) held.push(dataClass);
+  }
   return { status: held.length ? 'retention-held' : 'completed', held_classes: held,
     purged_pages_count: heldResult(pages) ? 0 : pages.count,
     purged_sources_count: heldResult(sources) ? 0 : sources.purged.length,

@@ -1,3 +1,4 @@
+import { denyManualPurge } from '../core/retention-policy.ts';
 import { assertLegacyEngineMigration, assertUnmanagedCanonicalWriter } from '../core/persistence/maintenance.ts';
 /**
  * Engine migration: transfer brain data between PGLite and Postgres.
@@ -269,6 +270,7 @@ export async function copyMigrationSimpleTable(
   const rows = await source.executeRaw<Record<string, unknown>>(
     `SELECT ${cols.map((c) => (c === 'evidence' ? 'evidence::text AS evidence' : `"${c}"`)).join(', ')} FROM ${table} ORDER BY id`,
   );
+  denyManualPurge();
   await target.executeRaw(`DELETE FROM ${table}`);
   const insertSql = `INSERT INTO ${table} (${cols.map((c) => `"${c}"`).join(', ')})
     VALUES (${cols.map((c, i) => (c === 'evidence' ? `$${i + 1}::text::jsonb` : `$${i + 1}`)).join(', ')})`;
@@ -320,6 +322,7 @@ export async function copyMigrationFacts(
      WHERE table_schema = current_schema() AND table_name = 'facts' AND column_name = 'embedding'`);
   const embType = udt[0]?.udt_name === 'halfvec' ? 'halfvec' : 'vector';
 
+  denyManualPurge();
   await target.executeRaw('DELETE FROM facts');
 
   const embIdx = cols.indexOf('embedding');
@@ -884,6 +887,7 @@ export async function runMigrateEngine(sourceEngine: BrainEngine, args: string[]
       // brain — all sources, all pages — so we issue a raw DELETE that matches
       // the original semantic. Cascades through content_chunks / page_links /
       // tags / timeline_entries / page_versions via existing FKs.
+      denyManualPurge();
       await targetEngine.executeRaw('DELETE FROM pages');
     }
     // --force always starts this exact migration fresh against this target:

@@ -1,3 +1,4 @@
+import { denyManualPurge } from '../retention-policy.ts';
 import { topologyTransaction } from './topology-transaction.ts';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, realpathSync } from 'node:fs';
@@ -28,6 +29,7 @@ export interface CloneLifecycleHooks {
 }
 export async function runManagedSourceClone(engine:BrainEngine,input:SourceLifecycleInput,principal:string,requestId:string,intent:unknown,
   hooks:CloneLifecycleHooks={}):Promise<Record<string,unknown>>{
+  if(input.operation==='reclone' && !input.dryRun) denyManualPurge();
   const [source]=await engine.executeRaw<{incarnation:string;config:Record<string,unknown>;last_commit:string|null;local_path:string|null}>(
     'SELECT incarnation,config,last_commit,local_path FROM sources WHERE id=$1',[input.sourceId]);
   if(source)source.config=parseSourceConfig(source.config);

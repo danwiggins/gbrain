@@ -179,7 +179,7 @@ deterministic edge to extract.
 async function sweepProbeLeftovers(engine: BrainEngine, ws: string, sourceId: string): Promise<void> {
   for (const slug of [VERIFY_PROBE_SLUG, VERIFY_PROBE_ENTITY_SLUG]) {
     try {
-      await engine.deletePage(slug, { sourceId });
+      await engine.softDeletePage(slug, { sourceId });
     } catch {
       /* absent / engine without hard delete — soft path below still applies */
     }
@@ -849,7 +849,7 @@ async function runRoundtrip(
   const deleteWarnings: string[] = [];
   for (const slug of [VERIFY_PROBE_SLUG, VERIFY_PROBE_ENTITY_SLUG]) {
     try {
-      await engine.deletePage(slug, { sourceId });
+      await engine.softDeletePage(slug, { sourceId });
     } catch (e) {
       deleteWarnings.push(`${slug}: ${(e as Error).message}`);
     }

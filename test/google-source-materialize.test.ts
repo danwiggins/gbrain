@@ -807,7 +807,7 @@ describe('google-source materialize', () => {
         ];
         const res2 = await sweep(dir, fx, vault, {}, 'contacts');
         expect(res2.deleted).toBe(1);
-        expect(existsSync(join(dir, 'people/alice-example.md'))).toBe(false);
+        expect(existsSync(join(dir, 'people/alice-example.md'))).toBe(true); // retained source bytes
         expect(await slugsWhere(`slug = 'people/alice-example'`)).toEqual([]);
         // The hand-authored page survives both sweeps untouched.
         expect(readFileSync(bobPath, 'utf-8')).toBe(handAuthored);
@@ -970,16 +970,15 @@ describe('google-source materialize', () => {
         fx.contactsDelta = [{ resourceName: 'people/c000000002', metadata: { deleted: true } }];
         const res2 = await sweep(dir, fx, vault, {}, 'contacts');
         expect(res2.deleted).toBe(1);
-        expect(existsSync(join(dir, 'people/dana-example.md'))).toBe(false); // file removed
+        expect(existsSync(join(dir, 'people/dana-example.md'))).toBe(true); // retained source bytes
         expect(await slugsWhere(`slug = 'people/dana-example'`)).toEqual([]); // live row gone
-        // Honest current behavior: deletePageByRelPath routes through
-        // engine.deletePages, which HARD-deletes the row (DELETE FROM pages),
-        // so nothing remains — deleted or otherwise.
+        // Reconcile hides the page but retains its row and source bytes under hold.
         const gone = await engine.executeRaw<{ n: number | string }>(
           `SELECT count(*) AS n FROM pages
            WHERE source_id = 'gsrc' AND slug = 'people/dana-example'`,
         );
-        expect(Number(gone[0].n)).toBe(0);
+        expect(Number(gone[0].n)).toBe(1);
+        expect((await engine.getPage('people/dana-example', { sourceId: 'gsrc', includeDeleted: true }))?.deleted_at).toBeTruthy();
 
         // (b) Rename: same resourceName, new displayName → the new slug
         // imports AND the old page is deleted instead of stranding.
@@ -994,7 +993,7 @@ describe('google-source materialize', () => {
         expect(res3.added).toBe(1);
         expect(res3.deleted).toBe(1);
         expect(existsSync(join(dir, 'people/alicia-example.md'))).toBe(true);
-        expect(existsSync(join(dir, 'people/alice-example.md'))).toBe(false);
+        expect(existsSync(join(dir, 'people/alice-example.md'))).toBe(true); // retained source bytes
         expect(await slugsWhere(`slug LIKE 'people/%'`)).toEqual(['people/alicia-example']);
         const md = readFileSync(join(dir, 'people/alicia-example.md'), 'utf-8');
         expect(md).toContain('google_contact_id: "people/c000000001"');

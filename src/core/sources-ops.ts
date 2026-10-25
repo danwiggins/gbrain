@@ -596,7 +596,8 @@ export async function addSource(
       renameSync(tempDir, finalPath!);
     } catch (e) {
       rmSync(tempDir, { recursive: true, force: true });
-      // Best-effort DB rollback.
+      // Retain the registration: concurrent content may already reference it.
+      denyManualPurge();
       await engine
         .executeRaw(`DELETE FROM sources WHERE id = $1`, [opts.id])
         .catch(() => {});
