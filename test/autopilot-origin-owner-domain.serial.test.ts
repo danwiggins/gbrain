@@ -101,8 +101,11 @@ test('existing gate replay is historical proof even after later private work', a
   expect((await attachments()).filter((row: unknown) => JSON.stringify(row).includes(OWNER_DOMAIN_PROOF_FILE))).toHaveLength(1);
 });
 
-test('global parent inventory cannot be hidden by a missing source or authority field', async () => {
-  await engine.executeRaw("INSERT INTO minion_jobs(name,queue,data) VALUES('synthetic-old-parent',$1,'{}'::jsonb)", [EXTRACTION_QUEUE]);
+test('global parent inventory cannot be hidden by missing source or authority details', async () => {
+  // A non-null version header honors the native insertion protocol; it is NOT
+  // trusted worker authority (kind/client/source are deliberately absent).
+  await engine.executeRaw(`INSERT INTO minion_jobs(name,queue,data,submission_authority)
+    VALUES('synthetic-old-parent',$1,'{}'::jsonb,'{"version":1}'::jsonb)`, [EXTRACTION_QUEUE]);
   const before = await allControls();
   await expect(make().initialize(bearer)).rejects.toMatchObject({ code: 'ownership_domain_not_empty' });
   expect(await allControls()).toEqual(before); expect(await attachments()).toHaveLength(0);
@@ -110,14 +113,15 @@ test('global parent inventory cannot be hidden by a missing source or authority 
 
 test('gate-only multi-source bootstrap works while private parent inventory remains empty', async () => {
   await make().initialize(bearer);
-  const id = `synthetic-${randomUUID()}`;
+  const id = `synthetic-${randomUUID().slice(0, 12)}`;
   await engine.executeRaw('INSERT INTO sources(id,name) VALUES($1,$2)', [id, id]);
   const second = await sourceProfile(id);
   const api = createExtractionOwnerInitializer(engine, { enabled: true, approval: second.profile });
   expect(await api.initialize(second.token)).toMatchObject({ state: 'ready', sourceId: id });
   expect(await engine.executeRaw('SELECT id FROM minion_jobs WHERE queue=$1', [EXTRACTION_OWNER_QUEUE])).toHaveLength(2);
-  await engine.executeRaw("INSERT INTO minion_jobs(name,queue,data) VALUES('synthetic-new-private',$1,'{}'::jsonb)", [EXTRACTION_QUEUE]);
-  const next = `synthetic-${randomUUID()}`; await engine.executeRaw('INSERT INTO sources(id,name) VALUES($1,$2)', [next, next]);
+  await engine.executeRaw(`INSERT INTO minion_jobs(name,queue,data,submission_authority)
+    VALUES('synthetic-new-private',$1,'{}'::jsonb,'{"version":1}'::jsonb)`, [EXTRACTION_QUEUE]);
+  const next = `synthetic-${randomUUID().slice(0, 12)}`; await engine.executeRaw('INSERT INTO sources(id,name) VALUES($1,$2)', [next, next]);
   const later = await sourceProfile(next);
   await expect(createExtractionOwnerInitializer(engine, { enabled: true, approval: later.profile }).initialize(later.token))
     .rejects.toMatchObject({ code: 'ownership_domain_not_empty' });
@@ -175,14 +179,16 @@ test('proof-insertion database fault rolls back gate and remains the original er
 });
 
 test('control-key collision is integrity refusal and never a fake empty-domain proof', async () => {
-  await engine.executeRaw("INSERT INTO minion_jobs(name,queue,data,idempotency_key) VALUES('synthetic-public-collision','default','{}'::jsonb,$1)", [ownerDomainKey(approval.sourceIncarnation)]);
+  await engine.executeRaw(`INSERT INTO minion_jobs(name,queue,data,submission_authority,idempotency_key)
+    VALUES('synthetic-public-collision','default','{}'::jsonb,'{"version":1}'::jsonb,$1)`, [ownerDomainKey(approval.sourceIncarnation)]);
   const rows = await allControls();
   await expect(make().initialize(bearer)).rejects.toMatchObject({ code: 'extraction_integrity' });
   expect(await allControls()).toEqual(rows); expect(await attachments()).toHaveLength(0);
 });
 
 test('native primary-key collision rolls back without replacing the existing public row', async () => {
-  const [publicRow] = await engine.executeRaw<{ id: number }>("INSERT INTO minion_jobs(name,queue,data) VALUES('synthetic-id-collision','default','{}'::jsonb) RETURNING id");
+  const [publicRow] = await engine.executeRaw<{ id: number }>(`INSERT INTO minion_jobs(name,queue,data,submission_authority)
+    VALUES('synthetic-id-collision','default','{}'::jsonb,'{"version":1}'::jsonb) RETURNING id`);
   const rows = await allControls();
   await engine.executeRaw("SELECT setval('minion_jobs_id_seq',$1::bigint,false)", [publicRow.id]);
   try {
