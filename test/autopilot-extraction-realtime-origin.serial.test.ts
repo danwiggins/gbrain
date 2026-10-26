@@ -251,7 +251,7 @@ test('bounded artifact read excludes oversized actual BYTEA despite forged small
   } finally { engine.executeRaw = execute; }
 });
 
-test.each(['damaged-history', 'duplicate-owner'] as const)('post-provider %s preserves private outcome custody and blocks all publication', async mode => {
+test.each(['damaged-history', 'duplicate-owner', 'capacity'] as const)('post-provider %s preserves private outcome custody and blocks all publication', async mode => {
   let historyId: number | undefined;
   if (mode === 'damaged-history') {
     const generic = createExtractionProducer(engine, { enabled: true, approvals: [approval], provider: empty });
@@ -263,19 +263,64 @@ test.each(['damaged-history', 'duplicate-owner'] as const)('post-provider %s pre
   const service = make(async snap => {
     const outcome = await one(snap);
     if (mode === 'damaged-history') await engine.executeRaw('DELETE FROM minion_attachments WHERE job_id=$1 AND filename=$2', [historyId!, SNAPSHOT_FILE]);
-    else await historicalCopy(startedId);
+    else for (let i = 0; i < (mode === 'capacity' ? 64 : 1); i++) await historicalCopy(startedId);
     return outcome;
   });
   const started = await service.start(bearer, input()); startedId = started.id;
   const lease = (await service.claim(bearer))!.lease!;
   await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'extraction_integrity' });
   const capsule = await artifact(started.id, QUARANTINE_FILE);
-  expect(capsule).toMatchObject({ condition: mode === 'damaged-history' ? 'owner_unverifiable' : 'owner_duplicate',
+  expect(capsule).toMatchObject({ condition: mode === 'damaged-history' ? 'owner_unverifiable' : mode === 'capacity' ? 'owner_capacity' : 'owner_duplicate',
     outcome: { ok: true, facts: [{ fact: 'A synthetic origin-bound fact.' }] } });
   expect(await service.status(bearer, requestId)).toMatchObject({ state: 'failed', disposition: 'integrity-failure', quarantineDigest: digest(capsule) });
   expect(await engine.executeRaw('SELECT id FROM minion_jobs WHERE parent_job_id=$1', [started.id])).toHaveLength(0);
   expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=$2', [started.id, PLAN_FILE])).toHaveLength(0);
   expect(calls).toBe(1); expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
+});
+
+test('pre-provider damaged foreign history refuses without latching intact current lineage', async () => {
+  const generic = createExtractionProducer(engine, { enabled: true, approvals: [approval], provider: empty });
+  const history = await generic.start(bearer, input()); await generic.discover(bearer, (await generic.claim(bearer))!.lease!);
+  requestId = randomUUID(); calls = 0; await nativeFailure();
+  const service = make(one); const started = await service.start(bearer, input()); const lease = (await service.claim(bearer))!.lease!;
+  await engine.executeRaw('DELETE FROM minion_attachments WHERE job_id=$1 AND filename=$2', [history.id, SNAPSHOT_FILE]);
+  await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'recovery_origin_integrity' });
+  expect((await service.status(bearer, requestId))!.state).toBe('active'); expect(calls).toBe(0);
+  expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=$2', [started.id, QUARANTINE_FILE])).toHaveLength(0);
+});
+
+test('post-provider ownership SQL failure is not classified as custody permission', async () => {
+  await nativeFailure(); const transaction = engine.transaction.bind(engine); let providerFinished = false;
+  const unavailable = new Error('SYNTHETIC_OWNER_READ_DATABASE_FAILURE');
+  engine.transaction = fn => transaction(async tx => {
+    const execute = tx.executeRaw;
+    tx.executeRaw = new Proxy(execute, { apply(target, self, args) {
+      if (providerFinished && String(args[0]).includes('SELECT id,name,data,submission_authority FROM minion_jobs')) throw unavailable;
+      return Reflect.apply(target, self, args);
+    } });
+    try { return await fn(tx); } finally { tx.executeRaw = execute; }
+  });
+  try {
+    const service = make(async snap => { const outcome = await one(snap); providerFinished = true; return outcome; });
+    const started = await service.start(bearer, input()); const lease = (await service.claim(bearer))!.lease!;
+    await expect(service.discover(bearer, lease)).rejects.toBe(unavailable);
+    expect((await service.status(bearer, requestId))!.state).toBe('active'); expect(calls).toBe(1);
+    expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=$2', [started.id, QUARANTINE_FILE])).toHaveLength(0);
+  } finally { engine.transaction = transaction; }
+});
+
+test('post-provider own snapshot damage cannot use foreign-integrity quarantine authority', async () => {
+  await nativeFailure(); let ownId: number;
+  const service = make(async snap => {
+    const outcome = await one(snap);
+    await engine.executeRaw('DELETE FROM minion_attachments WHERE job_id=$1 AND filename=$2', [ownId, SNAPSHOT_FILE]);
+    return outcome;
+  });
+  const started = await service.start(bearer, input()); ownId = started.id; const lease = (await service.claim(bearer))!.lease!;
+  await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'extraction_integrity' });
+  expect(await service.status(bearer, requestId)).toMatchObject({ state: 'failed', disposition: 'integrity-failure' });
+  expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=$2', [ownId, QUARANTINE_FILE])).toHaveLength(0);
+  expect(calls).toBe(1);
 });
 
 test('preexisting duplicate experimental owners remain blocked and original snapshot bytes stay unchanged', async () => {
@@ -291,6 +336,12 @@ test('preexisting duplicate experimental owners remain blocked and original snap
 
 test('malformed native origin metadata refuses before task admission with bounded origin classification', async () => {
   const id = await nativeFailure(); await engine.executeRaw("UPDATE ingest_log SET pages_updated='null'::jsonb WHERE id=$1", [id]);
+  await expect(make(empty).start(bearer, input())).rejects.toMatchObject({ code: 'recovery_origin_invalid' });
+  expect(calls).toBe(0);
+});
+
+test('out-of-contract native page type reports origin invalid before admission', async () => {
+  await nativeFailure(); await engine.executeRaw('UPDATE pages SET type=$2 WHERE source_id=$1 AND slug=$3', ['default', 'x'.repeat(256), slug]);
   await expect(make(empty).start(bearer, input())).rejects.toMatchObject({ code: 'recovery_origin_invalid' });
   expect(calls).toBe(0);
 });
@@ -349,7 +400,7 @@ test.each(['originFailureId', 'originDigest'] as const)('corrupt owner %s refuse
   await nativeFailure(); const service = make(empty); const started = await service.start(bearer, input());
   await engine.executeRaw('UPDATE minion_jobs SET submission_authority=jsonb_set(submission_authority,$2::text[],$3::text::jsonb) WHERE id=$1',
     [started.id, [field], JSON.stringify(field === 'originFailureId' ? 999999999 : '0'.repeat(64))]);
-  await expect(service.start(bearer, { ...input(), requestId: randomUUID() })).rejects.toMatchObject({ code: 'extraction_integrity' });
+  await expect(service.start(bearer, { ...input(), requestId: randomUUID() })).rejects.toMatchObject({ code: 'recovery_origin_integrity' });
   expect(calls).toBe(0);
   expect(await engine.executeRaw("SELECT id FROM minion_jobs WHERE data->>'slug'=$1", [slug])).toHaveLength(1);
 });

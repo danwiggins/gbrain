@@ -18,7 +18,7 @@ import type { ExtractionApproval, ExtractionPlan, ExtractionProducer, Extraction
   ExtractionStart, ExtractionStatus, FrozenDiscoveryOutcome } from './extraction-contract.ts';
 import { buildExtractionPlan, EXTRACTION_CHILD_QUEUE, EXTRACTION_QUEUE, ExtractionIntegrityError,
   extractionScalar, freezeDiscoveryOutcome, insertExtractionArtifact, MAX_ARTIFACT_BYTES, PLAN_FILE, QUARANTINE_FILE, readExtractionArtifact, SNAPSHOT_FILE } from './extraction-plan.ts';
-import { assertRealtimeOriginOwnership, captureRealtimeRecoveryOrigin, REALTIME_RECOVERY_TASK, RealtimeOriginChangedError,
+import { assertRealtimeOriginOwnership, captureRealtimeRecoveryOrigin, REALTIME_RECOVERY_TASK, RealtimeOriginChangedError, RealtimeOwnershipRefusal,
   realtimeRecoveryOriginResolved, validateRealtimeRecoveryOrigin } from './extraction-realtime-origin.ts';
 
 interface ExtractionAuthority {
@@ -477,7 +477,7 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
             if (await realtimeRecoveryOriginResolved(tx, snap)) plan = buildExtractionPlan(snap, { ok: false, reason: 'origin_resolved' });
             await assertRealtimeOriginOwnership(tx, snap, Number(row.id));
           } catch (error) {
-            if (!(error instanceof RealtimeOriginChangedError) || !providerInvoked) throw error;
+            if (!(error instanceof RealtimeOriginChangedError || error instanceof RealtimeOwnershipRefusal) || !providerInvoked) throw error;
             throw new QuarantineOriginFailure(quarantinedResult(original.snap, outcome, lease, error.condition), digest(lease));
           }
         }

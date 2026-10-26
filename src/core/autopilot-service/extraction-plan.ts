@@ -114,12 +114,16 @@ export async function insertExtractionArtifact(tx: BrainEngine, jobId: number, f
     VALUES($1,$2,'application/json',$3,$4,$5)`, [jobId, filename, encoded, encoded.length, hash]);
   return hash;
 }
-export async function readExtractionArtifact<T>(tx: BrainEngine, jobId: number, filename: string, expectedDigest: string): Promise<T> {
+export async function readExtractionArtifact<T>(tx: BrainEngine, jobId: number, filename: string, expectedDigest: string,
+  encodedLimit = MAX_ARTIFACT_BYTES): Promise<T> {
+  if (!Number.isSafeInteger(encodedLimit) || encodedLimit < 1 || encodedLimit > MAX_ARTIFACT_BYTES) throw new ExtractionIntegrityError();
   const rows = await tx.executeRaw<{ content: Uint8Array; sha256: string; size_bytes: number; storage_uri: string | null; content_type: string }>(
-    'SELECT content,sha256,size_bytes,storage_uri,content_type FROM minion_attachments WHERE job_id=$1 AND filename=$2 LIMIT 2', [jobId, filename]);
+    `SELECT CASE WHEN octet_length(content)<=$3 THEN content ELSE NULL END AS content,
+      sha256,size_bytes,storage_uri,content_type FROM minion_attachments WHERE job_id=$1 AND filename=$2 LIMIT 2`,
+    [jobId, filename, encodedLimit]);
   const row = rows[0];
   if (rows.length !== 1 || row.storage_uri !== null || row.content_type !== 'application/json'
-    || !(row.content instanceof Uint8Array) || Number(row.size_bytes) > MAX_ARTIFACT_BYTES) throw new ExtractionIntegrityError();
+    || !(row.content instanceof Uint8Array) || Number(row.size_bytes) > encodedLimit) throw new ExtractionIntegrityError();
   const bytes = Buffer.from(row.content);
   if (bytes.length !== Number(row.size_bytes) || row.sha256 !== sha256(bytes) || row.sha256 !== expectedDigest) throw new ExtractionIntegrityError();
   try {

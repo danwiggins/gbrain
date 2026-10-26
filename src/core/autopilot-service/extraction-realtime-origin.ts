@@ -5,7 +5,7 @@ import { isFactsBackstopEligible } from '../facts/eligibility.ts';
 import { isFactsExtractionEnabled } from '../facts/extract.ts';
 import { digest, sha256 } from '../persistence/digest.ts';
 import type { ExtractionSnapshot } from './extraction-contract.ts';
-import { EXTRACTION_QUEUE, ExtractionIntegrityError, extractionScalar, readExtractionArtifact, SNAPSHOT_FILE } from './extraction-plan.ts';
+import { EXTRACTION_QUEUE, ExtractionIntegrityError, extractionScalar, MAX_ARTIFACT_BYTES, readExtractionArtifact, SNAPSHOT_FILE } from './extraction-plan.ts';
 
 export const REALTIME_RECOVERY_TASK = 'realtime-absorb-recovery-v2';
 export interface RealtimeRecoveryOrigin {
@@ -96,7 +96,12 @@ export async function captureRealtimeRecoveryOrigin(tx: BrainEngine, snapshot: E
     throw new OperationError('recovery_origin_invalid', 'The native failure metadata is outside the bounded recovery origin contract.');
   }
   const [clock] = await tx.executeRaw<{ now: string }>(`SELECT ${UTC_TIME('clock_timestamp()')} AS now`);
-  const type = extractionScalar(snapshot.projection.type, 255) as PageType;
+  let type: PageType;
+  try { type = extractionScalar(snapshot.projection.type, 255) as PageType; }
+  catch (error) {
+    if (!(error instanceof OperationError && error.code === 'invalid_params')) throw error;
+    throw new OperationError('recovery_origin_invalid', 'The native page projection is outside the bounded recovery origin contract.');
+  }
   const eligibility = isFactsBackstopEligible(snapshot.slug, { type, compiled_truth: snapshot.prompt,
     frontmatter: snapshot.projection.frontmatter as Record<string, unknown> ?? {} });
   if (!eligibility.ok) extractionScalar(eligibility.reason, 512);
@@ -110,6 +115,17 @@ export async function captureRealtimeRecoveryOrigin(tx: BrainEngine, snapshot: E
 export class RealtimeOriginChangedError extends ExtractionIntegrityError {
   constructor(readonly condition: 'origin_missing' | 'origin_changed') { super(); }
 }
+/** A separate lineage fault is not proof that the current job's own bytes broke. */
+export class RealtimeOwnershipRefusal extends OperationError {
+  constructor(readonly condition: 'owner_unverifiable' | 'owner_duplicate' | 'owner_capacity') {
+    super(condition === 'owner_capacity' ? 'recovery_origin_capacity' : 'recovery_origin_integrity',
+      condition === 'owner_capacity' ? 'Retained native origin ownership exceeds its bounded validation budget.'
+        : 'Retained native origin ownership cannot be uniquely verified.',
+      'No owner was ignored or replaced. Preserve retained history for explicit operator reconciliation.');
+  }
+}
+export const MAX_ORIGIN_OWNER_CANDIDATES = 64;
+export const MAX_ORIGIN_OWNER_BYTES = 16 * 1024 * 1024;
 /** Validate the captured row; never substitute a later native failure or page. */
 export async function realtimeRecoveryOriginResolved(tx: BrainEngine, snapshot: ExtractionSnapshot): Promise<boolean> {
   validateRealtimeRecoveryOrigin(snapshot);
@@ -139,14 +155,27 @@ export async function assertRealtimeOriginOwnership(tx: BrainEngine, snapshot: E
   const rows = await tx.executeRaw<{ id: number; name: string; data: Record<string, unknown>; submission_authority: Record<string, unknown> }>(
     `SELECT id,name,data,submission_authority FROM minion_jobs WHERE queue=$1 AND
       (((submission_authority->>'sourceId'=$2 OR submission_authority->>'sourceIncarnation'=$3)
-        AND (data->>'slug'=$4 OR submission_authority->>'originFailureId'=$5)) OR id=$6) ORDER BY id`,
+        AND (data->>'slug'=$4 OR submission_authority->>'originFailureId'=$5)) OR id=$6) ORDER BY id LIMIT 65`,
     [EXTRACTION_QUEUE, snapshot.sourceId, snapshot.sourceIncarnation, snapshot.slug, String(snapshot.origin.failure.id), ownJobId ?? null]);
+  // The extra row is only an overflow sentinel, never an ignored possible owner.
+  if (rows.length > MAX_ORIGIN_OWNER_CANDIDATES) throw new RealtimeOwnershipRefusal('owner_capacity');
   const owners: number[] = [];
+  let validatedBytes = 0;
   for (const row of rows) {
+    try {
     const a = row.submission_authority;
     if (!a || a.version !== 1 || a.kind !== 'autopilot_extraction' || !row.data
       || typeof a.snapshotDigest !== 'string' || a.requestDigest !== digest(row.data)) throw new ExtractionIntegrityError();
-    const original = await readExtractionArtifact<ExtractionSnapshot>(tx, Number(row.id), SNAPSHOT_FILE, a.snapshotDigest);
+    // Read actual DB length before transferring/parsing any snapshot content.
+    // The full read independently caps actual bytes to defeat metadata races.
+    const sizes = await tx.executeRaw<{ encoded_bytes: number | null }>(
+      'SELECT octet_length(content) AS encoded_bytes FROM minion_attachments WHERE job_id=$1 AND filename=$2 LIMIT 2', [row.id, SNAPSHOT_FILE]);
+    const encodedBytes = Number(sizes[0]?.encoded_bytes);
+    if (sizes.length !== 1 || sizes[0].encoded_bytes === null || !Number.isSafeInteger(encodedBytes)
+      || encodedBytes < 1 || encodedBytes > MAX_ARTIFACT_BYTES) throw new ExtractionIntegrityError();
+    if (encodedBytes > MAX_ORIGIN_OWNER_BYTES - validatedBytes) throw new RealtimeOwnershipRefusal('owner_capacity');
+    validatedBytes += encodedBytes;
+    const original = await readExtractionArtifact<ExtractionSnapshot>(tx, Number(row.id), SNAPSHOT_FILE, a.snapshotDigest, encodedBytes);
     if (!original || typeof original !== 'object' || original.clientId !== a.clientId || original.sourceId !== a.sourceId || original.sourceIncarnation !== a.sourceIncarnation
       || original.slug !== row.data.slug || original.requestId !== a.requestId || original.requestId !== row.data.requestId
       || original.task !== row.name || original.task !== row.data.task || typeof original.prompt !== 'string'
@@ -161,10 +190,17 @@ export async function assertRealtimeOriginOwnership(tx: BrainEngine, snapshot: E
       || a.originAttempt !== undefined && a.originAttempt !== 1
       || original.origin.policy.eligibilityInput !== undefined && (a.originFailureId === undefined || a.originAttempt !== 1)) throw new ExtractionIntegrityError();
     if (original.sourceIncarnation === snapshot.sourceIncarnation && original.origin.failure.id === snapshot.origin.failure.id) owners.push(Number(row.id));
+    } catch (error) {
+      // SQL/auth faults remain their original errors. A damaged *own* snapshot
+      // also stays a plain integrity fault, never a permit for paid custody.
+      if (!(error instanceof ExtractionIntegrityError) || Number(row.id) === ownJobId) throw error;
+      throw new RealtimeOwnershipRefusal('owner_unverifiable');
+    }
   }
   if (ownJobId !== undefined) {
+    if (owners.length > 1) throw new RealtimeOwnershipRefusal('owner_duplicate');
     if (owners.length !== 1 || owners[0] !== ownJobId) throw new ExtractionIntegrityError();
-  } else if (owners.length > 1) throw new ExtractionIntegrityError();
+  } else if (owners.length > 1) throw new RealtimeOwnershipRefusal('owner_duplicate');
   else if (owners.length) throw new OperationError('recovery_origin_owned', 'This native failure already has a retained discovery owner.',
     'Replay its original request. A different request cannot replace completed, failed, pending or unknown work; explicit qualified retry is required.');
 }

@@ -175,7 +175,10 @@ incarnation, across approved clients. Source/client guards precede the exact
 page guard, then the existing native failure row's exclusive lock. That lock
 serializes ownership lookup and job insertion without new DDL. Ownership is
 derived from the retained, hash-validated snapshot/origin, not merely trusted
-from the query field. Changed or inconsistent owner metadata refuses new work.
+from the query field. Changed or inconsistent metadata in rows still visible to
+the unchanged candidate selector refuses new work. Coordinated direct database
+changes that move an owner outside every selector predicate are not detectable
+by this artifact check; ordinary worker APIs cannot make those changes.
 The original caller UUID key, job, source snapshot, plan and child UUIDs remain.
 Same-request replay returns original state; a new request cannot replace ANY
 existing owner, including failed/completed discovery or pending/unknown work.
@@ -183,20 +186,40 @@ Explicit bounded replaceFailed is a separate immediately required next slice;
 there is no implicit terminal-state release or retry implementation here.
 Old valid experimental v2 data remains unchanged; absent projection labels are
 conservatively unqualified for permanent acknowledgment, never filled in or
-upgraded to a full-source claim. Generic v1 is never an origin owner.
+upgraded to a full-source claim. Generic v1 is never an origin owner. Preexisting
+experimental duplicate owners remain blocked: no winner is chosen and neither
+is allowed to finish implicitly. Their original rows and artifacts are retained;
+explicit operator reconciliation is required.
 
-If a native marker disappears/changes after provider computation, still-valid
+Ownership checks inspect at most64 candidate jobs and16MiB of actual encoded
+snapshot bytes. SQL fetches65 rows only to detect overflow, then refuses instead
+of ignoring an owner. Metadata-only actual BYTEA length checks precede content
+reads; the content SELECT independently caps actual bytes, not trusted size
+metadata. No candidate predicate is narrowed to hide legacy rows. Before a
+provider call, excess history yields recovery_origin_capacity and unverifiable
+foreign ownership yields recovery_origin_integrity without latching an intact
+current job. These bounds prevent unbounded work under client/page/event locks.
+They are NOT scale qualification: legitimate larger retained histories remain
+parked. A bounded exact-event trusted index plus legacy reconciliation is a
+required production-scale gate, not permission to silently park them forever.
+
+If a native marker disappears/changes, or a verified foreign ownership lineage
+becomes unverifiable/duplicate/over-capacity after provider computation, still-valid
 original actor/lease checks precede storage of a distinct private quarantined
 result artifact and integrity latch. Partial normal preparation rolls back;
 there is no accepted plan, child publication or tombstone. The quarantine keeps
-sanitized output and original snapshot/origin/claim references under the existing
+sanitized provider-attempt outcome (including a bounded failed attempt, not
+necessarily successful facts) and original snapshot/origin/claim references under the existing
 reserved BYTEA retention boundary. The thrown error contains no private output.
 Repeated calls cannot run the provider again or replace the quarantine. If the
 full encoded capsule exceeds4MiB, it stores ONLY explicit digest/encoded-size
 capacity-refusal metadata and does not claim the full output can be recovered.
-Status may expose the validated quarantine digest, which is custody metadata,
+Status may expose the recorded quarantine digest after validating its hex format;
+it does not re-read or re-verify damaged private attachment bytes. It is custody metadata,
 not an accepted receipt or recoverability guarantee. Revocation/expiry/source/
 lease loss and database failures never use this path as an authorization bypass.
+Damage to this job's own retained snapshot is not classified as foreign ownership
+and does not authorize a quarantine write through this path.
 No in-tree ordinary ingest-log pruner was established by the source review;
 future event retention must preserve or explicitly handle this lineage.
 
