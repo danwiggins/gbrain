@@ -30,7 +30,7 @@ const facts: ExtractionProvider = async snap => {
   calls++; seen = structuredClone(snap);
   return { ok: true, completion: 'provider', facts: [{ fact: 'A synthetic durable claim', kind: 'fact',
     confidence: 0.63, notability: 'high', entity_slug: null, source: snap.recipe.provenance,
-    source_session: snap.requestId, embedding: new Float32Array([0.25, 0.5]), claim_value: 42,
+    source_session: null, embedding: new Float32Array([0.25, 0.5]), claim_value: 42,
     claim_metric: 'team_size', claim_unit: 'people', claim_period: null }] };
 };
 const make = (provider = facts, supplied = approval) => createExtractionProducer(engine, { enabled: true, approvals: [supplied], provider });
@@ -144,7 +144,7 @@ test('fact plan freezes once with semantic fields and stable child reservations,
   expect(seen?.recipe).toEqual(approval.recipe);
   const [stored] = await engine.executeRaw<{ content: Uint8Array }>('SELECT content FROM minion_attachments WHERE filename=$1', [PLAN_FILE]);
   const plan = JSON.parse(Buffer.from(stored.content).toString());
-  expect(plan.outcome.facts[0]).toMatchObject({ confidence: 0.63, notability: 'high', embedding: [0.25, 0.5], claim_value: 42, visibility: 'private' });
+  expect(plan.outcome.facts[0]).toMatchObject({ confidence: 0.63, notability: 'high', embedding: [0.25, 0.5], claim_value: 42, visibility: 'private', source_session: null });
   const recreated = make(async () => { throw new Error('Frozen discovery must not rerun'); });
   expect(await recreated.discover(bearer, lease)).toEqual(ready);
   expect((await recreated.status(bearer, input.requestId))?.reservations).toEqual(ready.reservations);
@@ -223,7 +223,7 @@ test('native default parser/provider path freezes the shared request and actual 
   expect(await native.discover(bearer, lease)).toMatchObject({ state: 'waiting-children', factCount: 1, disposition: 'facts-prepared' });
   const [stored] = await engine.executeRaw<{ content: Uint8Array }>('SELECT content FROM minion_attachments WHERE filename=$1', [PLAN_FILE]);
   const plan = JSON.parse(Buffer.from(stored.content).toString());
-  expect(plan.outcome.facts[0]).toMatchObject({ confidence: 0.31, notability: 'high', visibility: 'private' });
+  expect(plan.outcome.facts[0]).toMatchObject({ confidence: 0.31, notability: 'high', visibility: 'private', source_session: null });
   expect(plan.outcome.responses).toMatchObject([{ model: 'test:answered', responseModel: 'test:response-revision', providerId: 'test', stopReason: 'end' }]);
   expect(gatewayCalls).toBe(1); expect(calls).toBe(0);
   expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);

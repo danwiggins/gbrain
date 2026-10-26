@@ -46,7 +46,7 @@ export function freezeDiscoveryOutcome(raw: ExtractFactsOutcome, snapshot: Extra
     if (!f || !['event', 'preference', 'commitment', 'belief', 'fact', 'idea'].includes(f.kind ?? '')
       || typeof f.confidence !== 'number' || !Number.isFinite(f.confidence) || f.confidence < 0 || f.confidence > 1
       || !snapshot.recipe.notability.includes(f.notability!) || f.source !== snapshot.recipe.provenance
-      || f.source_session !== snapshot.requestId || f.visibility !== undefined && f.visibility !== snapshot.recipe.visibility) return invalid();
+      || f.source_session !== null || f.visibility !== undefined && f.visibility !== snapshot.recipe.visibility) return invalid();
     const embedding = f.embedding == null ? null : Array.from(f.embedding);
     if (embedding && (embedding.length > 8192 || embedding.some(v => typeof v !== 'number' || !Number.isFinite(v)))) return invalid();
     if (f.claim_value != null && (typeof f.claim_value !== 'number' || !Number.isFinite(f.claim_value))) return invalid();
@@ -54,7 +54,7 @@ export function freezeDiscoveryOutcome(raw: ExtractFactsOutcome, snapshot: Extra
     const result: FrozenExtractedFact = {
       fact: extractionScalar(f.fact, 16000), kind: f.kind, confidence: f.confidence, notability: f.notability,
       entity_slug: nullable(f.entity_slug, 1024), source: snapshot.recipe.provenance,
-      source_session: snapshot.requestId, visibility: snapshot.recipe.visibility, embedding,
+      source_session: null, visibility: snapshot.recipe.visibility, embedding,
       context: nullable(f.context), valid_from: f.valid_from === undefined ? undefined : iso(f.valid_from),
       valid_until: f.valid_until == null ? f.valid_until : iso(f.valid_until),
       expired_at: f.expired_at == null ? f.expired_at : iso(f.expired_at),

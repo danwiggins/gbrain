@@ -196,7 +196,7 @@ export function createExtractionProducer(engine: BrainEngine, options: {
       return key === 'getConfig' ? async (name: string) => config.get(name) ?? null : Reflect.get(target, key);
     } });
     return extractFactsFromTurnWithOutcome({ turnText: snap.prompt, isDreamGenerated: snap.dreamGenerated,
-      sessionId: snap.requestId, source: snap.recipe.provenance, model: snap.recipe.model,
+      source: snap.recipe.provenance, model: snap.recipe.model,
       maxFactsPerTurn: snap.recipe.maxFacts, notabilityAdmission: { allowed: snap.recipe.notability, invalid: 'drop' },
       engine: policyRead, abortSignal: signal });
   });

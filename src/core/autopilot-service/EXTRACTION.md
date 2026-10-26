@@ -46,6 +46,13 @@ Admission must independently recheck the child identity and full original intent
 before a later preparer can send any effect. Target resolution and target CAS
 are not invented during discovery.
 
+The discovery request UUID is intent lineage, never an original conversation
+session identity. This generic checkpoint leaves source_session unbound (null).
+Before any canonical publication, each baseline producer must supply its exact
+typed frozen original source_session/source_ref/valid_from/context mapping from
+the retained source projection and producer contract. It must not reconstruct
+those values from a later page or silently replace them with the discovery UUID.
+
 Private snapshots and plans use reserved existing minion attachments. Generic
 attachment creation refuses reserved filenames and extraction-owned jobs;
 generic manual deletion remains denied. Prune excludes both workflow queues,
