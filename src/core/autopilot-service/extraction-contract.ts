@@ -36,6 +36,36 @@ export interface ExtractionStart {
   task: string;
   slug: string;
 }
+/** Server-owned control pointers; never a start parameter or a publication permit. */
+export interface ExtractionOwnerBinding {
+  version: 1;
+  protocol: 'native-recovery-origin-owner-v1';
+  deploymentEpoch: string;
+  gateId: number;
+  gateProofDigest: string;
+  indexId: number;
+  indexKey: string;
+  presenceDigest: string;
+  rootJobId: number;
+  rootRequestId: string;
+  attempt: 1;
+}
+export interface ExtractionAuthority {
+  version: 1;
+  kind: 'autopilot_extraction';
+  clientId: string;
+  sourceId: string;
+  sourceIncarnation: string;
+  requestId: string;
+  requestDigest: string;
+  snapshotDigest: string;
+  approvalDigest: string;
+  discoveryVersion?: 2;
+  originDigest?: string;
+  originFailureId?: number;
+  originAttempt?: 1;
+  ownership?: ExtractionOwnerBinding;
+}
 /** Only the authenticated get_page projection enters a provider prompt. */
 interface ExtractionSnapshotData {
   requestId: string;
