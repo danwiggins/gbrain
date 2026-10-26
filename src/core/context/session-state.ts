@@ -141,7 +141,7 @@ export async function upsertSessionContextState(
     await engine.executeRaw(
       `INSERT INTO session_context_state
          (source_id, client_id, session_id, standing_entities, surfaced_slugs, last_wake_at, updated_at)
-       VALUES ($1, $2, $3, $4::text::jsonb, $5::text::jsonb, $6, now())
+       VALUES ($1, $2, $3, $4::text::jsonb, $5::text::jsonb, $6::text::timestamptz, now())
        ON CONFLICT (source_id, client_id, session_id) DO UPDATE SET
          standing_entities = CASE WHEN $7::boolean THEN EXCLUDED.standing_entities
                                   ELSE session_context_state.standing_entities END,
