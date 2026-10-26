@@ -66,16 +66,19 @@ test('native client_credentials HTTP contract, authorization, attribution and re
   };
   try {
     cli(['init', '--pglite', '--no-embedding', '--non-interactive']);
-    for (const name of ['content-a', 'content-b', 'operator-fixture']) {
+    cli(['sources', 'add', 'neighboring']);
+    for (const name of ['content-a', 'content-b', 'operator-fixture', 'service-fixture']) {
       const output = cli(['auth', 'register-client', `qualification-${name}`,
         '--grant-types', 'client_credentials', '--scopes', name === 'operator-fixture' ? 'admin' : 'read write',
-        '--source', 'default', '--federated-read', 'default',
+        '--source', name === 'operator-fixture' ? 'neighboring' : 'default',
+        '--federated-read', name === 'content-b' ? 'default,neighboring' : name === 'operator-fixture' ? 'neighboring' : 'default',
         '--token-endpoint-auth-method', 'client_secret_post']);
       const id = output.match(/Client ID:\s+(\S+)/)?.[1];
       const secret = output.match(/Client Secret:\s+(\S+)/)?.[1];
       if (!id || !secret) throw new Error('Native CLI did not yield client credentials');
       clients.push({ id, secret });
-      cli(['auth', 'rescope-client', id, '--surface', 'full']);
+      cli(['auth', 'rescope-client', id, '--surface', 'full', ...(name === 'service-fixture'
+        ? ['--allowed-operations', 'whoami,put_page,get_write_request,list_write_requests'] : [])]);
     }
     server = spawn(process.execPath, ['--no-env-file', 'run', 'src/cli.ts', 'serve', '--http',
       '--bind', '127.0.0.1', '--port', '19871', '--public-url', BASE, '--surface', 'full'],
@@ -109,12 +112,20 @@ test('native client_credentials HTTP contract, authorization, attribution and re
       expect(result.isError).toBe(true);
       expect(decoded(result).error).toBe('insufficient_scope');
     }
+    const readToken = await mint(clients[0], 'read');
+    const writeOps = operations.filter(op => op.scope === 'write' && !op.localOnly);
+    for (const op of writeOps) {
+      const denied = await call(readToken, op.name);
+      expect(denied.isError).toBe(true);
+      expect(decoded(denied).error).toBe('insufficient_scope');
+    }
+    expect((await call(readToken, 'whoami')).isError).not.toBe(true);
     const catalog = await rpc(a, 'tools/list');
     for (const op of adminOps) expect(catalog.tools.map((t: any) => t.name)).not.toContain(op.name);
     expect(catalog.tools.map((t: any) => t.name)).toContain('put_page');
     const control = await call(operator, 'get_stats');
     expect(control.isError).not.toBe(true);
-    expect(decoded(control).pages).toBeDefined();
+    expect(decoded(control).page_count).toBeDefined();
     for (const token of [a, b]) {
       for (const path of ['/admin/api/api-keys', '/admin/api/register-client', '/admin/api/rescope-client', '/admin/api/update-client-ttl']) {
         const denied = await fetch(`${BASE}${path}`, { method: 'POST', headers: { ...headers, Authorization: `Bearer ${token}` }, body: '{}' });
@@ -129,6 +140,31 @@ test('native client_credentials HTTP contract, authorization, attribution and re
       expect(denial.status).toBe(403);
       expect((await denial.json() as any).error).toBe('permission_denied');
     }
+    const foreignCreate = await call(operator, 'put_page', { slug: 'qualification/neighbor', content: 'Neighboring source body', source_id: 'neighboring', request_id: randomUUID() });
+    expect(foreignCreate.isError).not.toBe(true);
+    expect(decoded(foreignCreate).state).toBe('committed');
+    const hidden = await call(a, 'get_page', { slug: 'qualification/neighbor' });
+    expect(hidden.isError).toBe(true);
+    expect(decoded(hidden).error).toBe('page_not_found');
+    const federated = await call(b, 'get_page', { slug: 'qualification/neighbor' });
+    expect(federated.isError).not.toBe(true);
+    expect(decoded(federated).source_id).toBe('neighboring');
+    for (const token of [a, b]) {
+      const denied = await call(token, 'put_page', { slug: 'qualification/neighbor', source_id: 'neighboring', content: 'Federated read cannot write', expected_revision: decoded(foreignCreate).revision, request_id: randomUUID() });
+      expect(denied.isError).toBe(true);
+      expect(decoded(denied).error).toBe('permission_denied');
+    }
+    const service = await mint(clients[3]);
+    const serviceWho = decoded(await call(service, 'whoami'));
+    expect(serviceWho.allowed_operations.sort()).toEqual(['get_write_request', 'list_write_requests', 'put_page', 'whoami']);
+    expect(serviceWho.federated_read).toEqual(['default']);
+    expect(serviceWho.source_id).toBe('default');
+    expect(serviceWho.direct_write.prefixes).toBeNull();
+    expect(serviceWho.scopes.sort()).toEqual(['read', 'write']);
+    const serviceInitialized = await rpc(service, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'atlas-service-writer', version: '1' } });
+    expect(serviceInitialized.protocolVersion).toBe('2024-11-05');
+    expect(serviceInitialized.serverInfo.name).toBe('gbrain');
+    expect((await call(service, 'get_page', { slug: 'qualification/neighbor' })).isError).toBe(true);
     const create = { slug: 'qualification/shared', content: 'First shared body', request_id: randomUUID(), source_id: 'default' };
     const firstResult = await call(a, 'put_page', create);
     expect(firstResult.isError).not.toBe(true);
@@ -186,7 +222,7 @@ test('native client_credentials HTTP contract, authorization, attribution and re
       expect(rows.find(row => row.request_id === create.request_id)).toMatchObject({ principal_kind: 'oauth_client', principal_id: clients[0].id, state: 'committed' });
       expect(rows.find(row => row.request_id === update.request_id)).toMatchObject({ principal_kind: 'oauth_client', principal_id: clients[1].id, state: 'committed' });
       expect((await engine.getPage(create.slug, { sourceId: 'default' }))!.compiled_truth).toBe('Second shared body');
-      console.log('HTTP_QUALIFICATION', JSON.stringify({ admin_scope_operations_denied: adminOps.map(op => op.name).sort(), native_oauth: true, helper_injection: false, retained_receipts_after_revocation: rows.length, production_gates_passed: [] }));
+      console.log('HTTP_QUALIFICATION', JSON.stringify({ admin_scope_operations_denied: adminOps.map(op => op.name).sort(), read_token_write_operations_denied: writeOps.map(op => op.name).sort(), native_oauth: true, helper_injection: false, retained_receipts_after_revocation: rows.length, production_gates_passed: [] }));
     } finally { await engine.disconnect(); }
   } finally {
     if (server) { const stopped = once(server, 'exit'); server.kill('SIGTERM'); await stopped; }
