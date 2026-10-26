@@ -28,8 +28,8 @@ function decoded(result: any): any {
 async function stopServer(server: ChildProcess): Promise<void> {
   if (server.exitCode !== null || server.signalCode !== null) return;
   const stopped = once(server, 'exit');
-  server.kill('SIGTERM');
-  await Promise.race([stopped, Bun.sleep(10_000).then(() => { server.kill('SIGKILL'); return stopped; })]);
+  const timeout = setTimeout(() => server.kill('SIGKILL'), 10_000);
+  try { server.kill('SIGTERM'); await stopped; } finally { clearTimeout(timeout); }
 }
 
 test('native client_credentials HTTP contract, authorization, attribution and revocation', async () => {
