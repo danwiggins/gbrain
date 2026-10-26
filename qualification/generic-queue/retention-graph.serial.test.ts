@@ -45,9 +45,10 @@ for (const link of links) {
       // Fixed internal column name only; never a caller-controlled SQL identifier.
       await engine.executeRaw(`UPDATE minion_jobs SET ${link}=$1 WHERE id=$2`, [owner, privateRow]);
       const before = await snapshot();
-      expect(await queue.prune({ olderThan: olderThan(), dryRun: true })).toBe(0);
-      expect(await actualPrune()).toBe(0);
+      const counted = await queue.prune({ olderThan: olderThan(), dryRun: true });
+      const deleted = await actualPrune();
       expect(await snapshot()).toEqual(before);
+      expect(counted).toBe(0); expect(deleted).toBe(0);
     });
   }
   test(`approved deletion retains an ordinary terminal row carrying a private ${link} dependency`, async () => {
@@ -55,9 +56,10 @@ for (const link of links) {
     const dependent = await terminal();
     await engine.executeRaw(`UPDATE minion_jobs SET ${link}=$1 WHERE id=$2`, [owner, dependent]);
     const before = await snapshot();
-    expect(await queue.prune({ olderThan: olderThan(), dryRun: true })).toBe(0);
-    expect(await actualPrune()).toBe(0);
+    const counted = await queue.prune({ olderThan: olderThan(), dryRun: true });
+    const deleted = await actualPrune();
     expect(await snapshot()).toEqual(before);
+    expect(counted).toBe(0); expect(deleted).toBe(0);
   });
 }
 
