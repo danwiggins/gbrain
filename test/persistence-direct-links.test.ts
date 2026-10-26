@@ -156,8 +156,8 @@ test('missing revision, wildcards, managed provenance and oversize requests refu
   expect((await runtime.readPageSnapshot('from', { sourceId: 'default' }))!.revision).toBe(from.revision);
 });
 
-async function restrictedRegistration(): Promise<LocalRegistration> {
-  const local: LocalRegistration = { id: randomUUID(), credential: randomBytes(32).toString('hex'), lane: 'cli' };
+async function restrictedRegistration(lane: 'cli' | 'stdio' = 'cli'): Promise<LocalRegistration> {
+  const local: LocalRegistration = { id: randomUUID(), credential: randomBytes(32).toString('hex'), lane };
   const grant: LocalGrant = { sourceIds: [scope.sourceId], operations: ['add_link', 'remove_link', 'get_write_request', 'list_write_requests'], scopes: ['read', 'write'], slugPrefixes: ['allowed/*'] };
   await fixture.executeRaw('INSERT INTO persistence_local_writers(id,lane,credential_hash,grant_ceiling) VALUES($1,$2,$3,$4::text::jsonb)',
     [local.id, local.lane, sha256(local.credential), JSON.stringify(grant)]);
@@ -172,8 +172,9 @@ async function enqueueLink(local: LocalRegistration, suffix: string) {
     const snapshot = (await fixture.readPageSnapshot(slug, scope))!;
     const callerIntent = { from: slug, to, context: 'Retained scoped context', link_source: 'citation-graph', expected_revision: snapshot.revision };
     const intent: Record<string, unknown> = { ...callerIntent };
-    const authority = await submissionAuthority(context(fixture), 'add_link', scope.sourceId, snapshot.sourceIncarnation, slug);
-    authority.directLinkTarget = await normalizeDirectLinkIntent(context(fixture), 'add_link', intent, snapshot, authority);
+    const ctx = { ...context(fixture), remote: local.lane !== 'cli' };
+    const authority = await submissionAuthority(ctx, 'add_link', scope.sourceId, snapshot.sourceIncarnation, slug);
+    authority.directLinkTarget = await normalizeDirectLinkIntent(ctx, 'add_link', intent, snapshot, authority);
     const accepted = await admitWrite(fixture, { operation: 'add_link', principal: authority.principal, authority,
       sourceId: scope.sourceId, sourceIncarnation: snapshot.sourceIncarnation, slug, pageId: snapshot.page.id,
       requestId: randomUUID(), callerIntent, intent, terminalReservation: 32768 });
@@ -244,4 +245,38 @@ test('foreign endpoints and oversized existing history cannot be admitted', asyn
     from: 'from', to: 'to', link_source: 'oversize-probe', link_type: '', expected_revision: before.revision, request_id: randomUUID(),
   } })).rejects.toMatchObject({ code: 'request_too_large' });
   expect(await fixture.executeRaw('SELECT id FROM persistence_requests')).toEqual(count);
+});
+
+test('remote target privacy is checked at publication and after retained-input compaction', async () => {
+  const row = await enqueueLink(await restrictedRegistration('stdio'), 'private');
+  const prepared = await prepareDirectLinkMutation(fixture, row);
+  const committed = await publishMutation(fixture, row, prepared);
+  expect(committed.state).toBe('committed');
+  expect(committed.authority.remote).toBe(true);
+  // Model receipt input compaction independently of the retention window. The
+  // source and target visibility ceiling must remain in retained authority.
+  await fixture.executeRaw('UPDATE persistence_requests SET intent=NULL,compacted=true WHERE id=$1', [row.id]);
+  const retained = (await getWriteRequest(fixture, row.authority.principal, row.request_id))!;
+  await authorizeStoredRequest(fixture, retained);
+  await fixture.executeRaw("UPDATE pages SET frontmatter=jsonb_set(frontmatter,'{visibility}','\"private\"'::jsonb) WHERE source_id=$1 AND slug=$2", [scope.sourceId, 'outside/private']);
+  await expect(authorizeStoredRequest(fixture, retained)).rejects.toMatchObject({ code: 'page_not_found' });
+  const pending = await enqueueLink(await restrictedRegistration('stdio'), 'private-pending');
+  const nextPrepared = await prepareDirectLinkMutation(fixture, pending);
+  await fixture.executeRaw("UPDATE pages SET frontmatter=jsonb_set(frontmatter,'{visibility}','\"private\"'::jsonb) WHERE source_id=$1 AND slug=$2", [scope.sourceId, 'outside/private-pending']);
+  const rejected = await publishMutation(fixture, pending, nextPrepared);
+  expect(rejected.state).toBe('failed'); expect(rejected.error_code).toBe('page_not_found');
+  expect(await fixture.getLinks(pending.slug, scope)).toHaveLength(0);
+});
+
+test('outgoing revision changes after preparation conflict, and foreign-source routing cannot become write authority', async () => {
+  const row = await enqueueLink(await restrictedRegistration(), 'changed');
+  const prepared = await prepareDirectLinkMutation(fixture, row);
+  const before = (await fixture.readPageSnapshot(row.slug, scope))!;
+  await fixture.putPage(row.slug, { title: 'Intervening edit', type: 'note', compiled_truth: 'New content' }, { ...scope, expectedRevision: before.revision });
+  const rejected = await publishMutation(fixture, row, prepared);
+  expect(rejected.state).toBe('conflict'); expect(rejected.error_code).toBe('revision_conflict');
+  expect(await fixture.getLinks(row.slug, scope)).toHaveLength(0);
+  await expect(submitPageMutation({ ...context(fixture), remote: true }, { operation: 'add_link', params: {
+    from: row.slug, to: 'to', expected_revision: randomUUID(), source_id: 'foreign-probe', request_id: randomUUID(),
+  } })).rejects.toMatchObject({ code: 'permission_denied' });
 });
