@@ -382,7 +382,8 @@ export type ExtractFailureReason =
   | 'truncated_output';
 
 export type ExtractFactsOutcome =
-  | { ok: true; facts: ExtractedFact[] }
+  | { ok: true; completion: 'provider'; facts: ExtractedFact[] }
+  | { ok: true; completion: 'skipped'; skipReason: 'dream_generated' | 'empty_input' | 'sanitized_empty'; facts: [] }
   | {
       ok: false;
       reason: ExtractFailureReason;
@@ -459,14 +460,14 @@ export class FactsExtractionError extends Error {
 export async function extractFactsFromTurnWithOutcome(
   input: ExtractInput,
 ): Promise<ExtractFactsOutcome> {
-  if (input.isDreamGenerated) return { ok: true, facts: [] };
-  if (!input.turnText) return { ok: true, facts: [] };
+  if (input.isDreamGenerated) return { ok: true, completion: 'skipped', skipReason: 'dream_generated', facts: [] };
+  if (!input.turnText) return { ok: true, completion: 'skipped', skipReason: 'empty_input', facts: [] };
 
   // Anti-loop + sanitization.
   let cleaned = input.turnText.slice(0, MAX_TURN_TEXT_CHARS);
   for (const p of INJECTION_PATTERNS) cleaned = cleaned.replace(p.rx, p.replacement);
   cleaned = cleaned.trim();
-  if (!cleaned) return { ok: true, facts: [] };
+  if (!cleaned) return { ok: true, completion: 'skipped', skipReason: 'sanitized_empty', facts: [] };
 
   // Resolve the model FIRST, then gate on the model extraction will ACTUALLY
   // call. The bare isAvailable('chat') probes the GLOBAL chat model, which can
@@ -694,7 +695,7 @@ export async function extractFactsFromTurnWithOutcome(
     );
   }
 
-  return { ok: true, facts };
+  return { ok: true, completion: 'provider', facts };
 }
 
 // Once-per-(reason, process) memo for the best-effort wrapper below — its

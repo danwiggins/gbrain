@@ -1,0 +1,91 @@
+import type { ExtractedFact, ExtractFactsOutcome, ExtractFailureReason, FactNotability } from '../facts/extract.ts';
+import type { Lease } from './contracts.ts';
+
+/** Protected deployment configuration, never caller-supplied discovery authority. */
+export interface ExtractionRecipe {
+  version: 1;
+  model: string;
+  maxFacts: number;
+  maxTokens: number;
+  promptAppendix: string | null;
+  junkFilter: boolean;
+  notability: readonly FactNotability[];
+  visibility: 'private' | 'world';
+  provenance: string;
+}
+export interface ExtractionApproval {
+  clientId: string;
+  sourceId: string;
+  roles: readonly ('scheduler' | 'worker')[];
+  task: string;
+  inputPrefixes: readonly string[];
+  recipe: ExtractionRecipe;
+}
+export interface ExtractionStart {
+  requestId: string;
+  task: string;
+  slug: string;
+}
+/** Only the authenticated get_page projection enters a provider prompt. */
+export interface ExtractionSnapshot {
+  version: 1;
+  requestId: string;
+  clientId: string;
+  sourceId: string;
+  sourceIncarnation: string;
+  task: string;
+  slug: string;
+  pageId: number;
+  revision: string;
+  prompt: string;
+  promptSha256: string;
+  dreamGenerated: boolean;
+  projection: Record<string, unknown>;
+  recipe: ExtractionRecipe;
+  capturedAt: string;
+}
+export interface ExtractionReservation {
+  requestId: string;
+  ordinal: number;
+  factDigest: string;
+}
+/** Preserve semantic fields and exact float values; never serialize an Error/cause. */
+export type FrozenExtractedFact = Omit<ExtractedFact, 'embedding' | 'valid_from' | 'valid_until' | 'expired_at'> & {
+  embedding?: number[] | null;
+  valid_from?: string;
+  valid_until?: string | null;
+  expired_at?: string | null;
+};
+export type FrozenDiscoveryOutcome =
+  | { ok: true; completion: 'provider'; facts: FrozenExtractedFact[] }
+  | { ok: true; completion: 'skipped'; skipReason: 'dream_generated' | 'empty_input' | 'sanitized_empty'; facts: [] }
+  | { ok: false; reason: ExtractFailureReason | 'budget_exhausted' | 'deadline' | 'aborted' };
+export interface ExtractionPlan {
+  version: 1;
+  snapshotDigest: string;
+  outcome: FrozenDiscoveryOutcome;
+  reservations: ExtractionReservation[];
+}
+export interface ExtractionStatus {
+  id: number;
+  requestId: string;
+  sourceId: string;
+  state: string;
+  snapshotDigest: string;
+  planDigest?: string;
+  disposition?: 'facts-prepared' | 'provider-empty' | 'skipped' | 'provider-failure' | 'integrity-failure';
+  skipReason?: string;
+  failureReason?: string;
+  factCount?: number;
+  reservations?: readonly ExtractionReservation[];
+  lease?: Lease;
+}
+/** Fixed owner-injected test/provider seam; it receives no engine or credentials. */
+export type ExtractionProvider = (snapshot: Readonly<ExtractionSnapshot>, signal?: AbortSignal) => Promise<ExtractFactsOutcome>;
+export interface ExtractionProducer {
+  start(bearer: string, input: ExtractionStart): Promise<ExtractionStatus>;
+  claim(bearer: string): Promise<ExtractionStatus | null>;
+  renew(bearer: string, lease: Lease): Promise<ExtractionStatus>;
+  discover(bearer: string, lease: Lease, signal?: AbortSignal): Promise<ExtractionStatus>;
+  status(bearer: string, requestId: string): Promise<ExtractionStatus | null>;
+}

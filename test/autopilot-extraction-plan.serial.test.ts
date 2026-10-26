@@ -1,0 +1,196 @@
+/** Synthetic private disk brain, real OAuth/native get_page, no paid providers or production. */
+import { afterEach, beforeEach, expect, test } from 'bun:test';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { createOperatorEngine } from '../src/core/engine-factory.ts';
+import type { BrainEngine } from '../src/core/engine.ts';
+import { GBrainOAuthProvider } from '../src/core/oauth-provider.ts';
+import { sqlQueryForEngine } from '../src/core/sql-query.ts';
+import { createExtractionProducer } from '../src/core/autopilot-service/extraction-producer.ts';
+import type { ExtractionApproval, ExtractionProducer, ExtractionProvider, ExtractionSnapshot } from '../src/core/autopilot-service/extraction-contract.ts';
+import { EXTRACTION_CHILD_QUEUE, PLAN_FILE, SNAPSHOT_FILE } from '../src/core/autopilot-service/extraction-plan.ts';
+import { MinionQueue } from '../src/core/minions/queue.ts';
+import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
+import { BudgetExhausted } from '../src/core/budget/budget-tracker.ts';
+
+let engine: BrainEngine;
+let oauth: GBrainOAuthProvider;
+let approval: ExtractionApproval;
+let bearer: string;
+let service: ExtractionProducer;
+let calls: number;
+let directory: string;
+let open: boolean;
+let seen: ExtractionSnapshot | undefined;
+const request = () => ({ requestId: randomUUID(), task: 'discover-facts', slug: 'input/visible' });
+const facts: ExtractionProvider = async snap => {
+  calls++; seen = structuredClone(snap);
+  return { ok: true, completion: 'provider', facts: [{ fact: 'A synthetic durable claim', kind: 'fact',
+    confidence: 0.63, notability: 'high', entity_slug: null, source: snap.recipe.provenance,
+    source_session: snap.requestId, embedding: new Float32Array([0.25, 0.5]), claim_value: 42,
+    claim_metric: 'team_size', claim_unit: 'people', claim_period: null }] };
+};
+const make = (provider = facts, supplied = approval) => createExtractionProducer(engine, { enabled: true, approvals: [supplied], provider });
+
+beforeEach(async () => {
+  directory = await mkdtemp(join(tmpdir(), 'autopilot-extraction-'));
+  const config = { engine: 'pglite' as const, database_path: join(directory, 'db') };
+  engine = await createOperatorEngine(config); await engine.connect(config); open = true;
+  await engine.initSchema(); await engine.setConfig('sync.write_through', 'false');
+  await engine.putPage('input/visible', { type: 'note', title: 'Synthetic input', compiled_truth: 'Original permitted prompt.' }, { sourceId: 'default' });
+  await engine.putPage('input/private', { type: 'note', title: 'Private input', compiled_truth: 'PRIVATE_PAGE_CANARY', frontmatter: { visibility: 'private' } }, { sourceId: 'default' });
+  oauth = new GBrainOAuthProvider({ sql: sqlQueryForEngine(engine), transaction: fn => engine.transaction(tx => fn(sqlQueryForEngine(tx))) });
+  const client = await oauth.registerClientManual('synthetic-extraction', ['client_credentials'], 'read write', [], 'default', ['default'], 'client_secret_post');
+  bearer = (await oauth.exchangeClientCredentials(client.clientId, client.clientSecret!, 'read write')).access_token;
+  approval = { clientId: client.clientId, sourceId: 'default', roles: ['scheduler', 'worker'], task: 'discover-facts', inputPrefixes: ['input/'],
+    recipe: { version: 1, model: 'test:fixed-model', maxFacts: 10, maxTokens: 4000, promptAppendix: 'Fixed original rubric.', junkFilter: true,
+      notability: ['high', 'medium'], visibility: 'private', provenance: 'autopilot:synthetic' } };
+  calls = 0; seen = undefined; service = make();
+}, 60000);
+afterEach(async () => {
+  if (open) { await disposePersistenceConsumer(engine); await engine.disconnect(); }
+  await rm(directory, { recursive: true, force: true });
+}, 60000);
+
+test('default off, current native read grant, input prefix and private visibility fail before snapshot/provider', async () => {
+  const off = createExtractionProducer(engine, { approvals: [approval], provider: facts });
+  await expect(off.start(bearer, request())).rejects.toMatchObject({ code: 'permission_denied' });
+  await expect(service.start('invalid-native-credential', request())).rejects.toMatchObject({ code: 'permission_denied' });
+  await expect(service.start(bearer, { ...request(), slug: 'outside/page' })).rejects.toMatchObject({ code: 'permission_denied' });
+  await expect(service.start(bearer, { ...request(), slug: 'input/private' })).rejects.toMatchObject({ code: 'permission_denied' });
+  await oauth.rescopeClient(approval.clientId, { allowedOperations: ['put_page'] });
+  await expect(service.start(bearer, request())).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(calls).toBe(0); expect(await engine.executeRaw('SELECT id FROM minion_jobs')).toHaveLength(0);
+  expect(await engine.executeRaw('SELECT id FROM minion_attachments')).toHaveLength(0);
+});
+
+test('status never prepares or runs provider; original-key replay retains snapshot and changed input conflicts', async () => {
+  const input = request(); const first = await service.start(bearer, input);
+  const before = await engine.executeRaw('SELECT * FROM minion_jobs');
+  const artifacts = await engine.executeRaw('SELECT * FROM minion_attachments');
+  expect((await service.status(bearer, input.requestId))?.state).toBe('waiting');
+  expect((await service.start(bearer, input)).snapshotDigest).toBe(first.snapshotDigest);
+  await expect(service.start(bearer, { ...input, slug: 'input/private' })).rejects.toMatchObject({ code: 'idempotency_conflict' });
+  expect(await engine.executeRaw('SELECT * FROM minion_jobs')).toEqual(before);
+  expect(await engine.executeRaw('SELECT * FROM minion_attachments')).toEqual(artifacts);
+  expect(calls).toBe(0);
+});
+
+test('fact plan freezes once with semantic fields and stable child reservations, never publishes', async () => {
+  const input = request(); await service.start(bearer, input);
+  const lease = (await service.claim(bearer))!.lease!;
+  const ready = await service.discover(bearer, lease);
+  expect(ready).toMatchObject({ state: 'waiting-children', disposition: 'facts-prepared', factCount: 1 });
+  expect(ready.reservations).toHaveLength(1); expect(calls).toBe(1);
+  expect(seen?.prompt).toBe('Original permitted prompt.');
+  expect(seen?.recipe).toEqual(approval.recipe);
+  const [stored] = await engine.executeRaw<{ content: Uint8Array }>('SELECT content FROM minion_attachments WHERE filename=$1', [PLAN_FILE]);
+  const plan = JSON.parse(Buffer.from(stored.content).toString());
+  expect(plan.outcome.facts[0]).toMatchObject({ confidence: 0.63, notability: 'high', embedding: [0.25, 0.5], claim_value: 42, visibility: 'private' });
+  const recreated = make(async () => { throw new Error('Frozen discovery must not rerun'); });
+  expect(await recreated.discover(bearer, lease)).toEqual(ready);
+  expect((await recreated.status(bearer, input.requestId))?.reservations).toEqual(ready.reservations);
+  expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
+  expect(await engine.executeRaw('SELECT id FROM facts')).toHaveLength(0);
+  expect(await engine.executeRaw('SELECT status FROM minion_jobs WHERE queue=$1', [EXTRACTION_CHILD_QUEUE])).toEqual([{ status: 'paused' }]);
+});
+
+test.each(['provider', 'skipped'] as const)('validated %s zero-fact disposition is source-bound and distinct', async completion => {
+  const s = make(async () => { calls++; return completion === 'provider'
+    ? { ok: true, completion: 'provider', facts: [] }
+    : { ok: true, completion: 'skipped', skipReason: 'dream_generated', facts: [] }; });
+  await s.start(bearer, request()); const lease = (await s.claim(bearer))!.lease!;
+  const result = await s.discover(bearer, lease);
+  expect(result).toMatchObject({ state: 'completed', disposition: completion === 'provider' ? 'provider-empty' : 'skipped', factCount: 0, reservations: [] });
+  expect(calls).toBe(1); expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
+});
+
+test.each(['provider_error', 'budget', 'malformed'] as const)('classified %s cannot become empty success and never retains raw Error', async mode => {
+  const privateMessage = 'PROVIDER_SECRET_BODY_CANARY';
+  const s = make(async () => {
+    if (mode === 'budget') throw new BudgetExhausted(privateMessage, { reason: 'cost', spent: 2, cap: 1 });
+    if (mode === 'malformed') return { ok: true, facts: [] } as never;
+    return { ok: false, reason: 'provider_error', error: new Error(privateMessage), model: privateMessage };
+  });
+  await s.start(bearer, request()); const lease = (await s.claim(bearer))!.lease!;
+  expect(await s.discover(bearer, lease)).toMatchObject({ state: 'failed', disposition: 'provider-failure', reservations: [] });
+  const [artifact] = await engine.executeRaw<{ content: Uint8Array }>('SELECT content FROM minion_attachments WHERE filename=$1', [PLAN_FILE]);
+  const text = Buffer.from(artifact.content).toString();
+  expect(text).not.toContain(privateMessage); expect(JSON.parse(text).outcome.reason).toBe(mode === 'budget' ? 'budget_exhausted' : mode === 'malformed' ? 'malformed_output' : 'provider_error');
+  expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
+});
+
+test('later source edit after provider work rejects original CAS before freeze or zero-fact acknowledgment', async () => {
+  const s = make(async () => {
+    const snapshot = await engine.readPageSnapshot('input/visible', { sourceId: 'default' });
+    await engine.putPage('input/visible', { ...snapshot!.page, compiled_truth: 'Later native edit.' }, { sourceId: 'default', expectedRevision: snapshot!.revision });
+    return { ok: true, completion: 'provider', facts: [] };
+  });
+  await s.start(bearer, request()); const lease = (await s.claim(bearer))!.lease!;
+  await expect(s.discover(bearer, lease)).rejects.toMatchObject({ code: 'revision_conflict' });
+  expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE filename=$1', [PLAN_FILE])).toHaveLength(0);
+  expect(await engine.executeRaw('SELECT id FROM minion_jobs WHERE queue=$1', [EXTRACTION_CHILD_QUEUE])).toHaveLength(0);
+});
+
+test('native token revocation during provider work blocks plan freeze and children', async () => {
+  const client = await oauth.clientsStore.getClient(approval.clientId);
+  const s = make(async snap => { await oauth.revokeToken(client!, { token: bearer }); return facts(snap); });
+  await s.start(bearer, request()); const lease = (await s.claim(bearer))!.lease!;
+  await expect(s.discover(bearer, lease)).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE filename=$1', [PLAN_FILE])).toHaveLength(0);
+  expect(await engine.executeRaw('SELECT id FROM minion_jobs WHERE queue=$1', [EXTRACTION_CHILD_QUEUE])).toHaveLength(0);
+});
+
+test.each(['snapshot', 'plan', 'child'] as const)('missing or damaged %s latches integrity without provider rerun or publication', async what => {
+  const input = request(); const job = await service.start(bearer, input); const lease = (await service.claim(bearer))!.lease!;
+  if (what !== 'snapshot') await service.discover(bearer, lease);
+  if (what === 'child') await engine.executeRaw("UPDATE minion_jobs SET submission_authority=jsonb_set(submission_authority,'{factDigest}','\"changed\"') WHERE queue=$1", [EXTRACTION_CHILD_QUEUE]);
+  else await engine.executeRaw('DELETE FROM minion_attachments WHERE job_id=$1 AND filename=$2', [job.id, what === 'plan' ? PLAN_FILE : SNAPSHOT_FILE]);
+  const priorCalls = calls;
+  await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'extraction_integrity' });
+  expect((await engine.executeRaw<{ result: { integrityFailure: boolean }; status: string }>('SELECT status,result FROM minion_jobs WHERE id=$1', [job.id]))[0])
+    .toMatchObject({ status: 'failed', result: { integrityFailure: true } });
+  await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'extraction_integrity' });
+  expect(calls).toBe(priorCalls); expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
+});
+
+test('legacy attachments and prune cannot replace or remove original snapshot, plan or child lineage', async () => {
+  const job = await service.start(bearer, request()); const lease = (await service.claim(bearer))!.lease!; await service.discover(bearer, lease);
+  const queue = new MinionQueue(engine);
+  await expect(queue.addAttachment(job.id, { filename: SNAPSHOT_FILE, content_type: 'application/json', content_base64: Buffer.from('{}').toString('base64') }))
+    .rejects.toMatchObject({ code: 'permission_denied' });
+  await expect(queue.addAttachment(job.id, { filename: 'different.json', content_type: 'application/json', content_base64: Buffer.from('{}').toString('base64') }))
+    .rejects.toMatchObject({ code: 'permission_denied' });
+  await expect(queue.deleteAttachment(job.id, SNAPSHOT_FILE)).rejects.toMatchObject({ code: 'permission_denied' });
+  await expect(queue.removeJob(job.id)).rejects.toMatchObject({ code: 'permission_denied' });
+  await engine.executeRaw("UPDATE minion_jobs SET status='completed',updated_at='2000-01-01'");
+  expect(await queue.prune({ dryRun: true })).toBe(0);
+  expect(await engine.executeRaw('SELECT id FROM minion_jobs')).toHaveLength(2);
+  expect(await engine.executeRaw('SELECT id FROM minion_attachments')).toHaveLength(2);
+});
+
+test('fresh process reopens original OAuth disk state and frozen plan without provider rerun', async () => {
+  const input = request(); await service.start(bearer, input); const lease = (await service.claim(bearer))!.lease!;
+  const frozen = await service.discover(bearer, lease);
+  await engine.disconnect(); open = false;
+  const program = `
+    import { createOperatorEngine } from './src/core/engine-factory.ts';
+    import { createExtractionProducer } from './src/core/autopilot-service/extraction-producer.ts';
+    const input=await Bun.stdin.json();
+    const engine=await createOperatorEngine(input.config); await engine.connect(input.config);
+    let calls=0;
+    try {
+      const service=createExtractionProducer(engine,{enabled:true,approvals:[input.approval],provider:async()=>{calls++;throw Error('No rerun');}});
+      const status=await service.discover(input.bearer,input.lease);
+      process.stdout.write(JSON.stringify({status,calls,pid:process.pid}));
+    } finally { await engine.disconnect(); }
+  `;
+  const child = Bun.spawn([process.execPath, '-e', program], { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', cwd: process.cwd() });
+  child.stdin.write(JSON.stringify({ config: { engine: 'pglite', database_path: join(directory, 'db') }, approval, bearer, lease })); child.stdin.end();
+  const [output, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  expect(code).toBe(0); expect(stderr).not.toContain(bearer);
+  const result = JSON.parse(output);
+  expect(result.pid).not.toBe(process.pid); expect(result.calls).toBe(0); expect(result.status).toEqual(frozen);
+}, 60000);

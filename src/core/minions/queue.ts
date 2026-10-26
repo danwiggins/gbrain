@@ -1,4 +1,6 @@
 import { assertAutomaticRetention, currentRetentionDecision, denyManualPurge } from '../retention-policy.ts';
+import { EXTRACTION_CHILD_QUEUE, EXTRACTION_QUEUE, RESERVED_EXTRACTION_PREFIX } from '../autopilot-service/extraction-plan.ts';
+import { OperationError } from '../ops/contract.ts';
 /**
  * MinionQueue — Postgres-native job queue inspired by BullMQ.
  *
@@ -1272,8 +1274,9 @@ export class MinionQueue {
       const rows = await this.engine.executeRaw<{ count: string }>(
         `SELECT count(*)::text as count FROM minion_jobs
          WHERE status = ANY($1) AND updated_at < $2
+         AND queue <> ALL($3::text[])
          AND NOT EXISTS (SELECT 1 FROM minion_attachments a WHERE a.job_id=minion_jobs.id)`,
-        [statuses, olderThan.toISOString()]
+        [statuses, olderThan.toISOString(), [EXTRACTION_QUEUE, EXTRACTION_CHILD_QUEUE]]
       );
       return parseInt(rows[0]?.count ?? '0', 10);
     }
@@ -1282,11 +1285,12 @@ export class MinionQueue {
       `WITH pruned AS (
          DELETE FROM minion_jobs
          WHERE status = ANY($1) AND updated_at < $2
+         AND queue <> ALL($3::text[])
          AND NOT EXISTS (SELECT 1 FROM minion_attachments a WHERE a.job_id=minion_jobs.id)
          RETURNING id
        )
        SELECT count(*)::text as count FROM pruned`,
-      [statuses, olderThan.toISOString()]
+      [statuses, olderThan.toISOString(), [EXTRACTION_QUEUE, EXTRACTION_CHILD_QUEUE]]
     );
     return parseInt(rows[0]?.count ?? '0', 10);
   }
@@ -2378,13 +2382,20 @@ export class MinionQueue {
   async addAttachment(jobId: number, input: AttachmentInput): Promise<Attachment> {
     await this.ensureSchema();
 
+    if (typeof input.filename === 'string' && input.filename.startsWith(RESERVED_EXTRACTION_PREFIX)) {
+      throw new OperationError('permission_denied', 'Reserved extraction artifacts require the authenticated producer.');
+    }
+
     // Verify job exists (FK guarantees this on insert too, but explicit error is clearer)
-    const exists = await this.engine.executeRaw<{ id: number }>(
-      `SELECT id FROM minion_jobs WHERE id = $1`,
+    const exists = await this.engine.executeRaw<{ id: number; queue: string }>(
+      `SELECT id,queue FROM minion_jobs WHERE id = $1`,
       [jobId]
     );
     if (exists.length === 0) {
       throw new Error(`job ${jobId} not found`);
+    }
+    if ([EXTRACTION_QUEUE, EXTRACTION_CHILD_QUEUE].includes(exists[0].queue)) {
+      throw new OperationError('permission_denied', 'Extraction artifacts are owned by their authenticated producer.');
     }
 
     const existingRows = await this.engine.executeRaw<{ filename: string }>(

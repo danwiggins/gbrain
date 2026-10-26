@@ -4,7 +4,7 @@ import {
   resetGateway,
   type ChatResult,
 } from '../src/core/ai/gateway.ts';
-import { extractFactsFromTurnWithOutcome } from '../src/core/facts/extract.ts';
+import { extractFactsFromTurn, extractFactsFromTurnWithOutcome } from '../src/core/facts/extract.ts';
 
 afterEach(() => {
   __setChatTransportForTests(null);
@@ -77,6 +77,19 @@ describe('facts extractor candidate salvage (#3866)', () => {
   test('keeps an explicitly empty array as a successful empty result', async () => {
     stubFacts([]);
 
-    expect(await extract()).toEqual({ ok: true, facts: [] });
+    expect(await extract()).toEqual({ ok: true, completion: 'provider', facts: [] });
+  });
+
+  test.each([
+    { turnText: 'Original input', isDreamGenerated: true, reason: 'dream_generated' },
+    { turnText: '', isDreamGenerated: false, reason: 'empty_input' },
+    { turnText: '   ', isDreamGenerated: false, reason: 'sanitized_empty' },
+  ])('intentional $reason skip remains distinct from a completed provider run', async ({ reason, ...input }) => {
+    let calls = 0;
+    __setChatTransportForTests(async () => { calls++; throw new Error('Skipped input must not call a provider'); });
+    expect(await extractFactsFromTurnWithOutcome({ ...input, source: 'test:skip' }))
+      .toEqual({ ok: true, completion: 'skipped', skipReason: reason, facts: [] });
+    expect(await extractFactsFromTurn({ ...input, source: 'test:skip' })).toEqual([]);
+    expect(calls).toBe(0);
   });
 });

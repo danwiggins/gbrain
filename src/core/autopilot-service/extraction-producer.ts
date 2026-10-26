@@ -1,0 +1,340 @@
+import { randomUUID } from 'node:crypto';
+import type { BrainEngine } from '../engine.ts';
+import { extractFactsFromTurnWithOutcome } from '../facts/extract.ts';
+import { OperationError, type AuthInfo } from '../ops/contract.ts';
+import { slugUnderBoundPrefixes, validatePageSlug } from '../ops/context.ts';
+import { GBrainOAuthProvider } from '../oauth-provider.ts';
+import { sqlQueryForEngine } from '../sql-query.ts';
+import { lockPageKeys } from '../page-state/guards.ts';
+import { assertPageRevision } from '../page-state/types.ts';
+import { deploymentRuntime } from '../persistence/deployment-runtime.ts';
+import { digest, requireUuid, sha256 } from '../persistence/digest.ts';
+import { dispatchToolCall } from '../../mcp/dispatch.ts';
+import { BudgetExhausted } from '../budget/budget-tracker.ts';
+import { deny, lockService, serviceVerifier, type VerifiedService } from './authority.ts';
+import type { Lease } from './contracts.ts';
+import type { ExtractionApproval, ExtractionPlan, ExtractionProducer, ExtractionProvider, ExtractionSnapshot,
+  ExtractionStart, ExtractionStatus, FrozenDiscoveryOutcome } from './extraction-contract.ts';
+import { buildExtractionPlan, EXTRACTION_CHILD_QUEUE, EXTRACTION_QUEUE, ExtractionIntegrityError,
+  extractionScalar, freezeDiscoveryOutcome, insertExtractionArtifact, PLAN_FILE, readExtractionArtifact, SNAPSHOT_FILE } from './extraction-plan.ts';
+
+interface ExtractionAuthority {
+  version: 1; kind: 'autopilot_extraction'; clientId: string; sourceId: string; sourceIncarnation: string;
+  requestId: string; requestDigest: string; snapshotDigest: string; approvalDigest: string;
+}
+interface Row {
+  id: number; name: string; status: string; submission_authority: ExtractionAuthority;
+  data: ExtractionStart; claim_generation: string | number; lock_token: string | null;
+  result: { planDigest?: string; integrityFailure?: boolean; claimDigest?: string } | null;
+}
+const invalid = (): never => { throw new OperationError('invalid_params', 'Invalid original extraction request.'); };
+function originalInput(raw: ExtractionStart): ExtractionStart {
+  if (!raw || typeof raw !== 'object') return invalid();
+  const keys = Reflect.ownKeys(raw);
+  if (keys.some(k => typeof k !== 'string') || keys.sort().join(',') !== 'requestId,slug,task') return invalid();
+  const values = Object.getOwnPropertyDescriptors(raw);
+  for (const v of Object.values(values)) if (!v.enumerable || !('value' in v) || typeof v.value !== 'string') return invalid();
+  const requestId = requireUuid(values.requestId.value);
+  const slug = extractionScalar(values.slug.value, 255);
+  validatePageSlug(slug);
+  if (slug !== slug.toLowerCase()) return invalid();
+  return { requestId, slug, task: extractionScalar(values.task.value, 80) };
+}
+function originalLease(raw: Lease): Lease {
+  if (!raw || typeof raw !== 'object') return invalid();
+  const keys = Reflect.ownKeys(raw);
+  if (keys.some(k => typeof k !== 'string') || keys.sort().join(',') !== 'generation,jobId,token') return invalid();
+  const fields = Object.getOwnPropertyDescriptors(raw);
+  if (Object.values(fields).some(v => !v.enumerable || !('value' in v))) return invalid();
+  const jobId: unknown = fields.jobId.value;
+  const generation: unknown = fields.generation.value;
+  if (typeof jobId !== 'number' || !Number.isSafeInteger(jobId) || jobId <= 0
+    || typeof generation !== 'string' || !/^[1-9][0-9]{0,18}$/.test(generation)) return invalid();
+  return { jobId, generation, token: requireUuid(fields.token.value) };
+}
+function validateApproval(a: ExtractionApproval): void {
+  const p = a.recipe;
+  if (!a.inputPrefixes.length || a.inputPrefixes.some(v => typeof v !== 'string' || !v.endsWith('/') || v.includes('..'))
+    || p.version !== 1 || !p.model || !p.provenance || !['private', 'world'].includes(p.visibility)
+    || !Number.isSafeInteger(p.maxFacts) || p.maxFacts < 1 || p.maxFacts > 25
+    || !Number.isSafeInteger(p.maxTokens) || p.maxTokens < 1 || p.maxTokens > 64000
+    || !p.notability.length || p.notability.some(n => !['high', 'medium', 'low'].includes(n))
+    || typeof p.junkFilter !== 'boolean' || p.promptAppendix !== null && typeof p.promptAppendix !== 'string') return invalid();
+  extractionScalar(p.model, 255); extractionScalar(p.provenance, 255);
+  if (p.promptAppendix !== null) extractionScalar(p.promptAppendix);
+}
+function view(row: Row, plan?: ExtractionPlan, lease?: Lease): ExtractionStatus {
+  const a = row.submission_authority;
+  const result: ExtractionStatus = { id: Number(row.id), requestId: a.requestId, sourceId: a.sourceId,
+    state: row.status, snapshotDigest: a.snapshotDigest, ...(lease ? { lease } : {}) };
+  if (row.result?.integrityFailure) return { ...result, disposition: 'integrity-failure' };
+  if (!plan) return result;
+  result.planDigest = digest(plan);
+  result.reservations = plan.reservations;
+  const o = plan.outcome;
+  if (!o.ok) { result.disposition = 'provider-failure'; result.failureReason = o.reason; }
+  else if (o.completion === 'skipped') { result.disposition = 'skipped'; result.skipReason = o.skipReason; result.factCount = 0; }
+  else { result.disposition = o.facts.length ? 'facts-prepared' : 'provider-empty'; result.factCount = o.facts.length; }
+  return result;
+}
+
+/** No public registry entry, daemon activation, schema change or publication API. */
+export function createExtractionProducer(engine: BrainEngine, options: {
+  enabled?: boolean; approvals: readonly ExtractionApproval[]; provider?: ExtractionProvider; leaseMs?: number;
+}): ExtractionProducer {
+  const approvals = structuredClone(options.approvals);
+  approvals.forEach(validateApproval);
+  const baseApprovals = approvals.map(a => ({ clientId: a.clientId, sourceId: a.sourceId, roles: a.roles,
+    tasks: [{ name: a.task, requiresPublication: false, publicationOperations: [] }] }));
+  const verify = serviceVerifier(engine, baseApprovals);
+  const oauth = new GBrainOAuthProvider({ sql: sqlQueryForEngine(engine),
+    transaction: fn => engine.transaction(tx => fn(sqlQueryForEngine(tx))) });
+  const readEngine = deploymentRuntime(engine);
+  const enabled = options.enabled === true;
+  const leaseMs = options.leaseMs ?? 30000;
+  if (!Number.isSafeInteger(leaseMs) || leaseMs < 1000 || leaseMs > 300000) return invalid();
+  const authenticated = async (bearer: string, role: 'scheduler' | 'worker' | 'read') => {
+    if (!enabled) return deny('The extraction producer is not activated.');
+    const v = await verify(bearer, role);
+    const a = approvals.find(p => p.clientId === v.clientId && p.sourceId === v.sourceId)!;
+    return { v, a };
+  };
+  const live = async (tx: BrainEngine, v: VerifiedService, readOnly = false) => {
+    const incarnation = await lockService(tx, v, undefined, [], readOnly);
+    const [grant] = await tx.executeRaw<{ scope: string; allowed_operations: string[] | null }>(
+      'SELECT scope,allowed_operations FROM oauth_clients WHERE client_id=$1', [v.clientId]);
+    const [token] = await tx.executeRaw<{ scopes: string[] }>('SELECT scopes FROM oauth_tokens WHERE token_hash=$1', [v.tokenHash]);
+    if (!grant.scope.split(/\s+/).includes('read') || !token?.scopes.includes('read')
+      || grant.allowed_operations !== null && !grant.allowed_operations.includes('get_page')) deny('The current service grant excludes the input read.');
+    return incarnation;
+  };
+  const retained = async (tx: BrainEngine, v: VerifiedService, a: ExtractionApproval, id: number, readOnly = false): Promise<Row> => {
+    if (!Number.isSafeInteger(id) || id <= 0) return invalid();
+    const incarnation = await live(tx, v, readOnly);
+    const [row] = await tx.executeRaw<Row>(`SELECT * FROM minion_jobs WHERE id=$1 AND queue=$2
+      AND submission_authority->>'clientId'=$3 AND submission_authority->>'sourceId'=$4${readOnly ? '' : ' FOR UPDATE'}`,
+      [id, EXTRACTION_QUEUE, v.clientId, v.sourceId]);
+    if (!row) return deny('The extraction task is not accessible.');
+    const auth = row.submission_authority;
+    if (auth.version !== 1 || auth.kind !== 'autopilot_extraction' || auth.sourceIncarnation !== incarnation
+      || auth.approvalDigest !== digest(a) || row.name !== a.task || auth.requestDigest !== digest(row.data)
+      || auth.requestId !== row.data.requestId || !slugUnderBoundPrefixes(a.inputPrefixes, row.data.slug)) return deny('The original extraction authority no longer applies.');
+    return row;
+  };
+  const snapshotFor = async (tx: BrainEngine, row: Row): Promise<ExtractionSnapshot> => {
+    const a = row.submission_authority;
+    const snap = await readExtractionArtifact<ExtractionSnapshot>(tx, Number(row.id), SNAPSHOT_FILE, a.snapshotDigest);
+    if (snap.version !== 1 || snap.requestId !== a.requestId || snap.clientId !== a.clientId || snap.sourceId !== a.sourceId
+      || snap.sourceIncarnation !== a.sourceIncarnation || snap.slug !== row.data.slug || snap.task !== row.data.task
+      || snap.promptSha256 !== sha256(snap.prompt)) throw new ExtractionIntegrityError();
+    return snap;
+  };
+  const planFor = async (tx: BrainEngine, row: Row, snap: ExtractionSnapshot): Promise<ExtractionPlan | undefined> => {
+    if (row.result?.integrityFailure) throw new ExtractionIntegrityError();
+    if (!row.result?.planDigest) {
+      const unexpected = await tx.executeRaw('SELECT 1 FROM minion_attachments WHERE job_id=$1 AND filename=$2', [row.id, PLAN_FILE]);
+      if (unexpected.length || ['completed', 'waiting-children', 'failed'].includes(row.status)) throw new ExtractionIntegrityError();
+      return undefined;
+    }
+    const plan = await readExtractionArtifact<ExtractionPlan>(tx, Number(row.id), PLAN_FILE, row.result.planDigest);
+    if (plan.snapshotDigest !== row.submission_authority.snapshotDigest || digest(buildExtractionPlan(snap, plan.outcome)) !== digest(plan)) throw new ExtractionIntegrityError();
+    const children = await tx.executeRaw<{ submission_authority: Record<string, unknown> }>(`SELECT submission_authority FROM minion_jobs
+      WHERE queue=$1 AND parent_job_id=$2 ORDER BY (submission_authority->>'ordinal')::integer`, [EXTRACTION_CHILD_QUEUE, row.id]);
+    if (children.length !== plan.reservations.length || children.some((c, i) => digest(c.submission_authority) !== digest({
+      version: 1, kind: 'autopilot_extraction_child', clientId: row.submission_authority.clientId,
+      sourceId: row.submission_authority.sourceId, sourceIncarnation: row.submission_authority.sourceIncarnation,
+      parentId: Number(row.id), planDigest: row.result!.planDigest, ...plan.reservations[i],
+    }))) throw new ExtractionIntegrityError();
+    return plan;
+  };
+  const currentLease = async (tx: BrainEngine, row: Row, lease: Lease) => {
+    if (row.status !== 'active' || row.lock_token !== lease.token || String(row.claim_generation) !== lease.generation) return deny('The extraction lease is no longer current.');
+    const [clock] = await tx.executeRaw<{ live: boolean }>('SELECT lock_until>clock_timestamp() AS live FROM minion_jobs WHERE id=$1', [row.id]);
+    if (!clock?.live) return deny('The extraction lease expired.');
+  };
+  const sourceUnchanged = async (tx: BrainEngine, snapshot: ExtractionSnapshot) => {
+    await lockPageKeys(tx, [{ sourceId: snapshot.sourceId, slug: snapshot.slug }]);
+    const current = await tx.readPageSnapshot(snapshot.slug, { sourceId: snapshot.sourceId });
+    assertPageRevision(current, { expectedRevision: snapshot.revision });
+    if (!current || current.page.id !== snapshot.pageId || current.sourceIncarnation !== snapshot.sourceIncarnation) return deny('The extraction source identity changed.');
+  };
+  const nativeRead = async (bearer: string, a: ExtractionApproval, slug: string): Promise<Record<string, unknown>> => {
+    if (!slugUnderBoundPrefixes(a.inputPrefixes, slug)) return deny('The input page is outside the protected extraction prefix.');
+    const auth = await oauth.verifyAccessToken(bearer) as unknown as AuthInfo;
+    const result = await dispatchToolCall(readEngine, 'get_page', { slug, source_id: a.sourceId, fuzzy: false }, {
+      remote: true, transport: 'http', auth, sourceId: a.sourceId, config: { engine: engine.kind },
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    if (result.isError || result.content.length !== 1) return deny('The input page is not readable under the current native service grant.');
+    const page = JSON.parse(result.content[0].text) as Record<string, unknown>;
+    if (page.slug !== slug || page.source_id !== a.sourceId || !Number.isSafeInteger(page.id)
+      || typeof page.compiled_truth !== 'string' || typeof page.revision !== 'string') return deny('The native input projection is not exact.');
+    requireUuid(page.revision);
+    return page;
+  };
+  const provider: ExtractionProvider = options.provider ?? (async (snap, signal) => {
+    const config = new Map<string, string | null>([
+      ['facts.extraction_max_tokens', String(snap.recipe.maxTokens)], ['facts.extraction_prompt_appendix', snap.recipe.promptAppendix],
+      ['facts.extraction_junk_filter', String(snap.recipe.junkFilter)],
+    ]);
+    // The fixed extractor receives a read membrane with only its named policy
+    // reads overridden by the retained recipe. Workers receive neither object.
+    const policyRead = new Proxy(readEngine, { get(target, key) {
+      return key === 'getConfig' ? async (name: string) => config.get(name) ?? null : Reflect.get(target, key);
+    } });
+    return extractFactsFromTurnWithOutcome({ turnText: snap.prompt, isDreamGenerated: snap.dreamGenerated,
+      sessionId: snap.requestId, source: snap.recipe.provenance, model: snap.recipe.model,
+      maxFactsPerTurn: snap.recipe.maxFacts, notabilityAdmission: { allowed: snap.recipe.notability, invalid: 'drop' },
+      engine: policyRead, abortSignal: signal });
+  });
+  const latch = async (tx: BrainEngine, row: Row) => {
+    await tx.executeRaw(`UPDATE minion_jobs SET status='failed',error_text='extraction_integrity',
+      result=$2::text::jsonb,lock_token=NULL,lock_until=NULL,updated_at=clock_timestamp() WHERE id=$1`,
+      [row.id, JSON.stringify({ integrityFailure: true })]);
+  };
+  const checked = async <T>(v: VerifiedService, a: ExtractionApproval, jobId: number, fn: (tx: BrainEngine, row: Row, snap: ExtractionSnapshot) => Promise<T>): Promise<T> => {
+    const result = await engine.transaction(async tx => {
+      await tx.executeRaw("SELECT set_config('synchronous_commit','on',true)");
+      const row = await retained(tx, v, a, jobId);
+      await tx.executeRaw('SAVEPOINT extraction_checked');
+      try {
+        const value = await fn(tx, row, await snapshotFor(tx, row));
+        await tx.executeRaw('RELEASE SAVEPOINT extraction_checked');
+        return value;
+      } catch (error) {
+        if (!(error instanceof ExtractionIntegrityError)) throw error;
+        // Roll back any partial artifact/child insertion before committing the
+        // integrity latch. The original snapshot remains outside this savepoint.
+        await tx.executeRaw('ROLLBACK TO SAVEPOINT extraction_checked');
+        await latch(tx, row);
+        return error;
+      }
+    });
+    if (result instanceof ExtractionIntegrityError) throw result;
+    return result;
+  };
+  return Object.freeze({
+    async start(bearer: string, supplied: ExtractionStart) {
+      const { v, a } = await authenticated(bearer, 'scheduler');
+      const input = originalInput(supplied);
+      if (input.task !== a.task || !slugUnderBoundPrefixes(a.inputPrefixes, input.slug)) return deny('The requested extraction exceeds its protected recipe.');
+      const key = `${EXTRACTION_QUEUE}:${v.clientId}:${input.requestId}`;
+      // Existing intent is resolved before any fresh page read. A restart must
+      // not replace its original prompt with a later native page projection.
+      const existing = await engine.executeRaw<{ id: number }>('SELECT id FROM minion_jobs WHERE idempotency_key=$1', [key]);
+      if (existing.length) return checked(v, a, existing[0].id, async (tx, row, snap) => {
+        if (digest(input) !== row.submission_authority.requestDigest) throw new OperationError('idempotency_conflict', 'This extraction identity already names different original input.');
+        return view(row, await planFor(tx, row, snap));
+      });
+      const page = await nativeRead(bearer, a, input.slug);
+      const prompt = extractionScalar(page.compiled_truth, 1024 * 1024);
+      return engine.transaction(async tx => {
+        await tx.executeRaw("SELECT set_config('synchronous_commit','on',true)");
+        const incarnation = await live(tx, v);
+        const snapshot: ExtractionSnapshot = { version: 1, requestId: input.requestId, clientId: v.clientId,
+          sourceId: v.sourceId, sourceIncarnation: incarnation, task: input.task, slug: input.slug,
+          pageId: Number(page.id), revision: String(page.revision), prompt, promptSha256: sha256(prompt),
+          dreamGenerated: (page.frontmatter as Record<string, unknown> | null)?.dream_generated === true,
+          projection: page, recipe: a.recipe, capturedAt: new Date().toISOString() };
+        await sourceUnchanged(tx, snapshot);
+        const authority: ExtractionAuthority = { version: 1, kind: 'autopilot_extraction', clientId: v.clientId,
+          sourceId: v.sourceId, sourceIncarnation: incarnation, requestId: input.requestId, requestDigest: digest(input),
+          snapshotDigest: digest(snapshot), approvalDigest: digest(a) };
+        const inserted = await tx.executeRaw<Row>(`INSERT INTO minion_jobs(name,queue,data,submission_authority,idempotency_key)
+          VALUES($1,$2,$3::text::jsonb,$4::text::jsonb,$5) ON CONFLICT(idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING *`,
+          [a.task, EXTRACTION_QUEUE, JSON.stringify(input), JSON.stringify(authority), key]);
+        if (!inserted.length) throw new OperationError('idempotency_conflict', 'A concurrent original extraction won this key; replay the same request.');
+        await insertExtractionArtifact(tx, Number(inserted[0].id), SNAPSHOT_FILE, snapshot);
+        return view(inserted[0]);
+      });
+    },
+    async claim(bearer: string) {
+      const { v, a } = await authenticated(bearer, 'worker');
+      const candidate = await engine.executeRaw<{ id: number }>(`SELECT id FROM minion_jobs WHERE queue=$1
+        AND submission_authority->>'clientId'=$2 AND submission_authority->>'sourceId'=$3
+        AND (status='waiting' OR status='active' AND lock_until<=clock_timestamp()) ORDER BY id LIMIT 1`, [EXTRACTION_QUEUE, v.clientId, v.sourceId]);
+      if (!candidate.length) return null;
+      return checked(v, a, candidate[0].id, async (tx, row, snap) => {
+        await planFor(tx, row, snap);
+        const [eligible] = await tx.executeRaw<{ yes: boolean }>("SELECT status='waiting' OR status='active' AND lock_until<=clock_timestamp() AS yes FROM minion_jobs WHERE id=$1", [row.id]);
+        if (!eligible?.yes) return null;
+        const [claimed] = await tx.executeRaw<Row>(`UPDATE minion_jobs SET status='active',claim_generation=claim_generation+1,
+          lock_token=$2,lock_until=clock_timestamp()+($3::integer * interval '1 millisecond'),
+          attempts_started=attempts_started+1,started_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1 RETURNING *`, [row.id, randomUUID(), leaseMs]);
+        return view(claimed, undefined, { jobId: Number(claimed.id), generation: String(claimed.claim_generation), token: claimed.lock_token! });
+      });
+    },
+    async renew(bearer: string, lease: Lease) {
+      lease = originalLease(lease);
+      const { v, a } = await authenticated(bearer, 'worker');
+      return checked(v, a, lease.jobId, async (tx, row, snap) => {
+        await currentLease(tx, row, lease); await planFor(tx, row, snap);
+        await tx.executeRaw("UPDATE minion_jobs SET lock_until=clock_timestamp()+($2::integer * interval '1 millisecond'),updated_at=clock_timestamp() WHERE id=$1", [row.id, leaseMs]);
+        return view(row, undefined, lease);
+      });
+    },
+    async discover(bearer: string, lease: Lease, signal?: AbortSignal) {
+      lease = originalLease(lease);
+      const { v, a } = await authenticated(bearer, 'worker');
+      const original = await checked(v, a, lease.jobId, async (tx, row, snap) => {
+        const plan = await planFor(tx, row, snap);
+        if (plan) return { done: view(row, plan), snap };
+        await currentLease(tx, row, lease); return { snap };
+      });
+      if (original.done) return original.done;
+      const visible = await nativeRead(bearer, a, original.snap.slug);
+      if (visible.revision !== original.snap.revision || sha256(String(visible.compiled_truth)) !== original.snap.promptSha256) {
+        throw new OperationError('revision_conflict', 'The original extraction input changed or is no longer visible.');
+      }
+      let outcome: FrozenDiscoveryOutcome;
+      try {
+        if (signal?.aborted) outcome = { ok: false, reason: 'aborted' };
+        else outcome = freezeDiscoveryOutcome(await provider(structuredClone(original.snap), signal), original.snap);
+      } catch (error) {
+        outcome = { ok: false, reason: error instanceof BudgetExhausted ? 'budget_exhausted'
+          : error instanceof OperationError && error.code === 'invalid_params' ? 'malformed_output'
+          : error instanceof Error && error.name === 'TimeoutError' ? 'deadline'
+          : signal?.aborted || error instanceof Error && error.name === 'AbortError' ? 'aborted' : 'provider_error' };
+      }
+      const plan = buildExtractionPlan(original.snap, outcome);
+      return checked(v, a, lease.jobId, async (tx, row, snap) => {
+        const prior = await planFor(tx, row, snap);
+        if (prior) {
+          if (digest(prior) !== digest(plan)) throw new ExtractionIntegrityError();
+          return view(row, prior);
+        }
+        await currentLease(tx, row, lease); await sourceUnchanged(tx, snap);
+        const planDigest = await insertExtractionArtifact(tx, Number(row.id), PLAN_FILE, plan);
+        for (const reservation of plan.reservations) {
+          const childAuthority = { version: 1, kind: 'autopilot_extraction_child', clientId: v.clientId,
+            sourceId: v.sourceId, sourceIncarnation: snap.sourceIncarnation, parentId: Number(row.id), planDigest, ...reservation };
+          const collisions = await tx.executeRaw('SELECT 1 FROM persistence_requests WHERE principal_kind=$1 AND principal_id=$2 AND request_id=$3::uuid', ['oauth_client', v.clientId, reservation.requestId]);
+          if (collisions.length) throw new ExtractionIntegrityError();
+          await tx.executeRaw(`INSERT INTO minion_jobs(name,queue,status,parent_job_id,data,submission_authority,idempotency_key)
+            VALUES('extraction-child',$1,'paused',$2,$3::text::jsonb,$4::text::jsonb,$5)`,
+            [EXTRACTION_CHILD_QUEUE, row.id, JSON.stringify(reservation), JSON.stringify(childAuthority), `${EXTRACTION_CHILD_QUEUE}:${v.clientId}:${reservation.requestId}`]);
+        }
+        const state = !outcome.ok ? 'failed' : plan.reservations.length ? 'waiting-children' : 'completed';
+        const [frozen] = await tx.executeRaw<Row>(`UPDATE minion_jobs SET status=$2,result=$3::text::jsonb,
+          lock_token=NULL,lock_until=NULL,attempts_made=attempts_made+1,
+          finished_at=CASE WHEN $2 IN ('failed','completed') THEN clock_timestamp() ELSE NULL END,updated_at=clock_timestamp() WHERE id=$1 RETURNING *`,
+          [row.id, state, JSON.stringify({ planDigest, claimDigest: digest(lease) })]);
+        return view(frozen, plan);
+      });
+    },
+    async status(bearer: string, requestId: string) {
+      const { v, a } = await authenticated(bearer, 'read');
+      return engine.transaction(async tx => {
+        await tx.executeRaw('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'); await tx.executeRaw('SELECT 1');
+        await live(tx, v, true);
+        const [found] = await tx.executeRaw<{ id: number }>(`SELECT id FROM minion_jobs WHERE queue=$1 AND idempotency_key=$2
+          AND submission_authority->>'clientId'=$3 AND submission_authority->>'sourceId'=$4`,
+          [EXTRACTION_QUEUE, `${EXTRACTION_QUEUE}:${v.clientId}:${requireUuid(requestId)}`, v.clientId, v.sourceId]);
+        if (!found) return null;
+        const row = await retained(tx, v, a, found.id, true);
+        const snap = await snapshotFor(tx, row);
+        return view(row, await planFor(tx, row, snap));
+      });
+    },
+  });
+}

@@ -1,0 +1,50 @@
+# Default-off extraction discovery checkpoint
+
+This component prepares immutable provider plans. It does not publish facts,
+run the production daemon, restore a phase, or enroll a public operation.
+The owner supplies a private engine and protected source/recipe approvals.
+Schedulers and workers receive only start, claim, renew, discover and status.
+The existing ordinary engine membrane and canonical SQL guards are unchanged.
+
+A new native OAuth identity is reverified on each call. Snapshot creation uses
+the actual authenticated remote get_page handler through a read membrane,
+including source, operation grant and private/protected-content filtering.
+An exact protected input prefix is required. The private snapshot retains that
+projection, prompt, source incarnation, page identity and revision, and recipe.
+Existing-key replay loads its original bytes before considering a new read.
+The live credential/grant and original source revision are checked again before
+freezing a plan. Provider work receives a snapshot and no engine or credential.
+
+The detailed extractor distinguishes a completed provider run from intentional
+dream, empty-input and sanitized-empty skips. These remain skips with retained
+reasons. A true provider-empty result and an intentional skip can finish only
+after the original source revision check. Failed or malformed provider output,
+budget exhaustion and abort are distinct retained failures. Failure plans are
+not successful empty results and create no publication children. This checkpoint
+does not implement the baseline daemon's retry/backoff/recovery scheduling.
+That later integration must create explicit attempts while preserving frozen
+original outcomes, rather than replacing an accepted provider plan in place.
+
+Facts retain their confidence, notability, typed claims, provenance and bounded
+embedding values. One native transaction writes the private plan and stable
+child UUID reservations, then leaves the parent waiting for children. Children
+are paused and cannot publish in this checkpoint. The native journal remains
+the eventual publication authority; these reservations are not write receipts.
+Admission must independently recheck the child identity and full original intent
+before a later preparer can send any effect. Target resolution and target CAS
+are not invented during discovery.
+
+Private snapshots and plans use reserved existing minion attachments. Generic
+attachment creation refuses reserved filenames and extraction-owned jobs;
+generic manual deletion remains denied. Prune excludes both workflow queues,
+even if an artifact has been damaged or removed. There is no new schema or
+second receipt ledger. Missing/changed artifacts or child reservations latch a
+sanitized integrity fault when an authorized mutation resumes the task. A
+savepoint rolls back partial preparation before retaining that latch. Status
+uses an enforced read-only snapshot and never creates a plan or sends work.
+
+Existing legacy workers reject these new authority kinds globally while any
+such task is nonterminal. Coexistence, bounded backlog, cancellation/fairness,
+PostgreSQL/pooler lock-wait behavior, every phase's semantic parity and production
+owner wiring remain activation blockers. Protected approvals are immutable
+constructor snapshots; changing them requires controlled reconstruction.
