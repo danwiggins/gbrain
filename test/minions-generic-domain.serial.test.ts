@@ -1,8 +1,9 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { MinionQueue } from '../src/core/minions/queue.ts';
 import { assertNoUnreviewedJobs } from '../src/core/minions/submission-authority.ts';
+import { currentDelegationGrant, submissionSnapshot } from '../src/core/minions/delegated-policy.ts';
 
 let engine: PGLiteEngine;
 let queue: MinionQueue;
@@ -458,4 +459,74 @@ test.each(['list', 'get'] as const)('attachment %s refuses lookup-to-authority c
   else expect(await protectedRead.getAttachment(job.id, 'ordinary.txt')).toBeNull();
   expect(changed).toBe(true);
   expect(await engine.executeRaw('SELECT submission_authority FROM minion_jobs WHERE id=$1', [job.id])).toEqual([{ submission_authority: replacement }]);
+});
+
+
+// Interpose a committed change after replay captured its source, before the
+// new admission transaction begins. This is a deterministic race arrangement,
+// not an alternate authorization or transaction implementation.
+function beforeAdmission(change: () => Promise<void>) {
+  let changed = false;
+  const observed = new Proxy(engine, {
+    get(target, property) {
+      if (property === 'transaction') return async <T>(fn: (tx: PGLiteEngine) => Promise<T>) => {
+        if (!changed) { changed = true; await change(); }
+        return engine.transaction(tx => fn(tx as PGLiteEngine));
+      };
+      const value = Reflect.get(target, property, target); return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  return { queue: new MinionQueue(observed), changed: () => changed };
+}
+
+test.each(['queue', 'authority', 'data', 'name', 'priority'] as const)('replay refuses a committed source %s change between lookup and admission', async field => {
+  const original = await queue.add('fixture-replay-source', { original: true }, { priority: 2 });
+  expect((await queue.claim('fixture-lock', 60_000, 'default', ['fixture-replay-source']))?.id).toBe(original.id);
+  await queue.completeJob(original.id, 'fixture-lock', { actual: true });
+  let changedSnapshot: Awaited<ReturnType<typeof graphSnapshot>> | undefined;
+  const raced = beforeAdmission(async () => {
+    // Each change persists outside the replay transaction. It must survive the
+    // refusal, with no new job derived from the old captured source identity.
+    if (field === 'queue') await engine.executeRaw("UPDATE minion_jobs SET queue='autopilot-service-v1' WHERE id=$1", [original.id]);
+    if (field === 'authority') await engine.executeRaw('UPDATE minion_jobs SET submission_authority=$1::jsonb WHERE id=$2', [{ version: 1, kind: 'application', fixtureGeneration: 2 }, original.id]);
+    if (field === 'data') await engine.executeRaw('UPDATE minion_jobs SET data=$1::jsonb WHERE id=$2', [{ original: false, replacement: true }, original.id]);
+    if (field === 'name') await engine.executeRaw("UPDATE minion_jobs SET name='fixture-replacement' WHERE id=$1", [original.id]);
+    if (field === 'priority') await engine.executeRaw('UPDATE minion_jobs SET priority=9 WHERE id=$1', [original.id]);
+    changedSnapshot = await graphSnapshot();
+  });
+  await expect(raced.queue.replayJob(original.id)).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(raced.changed()).toBe(true);
+  expect(await graphSnapshot()).toEqual(changedSnapshot);
+  expect(await engine.executeRaw('SELECT count(*)::int AS n FROM minion_jobs')).toEqual([{ n: 1 }]);
+});
+
+test('delegated replay retains a live grant positive and refuses revocation before admission', async () => {
+  const clientId = `fixture-replay-${randomUUID()}`;
+  // Operator-owned fixture registration; actual persisted grant validation and
+  // client locking are exercised, not an HTTP authentication helper injection.
+  await engine.executeRaw(`INSERT INTO oauth_clients
+    (client_id,client_name,client_secret_hash,scope,grant_types,redirect_uris,token_endpoint_auth_method,
+     source_id,bound_source_id,federated_read,bound_tools,delegated_namespace,delegated_slug_prefixes)
+    VALUES($1,'replay fixture','','agent',ARRAY['client_credentials'],ARRAY[]::text[],'client_secret_post',
+      'default','default',ARRAY['default'],ARRAY['get_page','put_page'],'prefixes',ARRAY['wiki/agents/*'])`, [clientId]);
+  const grant = submissionSnapshot(await currentDelegationGrant(engine, clientId), {});
+  const data = { prompt: 'fixture', model: 'anthropic:claude-sonnet-4-6', max_turns: 2,
+    allowed_tools: grant.tools, allowed_slug_prefixes: grant.slugPrefixes, source_id: grant.sourceId,
+    __owner_client_id: clientId, __delegation_grant: grant };
+  const original = await queue.add('subagent', data, {}, { allowProtectedSubmit: true, delegatedClientId: clientId });
+  expect((await queue.claim('fixture-lock', 60_000, 'default', ['subagent']))?.id).toBe(original.id);
+  await queue.completeJob(original.id, 'fixture-lock', { actual: true });
+  const sourceBefore = await snapshot(original.id);
+  const live = await queue.replayJob(original.id);
+  expect(live?.id).not.toBe(original.id);
+  expect(live?.data).toEqual(data);
+  expect(await snapshot(original.id)).toEqual(sourceBefore);
+  const before = await graphSnapshot();
+  const raced = beforeAdmission(async () => {
+    await engine.executeRaw('UPDATE oauth_clients SET deleted_at=now() WHERE client_id=$1', [clientId]);
+  });
+  await expect(raced.queue.replayJob(original.id)).rejects.toMatchObject({ name: 'DelegationDeniedError', reasons: expect.arrayContaining(['client_revoked']) });
+  expect(raced.changed()).toBe(true);
+  expect(await graphSnapshot()).toEqual(before);
+  expect(await engine.executeRaw('SELECT deleted_at IS NOT NULL AS revoked FROM oauth_clients WHERE client_id=$1', [clientId])).toEqual([{ revoked: true }]);
 });
