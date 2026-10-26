@@ -25,7 +25,7 @@ interface ExtractionAuthority {
 interface Row {
   id: number; name: string; status: string; submission_authority: ExtractionAuthority;
   data: ExtractionStart; claim_generation: string | number; lock_token: string | null;
-  result: { planDigest?: string; integrityFailure?: boolean; claimDigest?: string } | null;
+  result: { planDigest?: string; integrityFailure?: boolean; claimDigest?: string; providerClaim?: string } | null;
 }
 const invalid = (): never => { throw new OperationError('invalid_params', 'Invalid original extraction request.'); };
 function originalInput(raw: ExtractionStart): ExtractionStart {
@@ -234,9 +234,19 @@ export function createExtractionProducer(engine: BrainEngine, options: {
       });
       const page = await nativeRead(bearer, a, input.slug);
       const prompt = extractionScalar(page.compiled_truth, 1024 * 1024);
-      return engine.transaction(async tx => {
+      const result = await engine.transaction(async tx => {
         await tx.executeRaw("SELECT set_config('synchronous_commit','on',true)");
         const incarnation = await live(tx, v);
+        const [winner] = await tx.executeRaw<{ id: number }>('SELECT id FROM minion_jobs WHERE idempotency_key=$1', [key]);
+        if (winner) {
+          const row = await retained(tx, v, a, winner.id);
+          if (digest(input) !== row.submission_authority.requestDigest) throw new OperationError('idempotency_conflict', 'This extraction identity already names different original input.');
+          try { return view(row, await planFor(tx, row, await snapshotFor(tx, row))); }
+          catch (error) {
+            if (!(error instanceof ExtractionIntegrityError)) throw error;
+            await latch(tx, row); return error;
+          }
+        }
         const snapshot: ExtractionSnapshot = { version: 1, requestId: input.requestId, clientId: v.clientId,
           sourceId: v.sourceId, sourceIncarnation: incarnation, task: input.task, slug: input.slug,
           pageId: Number(page.id), revision: String(page.revision), prompt, promptSha256: sha256(prompt),
@@ -253,6 +263,8 @@ export function createExtractionProducer(engine: BrainEngine, options: {
         await insertExtractionArtifact(tx, Number(inserted[0].id), SNAPSHOT_FILE, snapshot);
         return view(inserted[0]);
       });
+      if (result instanceof ExtractionIntegrityError) throw result;
+      return result;
     },
     async claim(bearer: string) {
       const { v, a } = await authenticated(bearer, 'worker');
@@ -266,7 +278,7 @@ export function createExtractionProducer(engine: BrainEngine, options: {
         if (!eligible?.yes) return null;
         const [claimed] = await tx.executeRaw<Row>(`UPDATE minion_jobs SET status='active',claim_generation=claim_generation+1,
           lock_token=$2,lock_until=clock_timestamp()+($3::integer * interval '1 millisecond'),
-          attempts_started=attempts_started+1,started_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1 RETURNING *`, [row.id, randomUUID(), leaseMs]);
+          result=NULL,attempts_started=attempts_started+1,started_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1 RETURNING *`, [row.id, randomUUID(), leaseMs]);
         return view(claimed, undefined, { jobId: Number(claimed.id), generation: String(claimed.claim_generation), token: claimed.lock_token! });
       });
     },
@@ -285,7 +297,11 @@ export function createExtractionProducer(engine: BrainEngine, options: {
       const original = await checked(v, a, lease.jobId, async (tx, row, snap) => {
         const plan = await planFor(tx, row, snap);
         if (plan) return { done: view(row, plan), snap };
-        await currentLease(tx, row, lease); return { snap };
+        await currentLease(tx, row, lease);
+        if (row.result?.providerClaim === digest(lease)) return { done: view(row), snap };
+        await tx.executeRaw('UPDATE minion_jobs SET result=$2::text::jsonb,updated_at=clock_timestamp() WHERE id=$1',
+          [row.id, JSON.stringify({ providerClaim: digest(lease) })]);
+        return { snap };
       });
       if (original.done) return original.done;
       const visible = await nativeRead(bearer, a, original.snap.slug);
@@ -305,11 +321,9 @@ export function createExtractionProducer(engine: BrainEngine, options: {
       const plan = buildExtractionPlan(original.snap, outcome);
       return checked(v, a, lease.jobId, async (tx, row, snap) => {
         const prior = await planFor(tx, row, snap);
-        if (prior) {
-          if (digest(prior) !== digest(plan)) throw new ExtractionIntegrityError();
-          return view(row, prior);
-        }
+        if (prior) return view(row, prior);
         await currentLease(tx, row, lease); await sourceUnchanged(tx, snap);
+        if (row.result?.providerClaim !== digest(lease)) throw new ExtractionIntegrityError();
         const planDigest = await insertExtractionArtifact(tx, Number(row.id), PLAN_FILE, plan);
         for (const reservation of plan.reservations) {
           const childAuthority = { version: 1, kind: 'autopilot_extraction_child', clientId: v.clientId,

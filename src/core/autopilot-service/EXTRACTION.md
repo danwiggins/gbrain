@@ -12,6 +12,10 @@ including source, operation grant and private/protected-content filtering.
 An exact protected input prefix is required. The private snapshot retains that
 projection, prompt, source incarnation, page identity and revision, and recipe.
 Existing-key replay loads its original bytes before considering a new read.
+Concurrent identical starts reuse that first original snapshot after the client
+lock. A durable per-claim marker admits one provider run; duplicate calls report
+pending state. After a crash before freeze, bounded lease expiry and a new claim
+permit another run, while the old claim cannot freeze a late result.
 The live credential/grant and original source revision are checked again before
 freezing a plan. Provider work receives a snapshot and no engine or credential.
 

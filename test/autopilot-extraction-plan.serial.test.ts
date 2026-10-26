@@ -92,6 +92,45 @@ test('exact request, lease and recipe fields reject unsupported data before prep
   expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE filename=$1', [PLAN_FILE])).toHaveLength(0);
 });
 
+test('concurrent identical starts share the first immutable snapshot without replacement or conflict', async () => {
+  const input = request(); const original = engine.readPageSnapshot.bind(engine);
+  let reads = 0; let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  engine.readPageSnapshot = async (...args) => {
+    const snapshot = await original(...args);
+    if (++reads <= 2) { if (reads === 2) release(); await gate; }
+    return snapshot;
+  };
+  try {
+    const [first, second] = await Promise.all([service.start(bearer, input), service.start(bearer, input)]);
+    expect(second).toEqual(first);
+    expect(await engine.executeRaw('SELECT id FROM minion_jobs')).toHaveLength(1);
+    expect(await engine.executeRaw('SELECT id FROM minion_attachments')).toHaveLength(1);
+    expect(calls).toBe(0);
+  } finally { release(); engine.readPageSnapshot = original; }
+});
+
+test('one provider per claim; expired ambiguous claim can rerun but stale provider cannot freeze', async () => {
+  let runs = 0; let entered!: () => void; let release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const s = make(async snap => { if (++runs === 1) { entered(); await gate; } return facts(snap); });
+  const job = await s.start(bearer, request()); const old = (await s.claim(bearer))!.lease!;
+  const pending = s.discover(bearer, old);
+  try {
+    await started;
+    expect(await s.discover(bearer, old)).toMatchObject({ state: 'active', snapshotDigest: job.snapshotDigest });
+    expect(runs).toBe(1);
+    await engine.executeRaw("UPDATE minion_jobs SET lock_until=clock_timestamp()-interval '1 second' WHERE id=$1", [job.id]);
+    const next = (await s.claim(bearer))!.lease!;
+    expect(next.generation).toBe('2'); release();
+    await expect(pending).rejects.toMatchObject({ code: 'permission_denied' });
+    expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE filename=$1', [PLAN_FILE])).toHaveLength(0);
+    expect(await s.discover(bearer, next)).toMatchObject({ state: 'waiting-children', snapshotDigest: job.snapshotDigest });
+    expect(runs).toBe(2);
+  } finally { release(); await pending.catch(() => {}); }
+});
+
 test('fact plan freezes once with semantic fields and stable child reservations, never publishes', async () => {
   const input = request(); await service.start(bearer, input);
   const lease = (await service.claim(bearer))!.lease!;
