@@ -237,11 +237,14 @@ export async function clearResolvedRecovery(engine: BrainEngine, id: string): Pr
     await tx.executeRaw('UPDATE persistence_requests SET recovery=NULL,recovery_bytes=0,blocked_reason=NULL WHERE id=$1::uuid', [id]);
   });
 }
-export async function markRecovering(engine: SqlEngine, row: WriteRequest, reason: string, failure?: {code:string;message:string}): Promise<void> {
+export async function markRecovering(engine: SqlEngine, row: WriteRequest, reason: string,
+  failure?: {code:string;message:string;revision_conflict?:RevisionConflictEvidence}): Promise<void> {
+  const pair = failure?.code === 'revision_conflict' ? readRevisionConflictEvidence(failure.revision_conflict) : undefined;
   await engine.executeRaw(`UPDATE persistence_requests SET state='recovering',blocked_reason=$3,updated_at=now(),
     error_code=COALESCE(error_code,$4),error_message=COALESCE(error_message,$5),
     outcome=CASE WHEN $6::text::jsonb IS NULL THEN outcome ELSE $6::text::jsonb END
-    WHERE id=$1::uuid AND execution_token=$2::uuid AND state IN ('running','recovering')`, [row.id, row.execution_token, reason, failure?.code ?? null, failure?.message ?? null]);
+    WHERE id=$1::uuid AND execution_token=$2::uuid AND state IN ('running','recovering')`,
+  [row.id, row.execution_token, reason, failure?.code ?? null, failure?.message ?? null, pair ? JSON.stringify({revision_conflict:pair}) : null]);
 }
 export async function compactWriteReceipts(engine: BrainEngine, retentionDays = 30): Promise<number> {
   if (!Number.isFinite(retentionDays) || retentionDays < 0) throw new TypeError('Invalid receipt retention.');
