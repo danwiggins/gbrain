@@ -10,8 +10,8 @@ import { GBrainOAuthProvider } from '../src/core/oauth-provider.ts';
 import { sqlQueryForEngine } from '../src/core/sql-query.ts';
 import { createExtractionProducer, createRealtimeRecoveryProducer } from '../src/core/autopilot-service/extraction-producer.ts';
 import type { ExtractionApproval, ExtractionProvider, ExtractionSnapshot } from '../src/core/autopilot-service/extraction-contract.ts';
-import { captureRealtimeRecoveryOrigin, REALTIME_RECOVERY_TASK, validateRealtimeRecoveryOrigin } from '../src/core/autopilot-service/extraction-realtime-origin.ts';
-import { PLAN_FILE, QUARANTINE_FILE, SNAPSHOT_FILE, buildExtractionPlan } from '../src/core/autopilot-service/extraction-plan.ts';
+import { captureRealtimeRecoveryOrigin, recoveryInputDigest, REALTIME_RECOVERY_TASK, validateRealtimeRecoveryOrigin } from '../src/core/autopilot-service/extraction-realtime-origin.ts';
+import { PLAN_FILE, QUARANTINE_FILE, SNAPSHOT_FILE, buildExtractionPlan, insertExtractionArtifact, readExtractionArtifact } from '../src/core/autopilot-service/extraction-plan.ts';
 import { writeFactsAbsorbFailure, writeFactsAbsorbLog } from '../src/core/facts/absorb-log.ts';
 import { TAKES_FENCE_BEGIN, TAKES_FENCE_END } from '../src/core/takes-fence.ts';
 import { isFactsBackstopEligible } from '../src/core/facts/eligibility.ts';
@@ -37,6 +37,22 @@ async function nativeFailure(ref = slug, sourceId = 'default') {
 async function artifact(id: number, filename: string) {
   const [row] = await engine.executeRaw<{ content: Uint8Array }>('SELECT content FROM minion_attachments WHERE job_id=$1 AND filename=$2', [id, filename]);
   return JSON.parse(Buffer.from(row.content).toString());
+}
+/** Direct fixture reconstruction of preserved pre-owner-index history, not new producer authority. */
+async function historicalCopy(id: number): Promise<number> {
+  const [row] = await engine.executeRaw<{ name: string; queue: string; data: Record<string, unknown>; submission_authority: Record<string, unknown> }>(
+    'SELECT name,queue,data,submission_authority FROM minion_jobs WHERE id=$1', [id]);
+  const snapshot = await artifact(id, SNAPSHOT_FILE) as ExtractionSnapshot;
+  const nextRequestId = randomUUID(); snapshot.requestId = nextRequestId;
+  if (snapshot.version === 2) snapshot.origin.inputDigest = recoveryInputDigest(snapshot);
+  const data = { ...row.data, requestId: nextRequestId };
+  const authority = { ...row.submission_authority, requestId: nextRequestId, requestDigest: digest(data), snapshotDigest: digest(snapshot),
+    ...(snapshot.version === 2 ? { originDigest: digest(snapshot.origin) } : {}) };
+  const [inserted] = await engine.executeRaw<{ id: number }>(`INSERT INTO minion_jobs(name,queue,data,submission_authority,idempotency_key)
+    VALUES($1,$2,$3::text::jsonb,$4::text::jsonb,$5) RETURNING id`,
+    [row.name, row.queue, JSON.stringify(data), JSON.stringify(authority), `${row.queue}:${approval.clientId}:${nextRequestId}`]);
+  await insertExtractionArtifact(engine, Number(inserted.id), SNAPSHOT_FILE, snapshot);
+  return Number(inserted.id);
 }
 beforeAll(async () => {
   directory = await mkdtemp(join(tmpdir(), 'autopilot-recovery-origin-'));
@@ -180,6 +196,101 @@ test('generic v1 byte/child identities stay original and cannot be adopted as re
   expect(ready.reservations![0].requestId).toBe(`${raw.slice(0, 8)}-${raw.slice(8, 12)}-${raw.slice(12, 16)}-${raw.slice(16, 20)}-${raw.slice(20)}`);
   await expect(make(one).start(bearer, input())).rejects.toMatchObject({ code: 'permission_denied' });
   expect(await artifact(started.id, SNAPSHOT_FILE)).toEqual(snap);
+});
+
+test('fresh v2 start validates but does not adopt same-page generic v1 history', async () => {
+  const generic = createExtractionProducer(engine, { enabled: true, approvals: [approval], provider: empty });
+  const old = await generic.start(bearer, input()); const bytes = await artifact(old.id, SNAPSHOT_FILE);
+  await nativeFailure(); requestId = randomUUID();
+  const started = await make(empty).start(bearer, input());
+  expect(started.id).not.toBe(old.id); expect((await artifact(started.id, SNAPSHOT_FILE)).version).toBe(2);
+  expect(await artifact(old.id, SNAPSHOT_FILE)).toEqual(bytes); expect(calls).toBe(0);
+});
+
+test('ownership candidate capacity refuses before provider without truncating old owners', async () => {
+  const generic = createExtractionProducer(engine, { enabled: true, approvals: [approval], provider: empty });
+  const first = await generic.start(bearer, input());
+  for (let i = 1; i < 65; i++) await historicalCopy(first.id);
+  await nativeFailure(); requestId = randomUUID();
+  await expect(make(empty).start(bearer, input())).rejects.toMatchObject({ code: 'recovery_origin_capacity' });
+  expect(calls).toBe(0);
+  expect(await engine.executeRaw("SELECT id FROM minion_jobs WHERE data->>'slug'=$1", [slug])).toHaveLength(65);
+});
+
+test('ownership actual-byte budget refuses excess retained snapshots before provider', async () => {
+  const page = await engine.readPageSnapshot(slug, { sourceId: 'default' });
+  await engine.putPage(slug, { ...page!.page, compiled_truth: 'x'.repeat(1024 * 1024) }, { sourceId: 'default', expectedRevision: page!.revision });
+  const generic = createExtractionProducer(engine, { enabled: true, approvals: [approval], provider: empty });
+  const first = await generic.start(bearer, input());
+  for (let i = 1; i < 9; i++) await historicalCopy(first.id);
+  const [sum] = await engine.executeRaw<{ bytes: string }>(`SELECT sum(octet_length(a.content))::text AS bytes FROM minion_attachments a
+    JOIN minion_jobs j ON j.id=a.job_id WHERE j.data->>'slug'=$1 AND a.filename=$2`, [slug, SNAPSHOT_FILE]);
+  expect(Number(sum.bytes)).toBeGreaterThan(16 * 1024 * 1024);
+  await nativeFailure(); requestId = randomUUID();
+  await expect(make(empty).start(bearer, input())).rejects.toMatchObject({ code: 'recovery_origin_capacity' });
+  expect(calls).toBe(0);
+});
+
+test('bounded artifact read excludes oversized actual BYTEA despite forged small size metadata', async () => {
+  const generic = createExtractionProducer(engine, { enabled: true, approvals: [approval], provider: empty });
+  const started = await generic.start(bearer, input());
+  await engine.executeRaw('UPDATE minion_attachments SET content=$3,size_bytes=1 WHERE job_id=$1 AND filename=$2',
+    [started.id, SNAPSHOT_FILE, Buffer.alloc(4194305, 120)]);
+  let returnedBytes = 0; const execute = engine.executeRaw;
+  engine.executeRaw = new Proxy(execute, { apply(target, self, args) {
+    return Promise.resolve(Reflect.apply(target, self, args)).then(rows => {
+      if (String(args[0]).includes('FROM minion_attachments')) for (const row of rows) {
+        if (row.content instanceof Uint8Array) returnedBytes += row.content.byteLength;
+      }
+      return rows;
+    });
+  } });
+  try {
+    await expect(readExtractionArtifact(engine, started.id, SNAPSHOT_FILE, started.snapshotDigest)).rejects.toMatchObject({ code: 'extraction_integrity' });
+    expect(returnedBytes).toBe(0);
+  } finally { engine.executeRaw = execute; }
+});
+
+test.each(['damaged-history', 'duplicate-owner'] as const)('post-provider %s preserves private outcome custody and blocks all publication', async mode => {
+  let historyId: number | undefined;
+  if (mode === 'damaged-history') {
+    const generic = createExtractionProducer(engine, { enabled: true, approvals: [approval], provider: empty });
+    historyId = (await generic.start(bearer, input())).id; requestId = randomUUID();
+  }
+  await nativeFailure(); let startedId: number;
+  const service = make(async snap => {
+    const outcome = await one(snap);
+    if (mode === 'damaged-history') await engine.executeRaw('DELETE FROM minion_attachments WHERE job_id=$1 AND filename=$2', [historyId!, SNAPSHOT_FILE]);
+    else await historicalCopy(startedId);
+    return outcome;
+  });
+  const started = await service.start(bearer, input()); startedId = started.id;
+  const lease = (await service.claim(bearer))!.lease!;
+  await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'extraction_integrity' });
+  const capsule = await artifact(started.id, QUARANTINE_FILE);
+  expect(capsule).toMatchObject({ condition: mode === 'damaged-history' ? 'owner_unverifiable' : 'owner_duplicate',
+    outcome: { ok: true, facts: [{ fact: 'A synthetic origin-bound fact.' }] } });
+  expect(await service.status(bearer, requestId)).toMatchObject({ state: 'failed', disposition: 'integrity-failure', quarantineDigest: digest(capsule) });
+  expect(await engine.executeRaw('SELECT id FROM minion_jobs WHERE parent_job_id=$1', [started.id])).toHaveLength(0);
+  expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=$2', [started.id, PLAN_FILE])).toHaveLength(0);
+  expect(calls).toBe(1); expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
+});
+
+test('preexisting duplicate experimental owners remain blocked and original snapshot bytes stay unchanged', async () => {
+  await nativeFailure(); const service = make(one); const started = await service.start(bearer, input());
+  const duplicate = await historicalCopy(started.id); const original = await artifact(started.id, SNAPSHOT_FILE);
+  const other = await artifact(duplicate, SNAPSHOT_FILE); const lease = (await service.claim(bearer))!.lease!;
+  await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'recovery_origin_integrity' });
+  expect(await artifact(started.id, SNAPSHOT_FILE)).toEqual(original); expect(await artifact(duplicate, SNAPSHOT_FILE)).toEqual(other);
+  expect(calls).toBe(0);
+  expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=$2', [started.id, QUARANTINE_FILE])).toHaveLength(0);
+  expect((await service.status(bearer, requestId))!.state).toBe('active');
+});
+
+test('malformed native origin metadata refuses before task admission with bounded origin classification', async () => {
+  const id = await nativeFailure(); await engine.executeRaw('UPDATE ingest_log SET pages_updated=NULL WHERE id=$1', [id]);
+  await expect(make(empty).start(bearer, input())).rejects.toMatchObject({ code: 'recovery_origin_invalid' });
+  expect(calls).toBe(0);
 });
 
 test('real default native parser freezes a valid origin plan, not a seeded positive provenance object', async () => {
