@@ -1,11 +1,19 @@
 ﻿import { afterAll, beforeAll, expect, test } from 'bun:test';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { createEngine } from '../src/core/engine-factory.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
 import type { OperationContext } from '../src/core/ops/contract.ts';
 import { operationsByName } from '../src/core/operations.ts';
 import { submitPageMutation } from '../src/core/persistence/page-mutations.ts';
+import { sha256 } from '../src/core/persistence/digest.ts';
+import { withVerifiedLocalRegistration, type LocalRegistration, type LocalGrant } from '../src/core/persistence/identity.ts';
+import { submissionAuthority, authorizeStoredRequest } from '../src/core/persistence/authority.ts';
+import { admitWrite, claimNextWrite, compactWriteReceipts, getWriteRequest } from '../src/core/persistence/journal.ts';
+import { normalizeDirectLinkIntent, prepareDirectLinkMutation } from '../src/core/persistence/direct-links.ts';
+import { publishMutation } from '../src/core/persistence/coordinator.ts';
+import { localHostId } from '../src/core/persistence/identity.ts';
+import { currentRetentionDecision } from '../src/core/retention-policy.ts';
 import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
 
 // Executable gap evidence, not qualification of the legacy link writer. The
@@ -146,4 +154,89 @@ test('missing revision, wildcards, managed provenance and oversize requests refu
   await expect(runtime.removeLink('from', 'to')).rejects.toMatchObject({ code: 'writer_coordinator_required' });
   expect(await runtime.executeRaw('SELECT id,state,digest FROM persistence_requests ORDER BY sequence')).toEqual(before);
   expect((await runtime.readPageSnapshot('from', { sourceId: 'default' }))!.revision).toBe(from.revision);
+});
+
+async function restrictedRegistration(): Promise<LocalRegistration> {
+  const local: LocalRegistration = { id: randomUUID(), credential: randomBytes(32).toString('hex'), lane: 'cli' };
+  const grant: LocalGrant = { sourceIds: [scope.sourceId], operations: ['add_link', 'remove_link', 'get_write_request', 'list_write_requests'], scopes: ['read', 'write'], slugPrefixes: ['allowed/*'] };
+  await fixture.executeRaw('INSERT INTO persistence_local_writers(id,lane,credential_hash,grant_ceiling) VALUES($1,$2,$3,$4::text::jsonb)',
+    [local.id, local.lane, sha256(local.credential), JSON.stringify(grant)]);
+  return local;
+}
+async function enqueueLink(local: LocalRegistration, suffix: string) {
+  const slug = `allowed/${suffix}`;
+  const to = `outside/${suffix}`;
+  for (const name of [slug, to]) await fixture.putPage(name, { type: 'note', title: 'Scoped link', compiled_truth: 'Scoped body' }, scope);
+  return withVerifiedLocalRegistration(fixture, local, async () => {
+    const snapshot = (await fixture.readPageSnapshot(slug, scope))!;
+    const callerIntent = { from: slug, to, context: 'Retained scoped context', link_source: 'citation-graph', expected_revision: snapshot.revision };
+    const intent: Record<string, unknown> = { ...callerIntent };
+    const authority = await submissionAuthority(context(fixture), 'add_link', scope.sourceId, snapshot.sourceIncarnation, slug);
+    authority.directLinkTarget = await normalizeDirectLinkIntent(context(fixture), 'add_link', intent, snapshot, authority);
+    const accepted = await admitWrite(fixture, { operation: 'add_link', principal: authority.principal, authority,
+      sourceId: scope.sourceId, sourceIncarnation: snapshot.sourceIncarnation, slug, pageId: snapshot.page.id,
+      requestId: randomUUID(), callerIntent, intent, terminalReservation: 32768 });
+    const claimed = await claimNextWrite(fixture, localHostId());
+    expect(claimed!.id).toBe(accepted.id);
+    return claimed!;
+  });
+}
+
+test('target references outside outgoing prefix succeed, with permanent authenticated before/after evidence after compaction', async () => {
+  const local = await restrictedRegistration();
+  const row = await enqueueLink(local, 'history');
+  const prepared = await prepareDirectLinkMutation(fixture, row);
+  const committed = await publishMutation(fixture, row, prepared);
+  expect(committed.state).toBe('committed');
+  expect(committed.principal_id).toBe(local.id);
+  expect(committed.authority.directLinkTarget!.slug).toBe('outside/history');
+  expect(committed.outcome!.relationship).toMatchObject({ before: null, after: { context: 'Retained scoped context' } });
+  const targetBefore = (await fixture.readPageSnapshot('outside/history', scope))!.revision;
+  await fixture.executeRaw("UPDATE persistence_requests SET completed_at=now()-interval '400 days' WHERE id=$1", [row.id]);
+  const decision = currentRetentionDecision('receipt-history');
+  await compactWriteReceipts(fixture, 0);
+  const retained = (await getWriteRequest(fixture, row.authority.principal, row.request_id))!;
+  expect(retained.compacted).toBe(decision.status !== 'retention-held');
+  if (retained.compacted) expect(retained.intent).toBeNull();
+  expect(retained.digest).toBe(row.digest); expect(retained.outcome).toEqual(committed.outcome);
+  expect(retained.authority.directLinkTarget).toEqual(row.authority.directLinkTarget);
+  expect((await fixture.readPageSnapshot('outside/history', scope))!.revision).toBe(targetBefore);
+  await authorizeStoredRequest(fixture, retained);
+  await fixture.executeRaw('UPDATE persistence_local_writers SET revoked_at=now() WHERE id=$1', [local.id]);
+  await expect(authorizeStoredRequest(fixture, retained)).rejects.toMatchObject({ code: 'permission_denied' });
+});
+
+test('target deletion/recreation between preparation and publication conflicts without outgoing effects', async () => {
+  const row = await enqueueLink(await restrictedRegistration(), 'recreated');
+  const prepared = await prepareDirectLinkMutation(fixture, row);
+  const before = (await fixture.readPageSnapshot(row.slug, scope))!.revision;
+  await fixture.deletePage('outside/recreated', scope);
+  await fixture.putPage('outside/recreated', { type: 'note', title: 'New identity', compiled_truth: 'New target' }, scope);
+  const result = await publishMutation(fixture, row, prepared);
+  expect(result.state).toBe('conflict'); expect(result.error_code).toBe('page_identity_changed');
+  expect(await fixture.getLinks(row.slug, scope)).toHaveLength(0);
+  expect((await fixture.readPageSnapshot(row.slug, scope))!.revision).toBe(before);
+});
+
+test('revoked original writer cannot publish a previously accepted link', async () => {
+  const local = await restrictedRegistration();
+  const row = await enqueueLink(local, 'revoked');
+  const prepared = await prepareDirectLinkMutation(fixture, row);
+  await fixture.executeRaw('UPDATE persistence_local_writers SET revoked_at=now() WHERE id=$1', [local.id]);
+  const result = await publishMutation(fixture, row, prepared);
+  expect(result.state).toBe('failed'); expect(result.error_code).toBe('permission_denied');
+  expect(await fixture.getLinks(row.slug, scope)).toHaveLength(0);
+});
+
+test('foreign endpoints and oversized existing history cannot be admitted', async () => {
+  await fixture.putPage('foreign-only', { type: 'note', title: 'Foreign target', compiled_truth: 'No same-source target' }, { sourceId: 'foreign-probe' });
+  const before = (await fixture.readPageSnapshot('from', scope))!;
+  const base = { from: 'from', to: 'foreign-only', expected_revision: before.revision, request_id: randomUUID() };
+  await expect(submitPageMutation(context(fixture), { operation: 'add_link', params: base })).rejects.toMatchObject({ code: 'page_not_found' });
+  await fixture.addLink('from', 'to', 'x'.repeat(8193), '', 'oversize-probe', undefined, undefined, endpoints);
+  const count = await fixture.executeRaw('SELECT id FROM persistence_requests');
+  await expect(submitPageMutation(context(fixture), { operation: 'remove_link', params: {
+    from: 'from', to: 'to', link_source: 'oversize-probe', link_type: '', expected_revision: before.revision, request_id: randomUUID(),
+  } })).rejects.toMatchObject({ code: 'request_too_large' });
+  expect(await fixture.executeRaw('SELECT id FROM persistence_requests')).toEqual(count);
 });
