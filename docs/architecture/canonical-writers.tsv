@@ -115,3 +115,4 @@ src/core/persistence/sync-prepare.ts	3	coordinator	Managed imports and deletes v
 src/commands/enrich.ts	0	early_refusal	Managed batch synthesis refuses before providers until its resume cursor retains prepared writes; legacy synthesis still carries a coherent revision and exposes pending request IDs.
 src/core/persistence/source-lifecycle.ts	6	coordinator	Native affected roots precede topology, source, principal and receipt guards; every shared-root generation and old queued intent changes together.
 src/core/persistence/topology-recovery.ts	2	coordinator	Verified directory-swap recovery checks source incarnation, current logical manifest and physical identity before topology commitment; permanent receipt IDs survive deletion.
+src/core/persistence/deployment-runtime.ts	0	engine_guard	Compiled runtime facade denies ordinary primitive/raw mutations; independent mandatory SQL triggers enforce canonical sources after factory connect/schema initialization.

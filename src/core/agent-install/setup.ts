@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { PGLiteEngine } from '../pglite-engine.ts';
+import { createEngine } from '../engine-factory.ts';
 import { PgliteBusyError } from '../pglite-lock.ts';
 import { acquireBootstrapLock } from '../bootstrap/lock.ts';
 import { harnessAdapter } from '../harness/registry.ts';
@@ -244,7 +244,7 @@ export async function setupInAgent(options: AgentSetupOptions): Promise<AgentSet
     }
     // A finite database probe also makes a ready receipt prove the installed
     // memory can actually be opened, rather than only that files exist.
-    const engine = new PGLiteEngine();
+    const engine = await createEngine({ engine: 'pglite' });
     try {
       await engine.connect({ engine: 'pglite', database_path: receipt.database_path });
       if (!receipt.adopted) await engine.executeRaw(`UPDATE sources SET local_path = $1 WHERE id = $2 AND local_path IS NULL`, [join(root, 'memory'), receipt.source_id]);

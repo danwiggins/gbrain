@@ -6,6 +6,7 @@ import { operationsByName } from '../src/core/operations.ts';
 import { persistenceEngine } from '../src/core/persistence/deployment-runtime.ts';
 import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
 import { assertUnmanagedCanonicalWriter } from '../src/core/persistence/maintenance.ts';
+import { sqlQueryForEngine } from '../src/core/sql-query.ts';
 import { performManagedSync } from '../src/core/persistence/sync-run.ts';
 
 let engine: BrainEngine;
@@ -42,6 +43,7 @@ test('unqualified ordinary methods, raw SQL, transaction clones and reserved han
     () => engine.executeRaw("UPDATE persistence_brain SET enabled=false"),
     () => engine.executeRaw("SELECT set_config('gbrain.write_sources','[\"default\"]',false)"),
     () => engine.executeRaw('TRUNCATE persistence_requests'),
+    () => sqlQueryForEngine(engine)`DELETE FROM persistence_requests`,
     () => engine.executeRaw("COMMIT; UPDATE pages SET compiled_truth='escaped'"),
     () => engine.executeRaw("SELECT 1; COMMIT; UPDATE pages SET compiled_truth='escaped'"),
     () => engine.executeRaw('ALTER TABLE pages DISABLE TRIGGER ALL'),
@@ -82,4 +84,27 @@ test('all registry callers deny unsupported semantic writers before provider or 
   }
   await expect(performManagedSync(engine, {} as never)).rejects.toBeDefined();
   expect(await engine.executeRaw("SELECT count(*)::integer AS n FROM persistence_requests WHERE state='queued'")).toEqual([{ n: 0 }]);
+});
+
+test('read callbacks remain usable across multiple raw reads and nested transactions', async () => {
+  for (const method of ['transaction', 'transactionDirect'] as const) {
+    await engine[method](async tx => {
+      expect(await tx.executeRaw('SELECT 11 AS value')).toEqual([{ value: 11 }]);
+      expect(await tx.executeRaw('SELECT 12 AS value')).toEqual([{ value: 12 }]);
+      await tx.transaction(async nested => {
+        expect(await nested.executeRaw('SELECT 13 AS value')).toEqual([{ value: 13 }]);
+        await expect(nested.executeRaw("UPDATE persistence_brain SET enabled=false")).rejects.toBeDefined();
+      });
+    });
+  }
+  await engine.withReservedConnection(async connection => {
+    expect(await connection.executeRaw('SELECT 14 AS value')).toEqual([{ value: 14 }]);
+    expect(await connection.executeRaw('SELECT 15 AS value')).toEqual([{ value: 15 }]);
+  });
+});
+
+test('read-scoped conditional mutations are rejected before provider work', async () => {
+  await expect(operationsByName.think!.handler(ctx(), { save: true })).rejects.toMatchObject({ code: 'permission_denied' });
+  await expect(operationsByName.think!.handler(ctx(), { take: true })).rejects.toMatchObject({ code: 'permission_denied' });
+  await expect(operationsByName.request_tools!.handler(ctx(), { surface: 'full' })).rejects.toMatchObject({ code: 'permission_denied' });
 });
