@@ -4,6 +4,11 @@ import type { Lease } from './contracts.ts';
 import type { RealtimeRecoveryOrigin } from './extraction-realtime-origin.ts';
 export const EXTRACTION_QUEUE = 'autopilot-extraction-v1';
 export const EXTRACTION_CHILD_QUEUE = 'autopilot-extraction-children-v1';
+/** Reserved private control domain; never a generic job/publication operation. */
+export const EXTRACTION_OWNER_QUEUE = 'autopilot-extraction-origin-owners-v1';
+export const EXTRACTION_OWNER_KIND = 'autopilot_extraction_origin_owner';
+export const EXTRACTION_OWNER_EVENT_KEY_PREFIX = `${EXTRACTION_OWNER_QUEUE}:event:`;
+export const EXTRACTION_OWNER_DOMAIN_KEY_PREFIX = `${EXTRACTION_OWNER_QUEUE}:domain:`;
 export const RESERVED_EXTRACTION_PREFIX = '.gbrain-autopilot-extraction-v1.';
 
 /** Protected deployment configuration, never caller-supplied discovery authority. */
