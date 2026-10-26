@@ -280,6 +280,19 @@ test('foreign and missing job identities have the same tenant-filtered lock deni
   expect(await engine.executeRaw('SELECT * FROM minion_jobs')).toEqual(before);
 });
 
+test('protected reconstruction after source rescope claims only the currently approved source', async () => {
+  const oldInput = probe();
+  const old = await service.schedule(bearer, oldInput);
+  await engine.executeRaw("INSERT INTO sources(id,name) VALUES('neighbor','neighbor')");
+  await provider.rescopeClient(approval.clientId, { sourceId: 'neighbor', federatedRead: ['neighbor'] });
+  const current = createAutopilotControlService(engine, { enabled: true, approvals: [{ ...approval, sourceId: 'neighbor' }] });
+  const next = await current.schedule(bearer, probe());
+  expect((await current.claim(bearer))?.id).toBe(next.id);
+  expect((await engine.executeRaw<{ status: string }>('SELECT status FROM minion_jobs WHERE id=$1', [old.id]))[0].status).toBe('waiting');
+  expect(await current.status(bearer, oldInput.requestId)).toBeNull();
+  await expect(current.schedule(bearer, oldInput)).rejects.toMatchObject({ code: 'idempotency_conflict' });
+});
+
 test('queue-domain key collision is explicit and does not adopt another queue row', async () => {
   const input = probe();
   await engine.executeRaw(`INSERT INTO minion_jobs(name,queue,submission_authority,idempotency_key)

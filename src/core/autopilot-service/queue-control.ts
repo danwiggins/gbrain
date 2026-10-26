@@ -223,8 +223,9 @@ export function createAutopilotControlService(engine: BrainEngine, options: {
       return engine.transaction(async tx => {
         await lockService(tx, v);
         const [candidate] = await tx.executeRaw<Row>(`SELECT * FROM minion_jobs WHERE queue=$1
-          AND submission_authority->>'clientId'=$2 AND (status='waiting' OR status='active' AND lock_until<=clock_timestamp())
-          ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1`, [QUEUE, v.clientId]);
+          AND submission_authority->>'clientId'=$2 AND submission_authority->>'sourceId'=$3
+          AND (status='waiting' OR status='active' AND lock_until<=clock_timestamp())
+          ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1`, [QUEUE, v.clientId, v.sourceId]);
         if (!candidate) return null;
         const a = authority(candidate, v);
         const incarnation = await lockService(tx, v, a.policy, a.publications);
@@ -263,7 +264,9 @@ export function createAutopilotControlService(engine: BrainEngine, options: {
       return engine.transaction(async tx => {
         await tx.executeRaw('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
         await tx.executeRaw('SELECT 1');
-        const [row] = await tx.executeRaw<Row>('SELECT * FROM minion_jobs WHERE queue=$1 AND idempotency_key=$2', [QUEUE, `${QUEUE}:${v.clientId}:${uuid(requestId)}`]);
+        const [row] = await tx.executeRaw<Row>(`SELECT * FROM minion_jobs WHERE queue=$1 AND idempotency_key=$2
+          AND submission_authority->>'clientId'=$3 AND submission_authority->>'sourceId'=$4`,
+          [QUEUE, `${QUEUE}:${v.clientId}:${uuid(requestId)}`, v.clientId, v.sourceId]);
         if (!row) return null;
         const a = authority(row, v);
         const incarnation = await lockService(tx, v, a.policy, a.publications, true);
