@@ -5,9 +5,17 @@ export function parseWriteRequestId(value: unknown): string | undefined {
   if (value === undefined) return undefined;
   if (!isWriteRequestId(value)) {
     throw new OperationError('invalid_params', 'request_id must be a UUID.',
-      'Generate a UUID before submitting the write and reuse it for retries of the same request.');
+      'Persist a caller-generated UUID and the original intent before delivery. Reuse both after an uncertain response; a new intent requires a new UUID.');
   }
   return value.toLowerCase();
+}
+
+/** Admission requires an identity already retained by the caller, never a new server UUID. */
+export function requireWriteRequestId(value: unknown): string {
+  const requestId = parseWriteRequestId(value);
+  if (requestId === undefined) throw new OperationError('invalid_params', 'request_id is required and must be a caller-supplied UUID.',
+    'Persist the UUID and original intent before delivery, then pass request_id (CLI: --request-id UUID). Reuse both after an uncertain response; a new intent requires a new UUID.');
+  return requestId;
 }
 
 /** Syntax only; the coordinator checks the revision under its mutation lock. */

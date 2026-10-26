@@ -50,8 +50,7 @@ import {
   explicitCaptureType,
   mergeCaptureFrontmatter,
 } from '../core/capture-content.ts';
-import { randomUUID } from 'node:crypto';
-import { parseMutationPrecondition } from '../core/persistence/preconditions.ts';
+import { parseMutationPrecondition, requireWriteRequestId } from '../core/persistence/preconditions.ts';
 import { isWriteReceipt, type WriteReceipt } from '../core/persistence/types.ts';
 import { maybeDelegateLocalOperation } from '../core/persistence/local-client.ts';
 import { getCliOptions } from '../core/cli-options.ts';
@@ -153,7 +152,7 @@ Options:
                        registration scopes the source).
   --quiet, -q          Print just the slug on stdout (for shell pipelines)
   --json               JSON output for agents
-  --request-id UUID     Retry the same logical capture with its original UUID
+  --request-id UUID     Required: persist UUID and original intent before delivery
   --expected-revision UUID  Replace only this version of an existing page
   --force              Rejected by deployment policy; use --expected-revision
   --help, -h           Show this help
@@ -265,6 +264,10 @@ export async function runCapture(engine: BrainEngine | null, args: string[], opt
     return;
   }
 
+  let requestId: string;
+  try { requestId = requireWriteRequestId(parsed.request_id); }
+  catch (error) { if (await reportPersistenceCliError(error, parsed.json ?? false)) return; throw error; }
+
   // v0.39.3.0 CV7: thin-client installs cannot scope --source via put_page
   // params. The server's auth/transport layer (OAuth client registration's
   // source_id / federated_read) determines source scope. Reject early with
@@ -360,10 +363,8 @@ export async function runCapture(engine: BrainEngine | null, args: string[], opt
   const contentHash = computeContentHash(normalizedBody);
   const capturedAt = new Date().toISOString();
   let resolvedSourceId = 'default';
-  let requestId: string | undefined;
   try {
     const precondition = parseMutationPrecondition(parsed as unknown as Record<string, unknown>);
-    requestId = precondition.request_id ?? randomUUID();
     const params: Record<string, unknown> = {
       content: rawBody,
       ...precondition,

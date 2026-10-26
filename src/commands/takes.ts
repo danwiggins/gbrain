@@ -475,7 +475,7 @@ Subcommands:
 Common flags:
   --dir <path>    Verify the configured canonical directory for mutations
   --source-id <id> Select the source for a mutation (--source remains claim provenance)
-  --request-id <uuid> Reuse the original mutation ID after a pending/lost response
+  --request-id <uuid> Required: persist UUID and intent; reuse after a pending/lost response
   --expected-revision <uuid>  Conditional mutation (--force is rejected by deployment policy)
   --help, -h      Show this help
 `);

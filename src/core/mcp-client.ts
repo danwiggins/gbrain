@@ -17,7 +17,8 @@
  * attempt is also rejected with HTTP 401, surface auth_after_refresh.
  */
 
-import { randomUUID } from 'node:crypto';
+import { requireWriteRequestId } from './persistence/preconditions.ts';
+import { OperationError } from './ops/contract.ts';
 import { isPersistenceIpcMutation } from './persistence/ipc.ts';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport, StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -353,7 +354,7 @@ export function buildAbortController(opts: CallRemoteToolOptions): { signal: Abo
 /**
  * Call an MCP tool on the remote server. Handles auth refresh on 401 once.
  * Returns the parsed `result` payload from the tool response. Mutation calls
- * retain a generated request_id on args for refresh and caller retries.
+ * require a caller-retained request_id for refresh and caller retries.
  *
  * Throws RemoteMcpError on:
  *   - missing remote_mcp config
@@ -369,10 +370,7 @@ export async function callRemoteTool(
   opts: CallRemoteToolOptions = {},
 ): Promise<unknown> {
   const remote = requireRemoteMcp(config);
-  // Retain on the caller's object so transport refresh and caller retries use
-  // the same durable identity. Explicit malformed IDs still reach validation.
-  if (isPersistenceIpcMutation(toolName) && args.request_id === undefined && args.dry_run !== true) args.request_id = randomUUID();
-  const requestId = isPersistenceIpcMutation(toolName) && isWriteRequestId(args.request_id) ? args.request_id : undefined;
+  let requestId: string | undefined;
   let submitted = false;
 
   // v0.31.1 (CDX-4): wrap the WHOLE call in normalize-on-error so the
@@ -380,6 +378,14 @@ export async function callRemoteTool(
   // No plain Error (undici, AbortError, JSON parse) escapes.
   const { signal, cleanup } = buildAbortController(opts);
   try {
+    if (isPersistenceIpcMutation(toolName)) {
+      try { requestId = requireWriteRequestId(args.request_id); args.request_id = requestId; }
+      catch (error) {
+        if (!(error instanceof OperationError)) throw error;
+        throw new RemoteMcpError('tool_error', error.message, { mcp_url: remote.mcp_url,
+          code: error.code, message: error.message, suggestion: error.suggestion, submission_status: 'not_sent' });
+      }
+    }
     // Step 1: mint (or reuse cached) token. If THIS fails — bad credentials,
     // unreachable issuer, etc. — surface immediately. Retry-on-401 is for
     // the mid-session token-rotation case, NOT for initial-credentials-wrong.

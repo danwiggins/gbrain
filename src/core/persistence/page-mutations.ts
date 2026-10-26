@@ -1,5 +1,4 @@
 import { persistenceEngine } from './deployment-runtime.ts';
-import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { OperationContext } from '../ops/contract.ts';
@@ -12,7 +11,7 @@ import { admitWrite, assertPageRequestIdentity, assertReplayIntent, getWriteRequ
 import { submissionAuthority, authorizeStoredRequest } from './authority.ts';
 import { currentVerifiedLocalWriter, localHostId, readLocalWriter, registerLocalWriter } from './identity.ts';
 import { claimWorktree, getWorktreeBinding } from './ownership.ts';
-import { parseMutationPrecondition } from './preconditions.ts';
+import { parseMutationPrecondition, requireWriteRequestId } from './preconditions.ts';
 import { assertPurgeParams } from './purge-params.ts';
 import type { Principal } from './model.ts';
 import { normalizeSubagentPageInput } from './page-input.ts';
@@ -43,11 +42,11 @@ export function pageMutationSource(ctx: OperationContext, params: Record<string,
 }
 export async function submitPageMutation(ctx: OperationContext,
   input: { operation: string; params: Record<string, unknown>; waitMs?: number }): Promise<Record<string, unknown>> {
+  const requestId = requireWriteRequestId(input.params.request_id);
   ctx = { ...ctx, engine: persistenceEngine(ctx.engine) };
   assertPersistenceAccepting(ctx.engine);
   const p: Record<string, unknown> = { ...input.params, ...parseMutationPrecondition(input.params) };
   if (isDirectLinkMutation(input.operation)) validateDirectLinkParams(input.operation, p);
-  const requestId = typeof p.request_id === 'string' ? p.request_id : randomUUID();
   const sourceId = pageMutationSource(ctx, p, input.operation);
   await initializeLocalPersistence(ctx);
   const principal = await requestPrincipalForContext(ctx);

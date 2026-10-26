@@ -720,7 +720,7 @@ function factRowToJson(r: FactRow): Record<string, unknown> {
 export async function runForget(engine: BrainEngine | (() => Promise<BrainEngine>), args: string[]): Promise<void> {
   const idArg = args.find(a => /^\d+$/.test(a));
   if (!idArg) {
-    process.stderr.write('Usage: gbrain forget <fact-id> [--reason <text>] [--source <id>] [--request-id <uuid>] [--json]\n');
+    process.stderr.write('Usage: gbrain forget <fact-id> [--reason <text>] [--source <id>] --request-id <uuid> [--json]\n');
     process.exit(1);
   }
   const id = parseInt(idArg, 10);
@@ -736,8 +736,7 @@ export async function runForget(engine: BrainEngine | (() => Promise<BrainEngine
     ? args[requestIndex].slice('--request-id='.length) : args[requestIndex + 1];
   const sourceValue = sourceIndex < 0 ? undefined : args[sourceIndex].startsWith('--source=')
     ? args[sourceIndex].slice('--source='.length) : args[sourceIndex + 1];
-  const { parseWriteRequestId } = await import('../core/persistence/preconditions.ts');
-  const { randomUUID } = await import('node:crypto');
+  const { requireWriteRequestId } = await import('../core/persistence/preconditions.ts');
   const { OperationError, operations } = await import('../core/operations.ts');
   const { reportPersistenceCliError } = await import('./persistence-delegate.ts');
   const json = args.includes('--json');
@@ -749,7 +748,7 @@ export async function runForget(engine: BrainEngine | (() => Promise<BrainEngine
     if (sourceIndex >= 0 && (!sourceValue || sourceValue.startsWith('--'))) {
       throw new OperationError('invalid_params', '--source requires a source ID.');
     }
-    requestId = parseWriteRequestId(requestValue) ?? randomUUID();
+    requestId = requireWriteRequestId(requestValue);
   } catch (error) {
     if (await reportPersistenceCliError(error, json)) return;
     throw error;

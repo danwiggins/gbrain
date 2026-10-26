@@ -1,11 +1,10 @@
 /** One parser and one operation path for local, resident, and remote takes mutations. */
-import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import type { BrainEngine } from '../core/engine.ts';
 import { getCliOptions } from '../core/cli-options.ts';
 import { isThinClient, loadConfig, type GBrainConfig } from '../core/config.ts';
 import { OperationError } from '../core/ops/contract.ts';
-import { parseMutationPrecondition } from '../core/persistence/preconditions.ts';
+import { parseMutationPrecondition, requireWriteRequestId } from '../core/persistence/preconditions.ts';
 import { isWriteReceipt } from '../core/persistence/types.ts';
 import { maybeDelegateLocalOperation } from '../core/persistence/local-client.ts';
 import { resolveSourceId } from '../core/source-resolver.ts';
@@ -72,7 +71,7 @@ export function parseTakesMutation(args: string[]): { operation: `takes_${TakesM
     delete params.source;
   }
   Object.assign(params, parseMutationPrecondition(params));
-  params.request_id ??= randomUUID();
+  params.request_id = requireWriteRequestId(params.request_id);
   return { operation: `takes_${sub}`, params, sourceId, json };
 }
 

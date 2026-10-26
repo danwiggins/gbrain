@@ -22,6 +22,7 @@ export const PERSISTENCE_IPC_OPERATIONS = [
 export type PersistenceIpcOperation = typeof PERSISTENCE_IPC_OPERATIONS[number];
 const OPERATIONS = new Set<string>(PERSISTENCE_IPC_OPERATIONS);
 const MUTATIONS = new Set<string>([
+  'forget_fact', 'add_link', 'remove_link',
   'put_page', 'capture', 'delete_page', 'restore_page', 'revert_version', 'remember', 'forget',
   'add_tag', 'remove_tag', 'add_timeline_entry', 'takes_add', 'takes_update', 'takes_supersede', 'takes_resolve',
 ]);

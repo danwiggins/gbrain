@@ -1,5 +1,4 @@
 import { persistenceEngine } from './deployment-runtime.ts';
-import { randomUUID } from 'node:crypto';
 import type { OperationContext } from '../ops/contract.ts';
 import { OperationError, verbError } from '../ops/contract.ts';
 import { enforceClientSlugFence, enforceSubagentSlugFence, validatePageSlug } from '../ops/context.ts';
@@ -10,7 +9,7 @@ import { authorizeStoredRequest, submissionAuthority } from './authority.ts';
 import { admitWrite, admitWriteInTransaction, assertPageRequestIdentity, assertReplayIntent, completeWrite, getWriteRequest, intentDigest } from './journal.ts';
 import { assertPersistenceAccepting, registerMutationPreparer, waitForWrite, writeResponse } from './service.ts';
 import { claimWorktree, getWorktreeBinding } from './ownership.ts';
-import { parseMutationPrecondition } from './preconditions.ts';
+import { parseMutationPrecondition, requireWriteRequestId } from './preconditions.ts';
 import { withCoordinatedWrite } from './context.ts';
 import { isTerminal, type WriteRequest } from './model.ts';
 import { prepareMemoryMutation } from './memory-prepare.ts';
@@ -25,9 +24,9 @@ export function isSemanticMemoryMutation(row: WriteRequest): boolean {
 
 /** Stable caller intent is checked before entity resolution, relative TTLs or providers. */
 async function submission(ctx: OperationContext, operation: string, params: Record<string, unknown>) {
+  const requestId = requireWriteRequestId(params.request_id);
   assertPersistenceAccepting(ctx.engine);
   const p: Record<string, unknown> = { ...params, ...parseMutationPrecondition(params) };
-  const requestId = typeof p.request_id === 'string' ? p.request_id : randomUUID();
   const sourceId = typeof p.source_id === 'string' ? p.source_id : ctx.sourceId ?? 'default';
   if (ctx.remote !== false && sourceId !== (ctx.auth?.sourceId ?? ctx.sourceId ?? 'default')) {
     throw new OperationError('permission_denied', 'This source is outside the current write grant.');
@@ -48,8 +47,8 @@ async function submission(ctx: OperationContext, operation: string, params: Reco
 
 export async function submitRememberMutation(ctx: OperationContext, params: Record<string, unknown>, waitMs?: number): Promise<Record<string, unknown>> {
   ctx = { ...ctx, engine: persistenceEngine(ctx.engine) };
-  registerMutationPreparer('remember', prepareMemoryMutation);
   const sub = await submission(ctx, 'remember', params);
+  registerMutationPreparer('remember', prepareMemoryMutation);
   if (sub.prior) return writeResponse(await waitForWrite(ctx.engine, sub.prior, ctx.config, waitMs));
   const { p, sourceId, principal, callerIntent, requestId } = sub;
   const [source] = await ctx.engine.executeRaw<{ incarnation: string; archived: boolean; local_path: string | null }>(

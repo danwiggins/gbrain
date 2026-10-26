@@ -1,5 +1,4 @@
 /** Engine-free CLI routing to the process that already owns a PGLite brain. */
-import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { configDir, type GBrainConfig } from '../config.ts';
@@ -8,7 +7,7 @@ import { loadMounts, type MountEntry } from '../brain-registry.ts';
 import { inspectLockHolder } from '../pglite-lock.ts';
 import { resolveSourceIdEngineFree } from '../source-resolver.ts';
 import { OperationError } from '../ops/contract.ts';
-import { parseWriteRequestId } from './preconditions.ts';
+import { requireWriteRequestId } from './preconditions.ts';
 import {
   isPersistenceIpcMutation, isPersistenceIpcOperation, isPersistenceIpcRegistration,
   persistenceSocketPathForConfig, requestPersistenceCapabilities, requestPersistenceOperation,
@@ -67,7 +66,7 @@ export async function maybeDelegateLocalAdministration(
 }
 
 /**
- * Mutates params only to retain a generated request ID across local/IPC paths.
+ * Requires the caller-retained request ID before routing any content mutation.
  * False means no resident process owns this selected brain; the normal engine path
  * may connect. Once a resident owner is observed, every failure is final here:
  * never fall through after an unavailable socket or a lost acknowledgment.
@@ -78,10 +77,8 @@ export async function maybeDelegateLocalOperation(
   hostConfig: GBrainConfig | null,
   options: { brain?: string | null; source?: string | null; cwd?: string; timeoutMs?: number } = {},
 ): Promise<LocalDelegationResult> {
+  if (isPersistenceIpcMutation(operation)) params.request_id = requireWriteRequestId(params.request_id);
   if (!isPersistenceIpcOperation(operation)) return { handled: false };
-  if (isPersistenceIpcMutation(operation)) {
-    params.request_id = parseWriteRequestId(params.request_id) ?? randomUUID();
-  }
   const cwd = options.cwd ?? process.cwd();
   const brainId = resolveBrainId(options.brain, cwd);
   const config = persistenceConfigForBrain(hostConfig, brainId, brainId === 'host' ? [] : loadMounts());

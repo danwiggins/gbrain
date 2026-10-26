@@ -16,7 +16,8 @@ import { WRITE_REQUEST_STATES } from './types.ts';
  */
 export const WRITE_REQUEST_PARAM: ParamDef = {
   type: 'string',
-  description: 'Optional caller-generated UUID for this write. Reuse the same UUID and original arguments to recover its outcome after a timeout; a different intent requires a new UUID.',
+  required: true,
+  description: 'Required caller-generated UUID. Persist this UUID and original intent before delivery; reuse both after a timeout or uncertain response. A different intent requires a new UUID.',
 };
 
 export const PAGE_MUTATION_PARAMS: Record<string, ParamDef> = {
