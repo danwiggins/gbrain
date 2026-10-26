@@ -33,10 +33,10 @@ const transitions = [
 ];
 
 test('generic admission rejects either reserved dimension without creating jobs', async () => {
-  for (const queueName of ['autopilot-extraction-v1', 'autopilot-extraction-children-v1']) {
+  for (const queueName of ['autopilot-service-v1', 'autopilot-extraction-v1', 'autopilot-extraction-children-v1']) {
     await expect(queue.add('fixture', {}, { queue: queueName })).rejects.toMatchObject({ code: 'permission_denied' });
   }
-  for (const kind of ['autopilot_extraction', 'autopilot_extraction_child']) {
+  for (const kind of ['autopilot_service', 'autopilot_extraction', 'autopilot_extraction_child']) {
     await expect(queue.add('fixture', {}, {}, { submissionAuthority: { version: 1, kind } as never }))
       .rejects.toMatchObject({ code: 'permission_denied' });
   }
@@ -53,6 +53,8 @@ test('generic child admission refuses an application row in the reserved parent 
 
 test('correct worker tokens cannot mutate private rows through generic leaf transitions', async () => {
   for (const [queueName, kind] of [
+    ['autopilot-service-v1', 'application'], ['default', 'autopilot_service'],
+    ['autopilot-service-v1', 'autopilot_service'],
     ['autopilot-extraction-v1', 'application'], ['autopilot-extraction-children-v1', 'application'],
     ['default', 'autopilot_extraction'], ['default', 'autopilot_extraction_child'],
     ['autopilot-extraction-v1', 'autopilot_extraction'],

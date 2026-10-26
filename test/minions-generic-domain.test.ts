@@ -4,12 +4,12 @@ import { parseSubmissionAuthority } from '../src/core/minions/submission-authori
 
 describe('generic queue domain is separate from execution authority', () => {
   test('either reserved dimension refuses, including inconsistent legacy rows', () => {
-    for (const queue of ['autopilot-extraction-v1', 'autopilot-extraction-children-v1']) {
+    for (const queue of ['autopilot-service-v1', 'autopilot-extraction-v1', 'autopilot-extraction-children-v1']) {
       for (const submission_authority of [null, { version: 1, kind: 'application' }, { version: 1, kind: 'unknown' }]) {
         expect(() => assertGenericJobDomain({ queue, submission_authority })).toThrow();
       }
     }
-    for (const kind of ['autopilot_extraction', 'autopilot_extraction_child']) {
+    for (const kind of ['autopilot_service', 'autopilot_extraction', 'autopilot_extraction_child']) {
       for (const authority of [{ version: 1, kind }, JSON.stringify({ version: 1, kind })]) {
         expect(() => assertGenericJobDomain({ queue: 'default', submission_authority: authority })).toThrow();
       }

@@ -2,7 +2,7 @@
 
 Base: c3a8ae0ebeb280d185e3663c037594c8b1fc1ec2. This checkpoint is not an activation or complete coexistence claim. No production jobs or authority conversion is performed.
 
-The first slice adds a shared two-dimensional boundary: either reserved extraction queue or either private extraction authority kind excludes a row from generic mutation. Inconsistent queue/kind pairs remain private. Generic parsing never gains those kinds. Add rejects reserved submissions and validates a parent while holding its existing row lock. Five leaf transitions use the same predicate inside their existing atomic UPDATE: releaseLeaseFullJob, updateProgress, renewLock, updateTokens and pauseJob. RenewLock retains its direct-session connection and signal forwarding.
+The first slice adds a shared two-dimensional boundary: any of the three reserved service/extraction queues or any of their three private authority kinds excludes a row from generic mutation. Inconsistent queue/kind pairs remain private. The default control queue is also private: autopilot-service-v1 with kind autopilot_service, defined by authority.ts and queue-control.ts. Generic parsing never gains any of these kinds. Add rejects reserved submissions and validates a parent while holding its existing row lock. Five leaf transitions use the same predicate inside their existing atomic UPDATE: releaseLeaseFullJob, updateProgress, renewLock, updateTokens and pauseJob. RenewLock retains its direct-session connection and signal forwarding.
 
 The focused native tests include real synthetic PGLite rows and legacy positive leaf transitions; they have not yet been executed at this checkpoint. Fixture SQL is explicit operator arrangement, not proof of private authentication or publication.
 
