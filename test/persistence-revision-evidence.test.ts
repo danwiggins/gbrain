@@ -14,7 +14,7 @@ import { readLocalWriter, withVerifiedLocalRegistration, localHostId, type Local
 import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
 import { submissionAuthority } from '../src/core/persistence/authority.ts';
 import { normalizeDirectLinkIntent, prepareDirectLinkMutation } from '../src/core/persistence/direct-links.ts';
-import { admitWrite, claimNextWrite, compactWriteReceipts, getWriteRequest } from '../src/core/persistence/journal.ts';
+import { admitWrite, claimNextWrite, compactWriteReceipts, completeWrite, markRecovering, getWriteRequest, getWriteRequestById } from '../src/core/persistence/journal.ts';
 import { finishUnpublishedFailure, publishMutation } from '../src/core/persistence/coordinator.ts';
 import { withCoordinatedWrite } from '../src/core/persistence/context.ts';
 import { readRevisionConflictEvidence, copyRevisionConflictEvidence } from '../src/core/persistence/revision-evidence.ts';
@@ -70,6 +70,8 @@ async function queued(operation: 'add_link' | 'remove_link', label: string) {
     const requestId = randomUUID();
     const original = { from, to, context: 'Original accepted intent', link_source: 'manual', link_type: '', expected_revision: snapshot.revision, request_id: requestId };
     const { request_id: _id, ...callerIntent } = original;
+    // Actual MCP normalizes omitted optional empty values before admission.
+    if (operation === 'add_link') delete (callerIntent as Record<string, unknown>).link_type;
     const intent: Record<string, unknown> = { ...callerIntent, slug: from };
     const authority = await submissionAuthority(context(), operation, 'default', snapshot.sourceIncarnation, from);
     authority.directLinkTarget = await normalizeDirectLinkIntent(context(), operation, intent, snapshot, authority);
@@ -118,6 +120,9 @@ for (const operation of ['add_link', 'remove_link'] as const) for (const stage o
     const retained = (await getWriteRequest(operator, row.authority.principal, row.request_id))!;
     expect(retained.compacted).toBe(currentRetentionDecision('receipt-history').status !== 'retention-held');
     expect(retained.outcome).toEqual({ revision_conflict: pair });
+    const compactReplay: unknown = await native(operation, original).catch(error => error);
+    if (!(compactReplay instanceof OperationError)) throw compactReplay;
+    expect(compactReplay.toJSON()).toMatchObject({ error: 'revision_conflict', ...pair });
     expect((await native('get_write_request', { request_id: row.request_id })).outcome).toMatchObject({ revision_conflict: pair });
     expect((await operator.readPageSnapshot(row.slug, { sourceId: 'default' }))!.revision).toBe(latest);
     expect((await operator.getLinks(row.slug, { sourceId: 'default' })).length).toBe(operation === 'remove_link' ? 1 : 0);
@@ -154,3 +159,20 @@ test('revision evidence is strictly bounded and remote MCP clients retain only t
   expect(error.toJSON()).toMatchObject({ error: 'revision_conflict', ...pair });
   expect(JSON.stringify(error.toJSON())).not.toContain('PRIVATE_');
 });
+
+test('repeated recovery marking preserves the first failure tuple and never backfills legacy missing evidence', () => isolated(async () => {
+  for (const includeOriginalPair of [true, false]) {
+    const { row, snapshot } = await queued('add_link', `first-failure-${includeOriginalPair}`);
+    const firstPair = { expected_revision: snapshot.revision, current_revision: randomUUID() };
+    const laterPair = { expected_revision: snapshot.revision, current_revision: randomUUID() };
+    const firstFailure = { code: 'revision_conflict', message: 'First captured failure',
+      ...(includeOriginalPair ? { revision_conflict: firstPair } : {}) };
+    await markRecovering(operator, row, 'first', firstFailure);
+    await markRecovering(operator, row, 'later', { code: 'revision_conflict', message: 'Later conflicting failure', revision_conflict: laterPair });
+    const retained = (await getWriteRequestById(operator, row.id))!;
+    expect(retained.error_code).toBe('revision_conflict'); expect(retained.error_message).toBe('First captured failure');
+    expect(retained.outcome).toEqual(includeOriginalPair ? { revision_conflict: firstPair } : null);
+    // Complete the same first failure so this source's FIFO is not left blocked.
+    await operator.transaction(tx => completeWrite(tx, row, 'conflict', includeOriginalPair ? { revision_conflict: firstPair } : {}, firstFailure));
+  }
+}), 120_000);

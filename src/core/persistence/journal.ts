@@ -242,7 +242,8 @@ export async function markRecovering(engine: SqlEngine, row: WriteRequest, reaso
   const pair = failure?.code === 'revision_conflict' ? readRevisionConflictEvidence(failure.revision_conflict) : undefined;
   await engine.executeRaw(`UPDATE persistence_requests SET state='recovering',blocked_reason=$3,updated_at=now(),
     error_code=COALESCE(error_code,$4),error_message=COALESCE(error_message,$5),
-    outcome=CASE WHEN $6::text::jsonb IS NULL THEN outcome ELSE $6::text::jsonb END
+    outcome=CASE WHEN $6::text::jsonb IS NOT NULL AND error_code IS NULL
+      AND NOT COALESCE(outcome ? 'revision_conflict',false) THEN COALESCE(outcome,'{}'::jsonb)||$6::text::jsonb ELSE outcome END
     WHERE id=$1::uuid AND execution_token=$2::uuid AND state IN ('running','recovering')`,
   [row.id, row.execution_token, reason, failure?.code ?? null, failure?.message ?? null, pair ? JSON.stringify({revision_conflict:pair}) : null]);
 }

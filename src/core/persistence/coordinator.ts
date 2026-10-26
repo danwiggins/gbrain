@@ -277,8 +277,9 @@ export async function recoverPublication(engine: BrainEngine, id: string, hostId
       }
       // Withdrawal is authoritative DB state and is never rolled back here.
       assertRecoveryStagingAbsent(record);
-      const failure = policyFailure ?? terminalError ?? (current.error_code ? {code:current.error_code,message:current.error_message ?? 'Publication failed before database completion.',
-        ...(current.error_code === 'revision_conflict' ? { revision_conflict: readRevisionConflictEvidence(current.outcome?.revision_conflict) } : {})} : undefined);
+      const storedFailure = current.error_code ? {code:current.error_code,message:current.error_message ?? 'Publication failed before database completion.',
+        ...(current.error_code === 'revision_conflict' ? { revision_conflict: readRevisionConflictEvidence(current.outcome?.revision_conflict) } : {})} : undefined;
+      const failure = policyFailure ?? storedFailure ?? terminalError;
       if (failure) return completeWrite(tx, current, conflictCode(failure.code) ? 'conflict' : 'failed', failureOutcome(failure), failure);
       for (const key of ['brain', `worktree:${current.worktree_id}`]) await tx.executeRaw('UPDATE persistence_counters SET recovery_bytes=recovery_bytes-$2 WHERE key=$1', [key, Number(current.recovery_bytes)]);
       const [queued] = await tx.executeRaw<WriteRequest>(`UPDATE persistence_requests SET state='queued',execution_token=NULL,
