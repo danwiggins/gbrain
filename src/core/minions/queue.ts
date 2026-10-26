@@ -4,6 +4,7 @@ import { OperationError } from '../ops/contract.ts';
 import { assertGenericJobDomain, genericJobDomainSql } from './generic-domain.ts';
 import { originalGenericAuthority, type GenericAuthorityRow } from './generic-authority.ts';
 import { lockGenericJobGraph } from './generic-graph.ts';
+import { assertReplaySource, captureReplaySource, lockReplayAuthority, REPLAY_SOURCE_TUPLE, type GenericReplaySource } from './generic-replay.ts';
 /**
  * MinionQueue — Postgres-native job queue inspired by BullMQ.
  *
@@ -54,6 +55,8 @@ export interface TrustedSubmitOpts {
   allowPgliteInlineWorker?: boolean;
   /** Authenticated submit_agent identity, never read from agent job parameters. */
   delegatedClientId?: string;
+  /** Restrictive original-source condition for replay, never user-spread opts. */
+  replaySource?: GenericReplaySource;
 }
 
 const MIGRATION_VERSION = 7;
@@ -239,6 +242,7 @@ export class MinionQueue {
     if (currentSubmissionAuthority() && currentSubmissionAuthority()!.kind !== 'application') throw new Error('Remote jobs cannot submit descendant jobs');
     const parentJobId = opts?.parent_job_id;
     const idempotencyKey = opts?.idempotency_key;
+    const replaySource = trusted?.replaySource ? structuredClone(trusted.replaySource) : undefined;
     assertGenericJobDomain({ queue: opts?.queue ?? 'default', submission_authority: trusted?.submissionAuthority ?? APPLICATION_AUTHORITY });
     const authority = parseSubmissionAuthority(trusted?.submissionAuthority ?? APPLICATION_AUTHORITY);
     if (!authority) throw new Error('Unsupported submission authority');
@@ -361,13 +365,16 @@ export class MinionQueue {
 
     const result = await this.engine.transaction(async (tx) => {
       // Client lock spans grant validation, capacity check and insertion.
-      const delegatedLimit = await lockDelegatedSubmission(tx, delegatedClientId, jobName, data);
+      const delegatedLimit = replaySource
+        ? await lockReplayAuthority(tx, replaySource, delegatedClientId, jobName, data)
+        : await lockDelegatedSubmission(tx, delegatedClientId, jobName, data);
       // Discover every potentially mutated graph before acquiring its first
       // row lock. A retry may carry a parent in a different component.
       const keyed = idempotencyKey ? await tx.executeRaw<{ id: number }>(
         'SELECT id FROM minion_jobs WHERE idempotency_key = $1', [idempotencyKey]) : [];
-      const roots = [...new Set([...(parentJobId ? [parentJobId] : []), ...keyed.map(row => Number(row.id))])];
+      const roots = [...new Set([...(replaySource ? [replaySource.id] : []), ...(parentJobId ? [parentJobId] : []), ...keyed.map(row => Number(row.id))])];
       if (roots.length) await lockGenericJobGraph(tx, roots, 'owner-admission');
+      if (replaySource) await assertReplaySource(tx, replaySource);
       // 1. Idempotency fast path — if a row already exists for this key, return it
       //    without doing any other work. The unique partial index guarantees
       //    no second row can be inserted with the same non-null key.
@@ -2385,7 +2392,7 @@ export class MinionQueue {
   /** Replay a completed/failed/dead job with optional data overrides. Creates a new job. */
   async replayJob(id: number, dataOverrides?: Record<string, unknown>): Promise<MinionJob | null> {
     const [stored] = await this.engine.executeRaw<Record<string, unknown> & GenericAuthorityRow>(
-      'SELECT *,jsonb_typeof(submission_authority) AS authority_type FROM minion_jobs WHERE id=$1', [id]);
+      `SELECT *,jsonb_typeof(submission_authority) AS authority_type,${REPLAY_SOURCE_TUPLE}::text AS replay_tuple FROM minion_jobs WHERE id=$1`, [id]);
     if (!stored) return null;
     originalGenericAuthority(stored);
     const source = rowToMinionJob(stored);
@@ -2402,7 +2409,7 @@ export class MinionQueue {
       backoff_type: source.backoff_type,
       backoff_delay: source.backoff_delay,
       backoff_jitter: source.backoff_jitter,
-    }, { submissionAuthority: authority, delegatedClientId: clientId,
+    }, { submissionAuthority: authority, delegatedClientId: clientId, replaySource: captureReplaySource(stored, source),
       allowProtectedSubmit: authority.kind === 'remote_agent' || (authority.kind === 'application' && isProtectedJobName(source.name)) });
   }
 
