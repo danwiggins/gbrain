@@ -236,6 +236,8 @@ export class MinionQueue {
     // Normalize first so the protected-name check and the insert use the same
     // canonical form. Without the trim-before-check, `queue.add(' shell ', ...)`
     // would evade the guard and insert a job literally named 'shell'.
+    const parentJobId = opts?.parent_job_id;
+    const idempotencyKey = opts?.idempotency_key;
     if (currentSubmissionAuthority() && currentSubmissionAuthority()!.kind !== 'application') throw new Error('Remote jobs cannot submit descendant jobs');
     assertGenericJobDomain({ queue: opts?.queue ?? 'default', submission_authority: trusted?.submissionAuthority ?? APPLICATION_AUTHORITY });
     const authority = parseSubmissionAuthority(trusted?.submissionAuthority ?? APPLICATION_AUTHORITY);
@@ -324,8 +326,8 @@ export class MinionQueue {
     const coalesceActive =
       authority.kind === 'application' &&
       (opts?.coalesce_params ?? policy.coalesceParams) &&
-      !opts?.parent_job_id &&
-      !opts?.idempotency_key &&
+      !parentJobId &&
+      !idempotencyKey &&
       hashablePayload &&
       childStatus === 'waiting';
     let paramHash: string | null = null;
@@ -360,7 +362,12 @@ export class MinionQueue {
     const result = await this.engine.transaction(async (tx) => {
       // Client lock spans grant validation, capacity check and insertion.
       const delegatedLimit = await lockDelegatedSubmission(tx, delegatedClientId, jobName, data);
-      if (opts?.parent_job_id) await lockGenericJobGraph(tx, [opts.parent_job_id], 'owner-admission');
+      // Discover every potentially mutated graph before acquiring its first
+      // row lock. A retry may carry a parent in a different component.
+      const keyed = idempotencyKey ? await tx.executeRaw<{ id: number }>(
+        'SELECT id FROM minion_jobs WHERE idempotency_key = $1', [idempotencyKey]) : [];
+      const roots = [...new Set([...(parentJobId ? [parentJobId] : []), ...keyed.map(row => Number(row.id))])];
+      if (roots.length) await lockGenericJobGraph(tx, roots, 'owner-admission');
       // 1. Idempotency fast path — if a row already exists for this key, return it
       //    without doing any other work. The unique partial index guarantees
       //    no second row can be inserted with the same non-null key.
@@ -369,19 +376,22 @@ export class MinionQueue {
       //    idempotency slot must be freed so a fresh attempt can be inserted.
       //    We NULL the key (preserving the row for audit) and fall through
       //    to the INSERT path below.
-      if (opts?.idempotency_key) {
+      if (idempotencyKey && keyed.length) {
+        // Re-read the prefetched row under its graph lock. If its key moved,
+        // the INSERT/ON CONFLICT path below preserves the original race behavior.
         const existing = await tx.executeRaw<Record<string, unknown>>(
-          `SELECT * FROM minion_jobs WHERE idempotency_key = $1`,
-          [opts.idempotency_key]
+          `SELECT * FROM minion_jobs WHERE id = $1 AND idempotency_key = $2`,
+          [keyed[0].id, idempotencyKey]
         );
         if (existing.length > 0) {
-          await lockGenericJobGraph(tx, [Number(existing[0].id)], 'owner-admission');
           const existingJob = rowToMinionJob(existing[0]);
           assertSameAuthority(existingJob.submission_authority, authority);
           if (existingJob.status === 'dead' || existingJob.status === 'cancelled') {
             await tx.executeRaw(
-              `UPDATE minion_jobs SET idempotency_key = NULL WHERE id = $1`,
-              [existingJob.id]
+              `UPDATE minion_jobs SET idempotency_key = NULL WHERE id = $1 AND idempotency_key = $2
+                AND status IN ('dead','cancelled') AND ${genericJobDomainSql()}
+                AND submission_authority = $3::text::jsonb`,
+              [existingJob.id, idempotencyKey, JSON.stringify(existing[0].submission_authority)]
             );
           } else {
             existingJob.coalesced = true;
@@ -578,13 +588,13 @@ export class MinionQueue {
 
       // 2. Parent lock + depth/cap validation
       let depth = 0;
-      if (opts?.parent_job_id) {
+      if (parentJobId) {
         const parentRows = await tx.executeRaw<Record<string, unknown>>(
           `SELECT * FROM minion_jobs WHERE id = $1 FOR UPDATE`,
-          [opts.parent_job_id]
+          [parentJobId]
         );
         if (parentRows.length === 0) {
-          throw new Error(`parent_job_id ${opts.parent_job_id} not found`);
+          throw new Error(`parent_job_id ${parentJobId} not found`);
         }
         assertGenericJobDomain(parentRows[0] as { queue: unknown; submission_authority: unknown });
         const parent = rowToMinionJob(parentRows[0]);
@@ -599,11 +609,11 @@ export class MinionQueue {
           const countRows = await tx.executeRaw<{ count: string }>(
             `SELECT count(*)::text as count FROM minion_jobs
              WHERE parent_job_id = $1 AND status NOT IN ('completed','failed','dead','cancelled')`,
-            [opts.parent_job_id]
+            [parentJobId]
           );
           const live = parseInt(countRows[0]?.count ?? '0', 10);
           if (live >= parent.max_children) {
-            throw new Error(`parent ${opts.parent_job_id} already has ${live} live children (max_children=${parent.max_children})`);
+            throw new Error(`parent ${parentJobId} already has ${live} live children (max_children=${parent.max_children})`);
           }
         }
       }
@@ -639,7 +649,7 @@ export class MinionQueue {
       const cols = hasMaxStalled ? `${baseCols}, max_stalled` : baseCols;
       const vals = hasMaxStalled ? `${baseValsWithOwner}, $26` : baseValsWithOwner;
 
-      const insertSql = opts?.idempotency_key
+      const insertSql = idempotencyKey
         ? `INSERT INTO minion_jobs (${cols})
            VALUES (${vals})
            ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
@@ -659,7 +669,7 @@ export class MinionQueue {
         opts?.backoff_delay ?? 1000,
         opts?.backoff_jitter ?? 0.2,
         delayUntil?.toISOString() ?? null,
-        opts?.parent_job_id ?? null,
+        parentJobId ?? null,
         opts?.on_child_fail ?? 'fail_parent',
         depth,
         opts?.max_children ?? null,
@@ -677,7 +687,7 @@ export class MinionQueue {
           : defaultLockDurationMsFor(jobName),
         opts?.remove_on_complete ?? false,
         opts?.remove_on_fail ?? false,
-        opts?.idempotency_key ?? null,
+        idempotencyKey ?? null,
         opts?.quiet_hours ?? null,
         opts?.stagger_key ?? null,
         opts?.private_queue_owner_job_id ?? null,
@@ -691,14 +701,15 @@ export class MinionQueue {
 
       // ON CONFLICT DO NOTHING returns 0 rows — fall back to SELECT to fetch the
       // existing row that won the race.
-      if (inserted.length === 0 && opts?.idempotency_key) {
+      if (inserted.length === 0 && idempotencyKey) {
         const existing = await tx.executeRaw<Record<string, unknown>>(
           `SELECT * FROM minion_jobs WHERE idempotency_key = $1`,
-          [opts.idempotency_key]
+          [idempotencyKey]
         );
         if (existing.length === 0) {
-          throw new Error(`idempotency_key ${opts.idempotency_key} insert returned no row and no existing row found`);
+          throw new Error(`idempotency_key ${idempotencyKey} insert returned no row and no existing row found`);
         }
+        assertGenericJobDomain(existing[0] as { queue: unknown; submission_authority: unknown });
         const raced = rowToMinionJob(existing[0]);
         assertSameAuthority(raced.submission_authority, authority);
         raced.coalesced = true; // third coalesce path: lost the insert race
@@ -709,11 +720,11 @@ export class MinionQueue {
 
       // 4. Flip parent to waiting-children if this is a fresh child insert.
       //    Only transition from non-terminal, non-already-waiting-children states.
-      if (opts?.parent_job_id) {
+      if (parentJobId) {
         await tx.executeRaw(
           `UPDATE minion_jobs SET status = 'waiting-children', updated_at = now()
            WHERE id = $1 AND status IN ('waiting','active','delayed')`,
-          [opts.parent_job_id]
+          [parentJobId]
         );
       }
 

@@ -29,19 +29,23 @@ async function discover(engine: BrainEngine, ids: readonly number[]): Promise<Ge
  * Explicit owner control retains unknown generic legacy recovery. This mode does not authorize worker execution. */
 export async function lockGenericJobGraph(engine: BrainEngine, ids: readonly number[], mode: 'worker' | 'owner-admission' | 'owner-cancel'): Promise<Map<number, GenericGraphRow>> {
   const locked = new Set<number>();
+  let highestLocked = -Infinity;
   let rows = await discover(engine, ids);
   while (true) {
     const pending = rows.filter(row => !locked.has(row.id));
     if (pending.length) {
       const prior = new Map(pending.map(row => [row.id, row.parent_job_id]));
       const pendingIds = pending.map(row => row.id).sort((a, b) => a - b);
+      if (pendingIds[0] <= highestLocked) throw new OperationError('permission_denied', 'Generic graph expanded below held lock order; retry the original control request.');
       const actual = await engine.executeRaw<{ id: number; parent_job_id: number | null }>(
         'SELECT id,parent_job_id FROM minion_jobs WHERE id=ANY($1::int[]) ORDER BY id FOR UPDATE', [pendingIds]);
+      const actualIds = new Set(actual.map(row => row.id));
       for (const row of actual) {
-        if (row.parent_job_id !== prior.get(row.id) && row.parent_job_id !== null && !locked.has(row.parent_job_id)) {
+        if (row.parent_job_id !== prior.get(row.id) && row.parent_job_id !== null && !locked.has(row.parent_job_id) && !actualIds.has(row.parent_job_id)) {
           throw new OperationError('permission_denied', 'Generic graph changed during validation; retry the original control request.');
         }
         locked.add(row.id);
+        highestLocked = Math.max(highestLocked, row.id);
       }
     }
     rows = await discover(engine, ids);

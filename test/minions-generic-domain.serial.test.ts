@@ -241,3 +241,53 @@ test('owner child admission preserves terminal unreviewed history while keeping 
   expect((await queue.completeJob(child.id, 'fixture-lock'))?.status).toBe('completed');
   expect(await engine.executeRaw('SELECT status,submission_authority FROM minion_jobs WHERE id=$1', [parent])).toEqual([{ status: 'completed', submission_authority: null }]);
 });
+
+function observeTransaction(hook: (tx: PGLiteEngine, sql: string, params: unknown[] | undefined) => Promise<void>) {
+  return new Proxy(engine, {
+    get(target, property) {
+      if (property === 'transaction') return async <T>(fn: (tx: PGLiteEngine) => Promise<T>) => engine.transaction(async tx => {
+        const observed = new Proxy(tx, {
+          get(inner, key) {
+            if (key === 'executeRaw') return async (sql: string, params?: unknown[]) => { await hook(tx as PGLiteEngine, sql, params); return tx.executeRaw(sql, params); };
+            const value = Reflect.get(inner, key, inner); return typeof value === 'function' ? value.bind(inner) : value;
+          },
+        });
+        return fn(observed as PGLiteEngine);
+      });
+      const value = Reflect.get(target, property, target); return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+test('an original idempotent job and a different requested parent are locked as one ordered union', async () => {
+  const original = await queue.add('fixture-original', {}, { idempotency_key: 'fixture-original-key' });
+  const parent = await seed('default', 'application');
+  const before = await graphSnapshot();
+  const locks: number[][] = [];
+  const observed = observeTransaction(async (_tx, sql, params) => {
+    if (sql === 'SELECT id,parent_job_id FROM minion_jobs WHERE id=ANY($1::int[]) ORDER BY id FOR UPDATE') locks.push([...(params![0] as number[])]);
+  });
+  const replay = await new MinionQueue(observed).add('fixture-original', {}, { idempotency_key: 'fixture-original-key', parent_job_id: parent });
+  expect(replay.id).toBe(original.id);
+  expect(replay.coalesced).toBe(true);
+  expect(locks).toEqual([[original.id, parent]]);
+  expect(await graphSnapshot()).toEqual(before);
+});
+
+test('native re-discovery refuses a lower ID before locking it and rolls back all setup-side effects', async () => {
+  const lower = await seed('default', 'application');
+  const parent = await seed('default', 'application');
+  const child = await seed('default', 'application', parent);
+  const before = await graphSnapshot();
+  const locks: number[][] = []; let injected = false;
+  const observed = observeTransaction(async (tx, sql, params) => {
+    if (sql === 'SELECT id,parent_job_id FROM minion_jobs WHERE id=ANY($1::int[]) ORDER BY id FOR UPDATE') {
+      locks.push([...(params![0] as number[])]);
+      if (!injected) { injected = true; await tx.executeRaw('UPDATE minion_jobs SET parent_job_id=$1 WHERE id=$2', [parent, lower]); }
+    }
+  });
+  await expect(new MinionQueue(observed).completeJob(child, 'fixture-lock')).rejects.toThrow('below held lock order');
+  expect(injected).toBe(true);
+  expect(locks).toEqual([[parent, child]]);
+  expect(await graphSnapshot()).toEqual(before);
+});
