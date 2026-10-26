@@ -459,8 +459,8 @@ test.each(['list', 'get'] as const)('attachment %s refuses lookup-to-authority c
     },
   });
   const protectedRead = new MinionQueue(observed);
-  if (mode === 'list') expect(await protectedRead.listAttachments(job.id)).toEqual([]);
-  else expect(await protectedRead.getAttachment(job.id, 'ordinary.txt')).toBeNull();
+  const read = mode === 'list' ? protectedRead.listAttachments(job.id) : protectedRead.getAttachment(job.id, 'ordinary.txt');
+  await expect(read).rejects.toMatchObject({ code: 'permission_denied' });
   expect(changed).toBe(true);
   expect(await engine.executeRaw('SELECT submission_authority FROM minion_jobs WHERE id=$1', [job.id])).toEqual([{ submission_authority: replacement }]);
 });
@@ -594,4 +594,47 @@ test.each(['oauth_client', 'legacy_token'] as const)('remote generic replay refu
     await engine.executeRaw("UPDATE sources SET local_path=$1 WHERE id='default'", [prior.local_path]);
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+
+const unlockedQueueRaces: Array<{ name: string; refused: false | null; run: (q: MinionQueue, id: number) => Promise<unknown> }> = [
+  { name: 'progress', refused: false, run: (q, id) => q.updateProgress(id, 'fixture-lock', { done: 1 }) },
+  { name: 'tokens', refused: false, run: (q, id) => q.updateTokens(id, 'fixture-lock', { input: 4, output: 2 }) },
+  { name: 'renewal', refused: false, run: (q, id) => q.renewLock(id, 'fixture-lock', 120_000) },
+  { name: 'lease release', refused: null, run: (q, id) => q.releaseLeaseFullJob(id, 'fixture-lock', 'fixture retry', 1000) },
+  { name: 'pause', refused: null, run: (q, id) => q.pauseJob(id) },
+];
+for (const action of unlockedQueueRaces) {
+  test(`unlocked ${action.name} refuses a different generic queue after its original lookup`, async () => {
+    const id = await seed('default', 'application');
+    const before = await snapshot(id);
+    let changed = false;
+    const observed = new Proxy(engine, {
+      get(target, property) {
+        if (property === 'executeRaw' || property === 'executeRawDirect') return async (sql: string, params?: unknown[], opts?: { signal?: AbortSignal }) => {
+          if (!changed && sql.includes('UPDATE minion_jobs SET')) {
+            changed = true;
+            await engine.executeRaw("UPDATE minion_jobs SET queue='fixture-other-generic' WHERE id=$1", [id]);
+          }
+          return property === 'executeRawDirect' ? engine.executeRawDirect(sql, params, opts) : engine.executeRaw(sql, params, opts);
+        };
+        const value = Reflect.get(target, property, target); return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    expect(await action.run(new MinionQueue(observed), id)).toBe(action.refused);
+    expect(changed).toBe(true);
+    const expected = structuredClone(before);
+    expected[0].row.queue = 'fixture-other-generic';
+    expect(await snapshot(id)).toEqual(expected);
+  });
+}
+
+test('attachment reads preserve genuinely missing files and jobs as empty', async () => {
+  const job = await queue.add('fixture-no-attachment', {});
+  const before = await graphSnapshot();
+  expect(await queue.listAttachments(job.id)).toEqual([]);
+  expect(await queue.getAttachment(job.id, 'missing.txt')).toBeNull();
+  expect(await queue.listAttachments(2_000_000_000)).toEqual([]);
+  expect(await queue.getAttachment(2_000_000_000, 'missing.txt')).toBeNull();
+  expect(await graphSnapshot()).toEqual(before);
 });
