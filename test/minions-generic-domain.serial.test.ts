@@ -23,7 +23,7 @@ async function seed(queueName: string, kind: string): Promise<number> {
   return row.id;
 }
 async function snapshot(id: number) {
-  return engine.executeRaw('SELECT to_jsonb(m) AS row FROM minion_jobs m WHERE id=$1', [id]);
+  return engine.executeRaw<{ row: Record<string, unknown> }>('SELECT to_jsonb(m) AS row FROM minion_jobs m WHERE id=$1', [id]);
 }
 const transitions = [
   { name: 'progress', apply: (id: number) => queue.updateProgress(id, 'fixture-lock', { done: 1 }), refused: false },
@@ -64,7 +64,7 @@ test('correct worker tokens cannot mutate private rows through generic leaf tran
     const id = await seed(queueName, kind);
     const before = await snapshot(id);
     for (const transition of transitions) {
-      expect(await transition.apply(id)).toBe(transition.refused);
+      await expect(transition.apply(id)).rejects.toMatchObject({ code: 'permission_denied' });
       expect(await snapshot(id)).toEqual(before);
     }
   }
@@ -106,4 +106,31 @@ test.each(['autopilot_extraction', 'application'])('malformed JSONB scalar %s au
     await expect(transition.apply(id)).rejects.toMatchObject({ code: 'permission_denied' });
     expect(await snapshot(id)).toEqual(before);
   }
+});
+
+test.each(['authority', 'queue'])('the leaf UPDATE rechecks original %s after lookup without overwriting the intervening edit', async field => {
+  const id = await seed('default', 'application');
+  const before = await snapshot(id);
+  const replacement = { version: 1, kind: 'application', fixtureGeneration: 2 };
+  let injected = false;
+  const interposed = new Proxy(engine, {
+    get(target, property) {
+      if (property === 'executeRaw') return async (sql: string, params?: unknown[]) => {
+        if (!injected && sql.includes('UPDATE minion_jobs SET progress')) {
+          injected = true;
+          if (field === 'authority') await engine.executeRaw('UPDATE minion_jobs SET submission_authority=$1::jsonb WHERE id=$2', [replacement, id]);
+          else await engine.executeRaw('UPDATE minion_jobs SET queue=$1 WHERE id=$2', ['autopilot-service-v1', id]);
+        }
+        return engine.executeRaw(sql, params);
+      };
+      const value = Reflect.get(target, property, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  expect(await new MinionQueue(interposed).updateProgress(id, 'fixture-lock', { done: 1 })).toBe(false);
+  expect(injected).toBe(true);
+  const expected = structuredClone(before);
+  if (field === 'authority') expected[0].row.submission_authority = replacement;
+  else expected[0].row.queue = 'autopilot-service-v1';
+  expect(await snapshot(id)).toEqual(expected);
 });

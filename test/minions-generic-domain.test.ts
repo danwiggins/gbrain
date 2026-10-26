@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { assertGenericJobDomain, genericJobDomainSql } from '../src/core/minions/generic-domain.ts';
+import { MinionQueue } from '../src/core/minions/queue.ts';
+import type { BrainEngine } from '../src/core/engine.ts';
 import { parseSubmissionAuthority } from '../src/core/minions/submission-authority.ts';
 
 describe('generic queue domain is separate from execution authority', () => {
@@ -32,4 +34,26 @@ describe('generic queue domain is separate from execution authority', () => {
       expect(() => genericJobDomainSql(alias)).toThrow();
     }
   });
+});
+
+test('renewal validates and CASes the original object on the direct route with the original abort signal', async () => {
+  const controller = new AbortController();
+  const original = { version: 1, kind: 'application', retainedMetadata: 'original' };
+  const direct: Array<{ sql: string; params: unknown[] | undefined; signal: AbortSignal | undefined }> = [];
+  const engine = {
+    executeRaw: async () => { throw new Error('Renewal must not enter the pooled route'); },
+    executeRawDirect: async (sql: string, params?: unknown[], opts?: { signal?: AbortSignal }) => {
+      direct.push({ sql, params, signal: opts?.signal });
+      if (sql.startsWith('SELECT queue, submission_authority, jsonb_typeof(submission_authority) AS authority_type')) {
+        return [{ queue: 'default', authority_type: 'object', submission_authority: original }];
+      }
+      if (sql.startsWith('UPDATE minion_jobs SET lock_until')) return [{ id: 7 }];
+      throw new Error('Unexpected renewal SQL');
+    },
+  } as unknown as BrainEngine;
+  expect(await new MinionQueue(engine).renewLock(7, 'original-token', 1000, { signal: controller.signal })).toBe(true);
+  expect(direct).toHaveLength(2);
+  expect(direct.every(call => call.signal === controller.signal)).toBe(true);
+  expect(direct[1].params).toEqual([1000, 7, 'original-token', original]);
+  expect(direct[1].sql).toContain('submission_authority = $4::jsonb');
 });

@@ -39,7 +39,7 @@ function makeEngine(counter: { reconnects: number }): BrainEngine {
     executeRaw: async (sql: string) => {
       // These reconnect fixtures contain no unresolved legacy work. Keep the
       // real startup authority check, and reject unrelated unexpected queries.
-      if (sql.includes('SELECT id, submission_authority FROM minion_jobs') &&
+      if (sql.includes('SELECT id, submission_authority, jsonb_typeof(submission_authority) AS authority_type FROM minion_jobs') &&
           sql.includes('submission_authority IS DISTINCT FROM')) return [];
       throw new Error('Unexpected SQL in worker reconnect fixture');
     },

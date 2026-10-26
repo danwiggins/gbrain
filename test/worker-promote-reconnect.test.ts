@@ -8,7 +8,7 @@ function makeEngineWithReconnect(counter: { calls: number }, events: string[]): 
     executeRaw: async (sql: string) => {
       // Startup sees no unresolved legacy work; promotion recovery below is
       // still exercised by the scripted queue error, before the next claim.
-      if (sql.includes('SELECT id, submission_authority FROM minion_jobs') &&
+      if (sql.includes('SELECT id, submission_authority, jsonb_typeof(submission_authority) AS authority_type FROM minion_jobs') &&
           sql.includes('submission_authority IS DISTINCT FROM')) return [];
       throw new Error('Unexpected SQL in worker promotion fixture');
     },

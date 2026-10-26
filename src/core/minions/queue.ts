@@ -188,6 +188,24 @@ export class MinionQueue {
     this.maxAttachmentBytes = opts.maxAttachmentBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES;
   }
 
+  /** Validate the stored object, then CAS these ORIGINAL bytes at mutation.
+   * No authority normalization or implicit legacy review is persisted. Renewal
+   * keeps both statements on the direct session route with the caller signal. */
+  private async genericMutationAuthority(id: number, direct = false, opts?: { signal?: AbortSignal }): Promise<Record<string, unknown> | null> {
+    const sql = `SELECT queue, submission_authority, jsonb_typeof(submission_authority) AS authority_type
+      FROM minion_jobs WHERE id = $1`;
+    const rows = direct
+      ? await this.engine.executeRawDirect<{ queue: string; submission_authority: unknown; authority_type: string | null }>(sql, [id], opts)
+      : await this.engine.executeRaw<{ queue: string; submission_authority: unknown; authority_type: string | null }>(sql, [id]);
+    const row = rows[0];
+    if (!row) return null;
+    if (row.authority_type !== 'object') throw new OperationError('permission_denied', 'Malformed generic job authority requires explicit local review.');
+    assertGenericJobDomain(row);
+    if (!parseSubmissionAuthority(row.submission_authority)) throw new OperationError('permission_denied', 'Unsupported generic job authority requires explicit local review.');
+    const original = typeof row.submission_authority === 'string' ? JSON.parse(row.submission_authority) : row.submission_authority;
+    return structuredClone(original) as Record<string, unknown>;
+  }
+
   /** Verify minion_jobs table exists (migration v5+). Call before first operation. */
   async ensureSchema(): Promise<void> {
     const ver = await this.engine.getConfig('version');
@@ -1989,6 +2007,8 @@ export class MinionQueue {
     errorText: string,
     backoffMs: number,
   ): Promise<MinionJob | null> {
+    const authority = await this.genericMutationAuthority(id);
+    if (!authority) return null;
     const rows = await this.engine.executeRaw<Record<string, unknown>>(
       `UPDATE minion_jobs SET
         status = 'delayed',
@@ -1999,8 +2019,9 @@ export class MinionQueue {
         lock_token = NULL, lock_until = NULL, updated_at = now()
        WHERE id = $3 AND status = 'active' AND lock_token = $4
          AND ${genericJobDomainSql()}
+         AND submission_authority = $5::jsonb
        RETURNING *`,
-      [errorText, backoffMs, id, lockToken],
+      [errorText, backoffMs, id, lockToken, authority],
     );
     if (rows.length === 0) return null;
     return rowToMinionJob(rows[0]);
@@ -2008,12 +2029,15 @@ export class MinionQueue {
 
   /** Update job progress (token-fenced). */
   async updateProgress(id: number, lockToken: string, progress: unknown): Promise<boolean> {
+    const authority = await this.genericMutationAuthority(id);
+    if (!authority) return false;
     const rows = await this.engine.executeRaw<Record<string, unknown>>(
       `UPDATE minion_jobs SET progress = $1::jsonb, updated_at = now()
        WHERE id = $2 AND status = 'active' AND lock_token = $3
          AND ${genericJobDomainSql()}
+         AND submission_authority = $4::jsonb
        RETURNING id`,
-      [progress, id, lockToken]
+      [progress, id, lockToken, authority]
     );
     return rows.length > 0;
   }
@@ -2039,12 +2063,15 @@ export class MinionQueue {
     // Direct (session-mode) pool — see claim(). The heartbeat that keeps a job
     // alive for minutes cannot run on the transaction pooler without periodic
     // CONNECTION_ENDED drops that look like lock-expiry and orphan the job.
+    const authority = await this.genericMutationAuthority(id, true, opts);
+    if (!authority) return false;
     const rows = await this.engine.executeRawDirect<Record<string, unknown>>(
       `UPDATE minion_jobs SET lock_until = now() + ($1::double precision * interval '1 millisecond'), updated_at = now()
        WHERE id = $2 AND lock_token = $3 AND status = 'active'
          AND ${genericJobDomainSql()}
+         AND submission_authority = $4::jsonb
        RETURNING id`,
-      [lockDurationMs, id, lockToken],
+      [lockDurationMs, id, lockToken, authority],
       opts
     );
     return rows.length > 0;
@@ -2229,13 +2256,16 @@ export class MinionQueue {
   /** Pause a waiting or active job. For active jobs, clears the lock so the worker's
    *  AbortController fires and the handler stops gracefully. */
   async pauseJob(id: number): Promise<MinionJob | null> {
+    const authority = await this.genericMutationAuthority(id);
+    if (!authority) return null;
     const rows = await this.engine.executeRaw<Record<string, unknown>>(
       `UPDATE minion_jobs SET status = 'paused',
         lock_token = NULL, lock_until = NULL, updated_at = now()
        WHERE id = $1 AND status IN ('waiting', 'active', 'delayed')
          AND ${genericJobDomainSql()}
+         AND submission_authority = $2::jsonb
        RETURNING *`,
-      [id]
+      [id, authority]
     );
     return rows.length > 0 ? rowToMinionJob(rows[0]) : null;
   }
@@ -2296,6 +2326,8 @@ export class MinionQueue {
 
   /** Update token counts for a job. Accumulates (adds to existing). Token-fenced. */
   async updateTokens(id: number, lockToken: string, tokens: TokenUpdate): Promise<boolean> {
+    const authority = await this.genericMutationAuthority(id);
+    if (!authority) return false;
     const rows = await this.engine.executeRaw<Record<string, unknown>>(
       `UPDATE minion_jobs SET
         tokens_input = tokens_input + $1,
@@ -2304,8 +2336,9 @@ export class MinionQueue {
         updated_at = now()
        WHERE id = $4 AND status = 'active' AND lock_token = $5
          AND ${genericJobDomainSql()}
+         AND submission_authority = $6::jsonb
        RETURNING id`,
-      [tokens.input ?? 0, tokens.output ?? 0, tokens.cache_read ?? 0, id, lockToken]
+      [tokens.input ?? 0, tokens.output ?? 0, tokens.cache_read ?? 0, id, lockToken, authority]
     );
     return rows.length > 0;
   }
