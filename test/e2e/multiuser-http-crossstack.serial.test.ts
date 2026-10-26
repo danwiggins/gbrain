@@ -1,4 +1,4 @@
-﻿/** Real Python wrapper -> verified synthetic TLS -> native OAuth/MCP -> PGLite. */
+/** Real Python wrapper -> verified synthetic TLS -> native OAuth/MCP -> PGLite. */
 import { test, expect } from 'bun:test';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -11,6 +11,13 @@ import { keylessBrainEnv } from '../helpers/provider-env.ts';
 
 const PORT = 19872;
 const BOOTSTRAP = 'synthetic-crossstack-admin-only-0123456789abcdef';
+
+async function stopServer(server: ChildProcess): Promise<void> {
+  if (server.exitCode !== null || server.signalCode !== null) return;
+  const stopped = once(server, 'exit');
+  server.kill('SIGTERM');
+  await Promise.race([stopped, Bun.sleep(10_000).then(() => { server.kill('SIGKILL'); return stopped; })]);
+}
 
 test('actual Python conditional writer, OAuth transport, TLS and native durable receipts', async () => {
   if (!existsSync('/wrapper/ops/qualification/native_http_client.py')) {
@@ -68,7 +75,7 @@ test('actual Python conditional writer, OAuth transport, TLS and native durable 
     expect(result.actual_conditional_writer).toBe(true);
     expect(result.lost_ack_same_key_recovery).toBe(true);
     expect(result.revoked_identity_denied).toBe(true);
-    const stopped = once(server, 'exit'); server.kill('SIGTERM'); await stopped; server = undefined;
+    await stopServer(server); server = undefined;
     const config = JSON.parse(readFileSync(join(home, '.gbrain', 'config.json'), 'utf8'));
     const engine = new PGLiteEngine();
     await engine.connect(config);
@@ -87,7 +94,7 @@ test('actual Python conditional writer, OAuth transport, TLS and native durable 
         storage: 'PGLite and POSIX SQLite/cache on memory-backed namespace tmp; no power-loss claim' }));
     } finally { await engine.disconnect(); }
   } finally {
-    if (server) { const stopped = once(server, 'exit'); server.kill('SIGTERM'); await stopped; }
+    if (server) await stopServer(server);
     rmSync(home, { recursive: true, force: true });
   }
 }, 300_000);

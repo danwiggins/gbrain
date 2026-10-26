@@ -25,6 +25,13 @@ function decoded(result: any): any {
   return JSON.parse(result.content[0].text);
 }
 
+async function stopServer(server: ChildProcess): Promise<void> {
+  if (server.exitCode !== null || server.signalCode !== null) return;
+  const stopped = once(server, 'exit');
+  server.kill('SIGTERM');
+  await Promise.race([stopped, Bun.sleep(10_000).then(() => { server.kill('SIGKILL'); return stopped; })]);
+}
+
 test('native client_credentials HTTP contract, authorization, attribution and revocation', async () => {
   const home = mkdtempSync(join(tmpdir(), 'gbrain-native-http-qualification-'));
   const env = keylessBrainEnv(process.env, home, {
@@ -227,7 +234,7 @@ test('native client_credentials HTTP contract, authorization, attribution and re
     expect(revokedMint.status).toBe(401);
     expect(Date.now() - revokedAt).toBeLessThan(60_000);
     expect(decoded(await call(b, 'get_write_request', { request_id: update.request_id })).state).toBe('committed');
-    const stopped = once(server, 'exit'); server.kill('SIGTERM'); await stopped; server = undefined;
+    await stopServer(server); server = undefined;
     const config = JSON.parse(readFileSync(join(home, '.gbrain', 'config.json'), 'utf8'));
     const engine = new PGLiteEngine();
     await engine.connect(config);
@@ -240,7 +247,7 @@ test('native client_credentials HTTP contract, authorization, attribution and re
       console.log('HTTP_QUALIFICATION', JSON.stringify({ admin_scope_operations_denied: adminOps.map(op => op.name).sort(), read_token_write_operations_denied: writeOps.map(op => op.name).sort(), local_only_operations_denied: localOnlyOps.map(op => op.name).sort(), native_oauth: true, helper_injection: false, retained_receipts_after_revocation: rows.length, production_gates_passed: [] }));
     } finally { await engine.disconnect(); }
   } finally {
-    if (server) { const stopped = once(server, 'exit'); server.kill('SIGTERM'); await stopped; }
+    if (server) await stopServer(server);
     rmSync(home, { recursive: true, force: true });
   }
 }, 300_000);

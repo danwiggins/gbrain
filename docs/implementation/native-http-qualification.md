@@ -1,0 +1,115 @@
+﻿# Native HTTP and actual wrapper qualification
+
+These synthetic tests execute the native CLI, native client registration, actual
+`serve --http`, `/token` client-credentials grant and authenticated `/mcp` calls.
+They do not inject `AuthInfo` or replace the engine with a protocol fixture.
+
+The runtime base for the first receipts was
+`26713f9c3e752499d58c1d72492f514ae0af57aa`, descended from the approved
+`d13aa742fd68b71bfd6c98be3dda5813791f1d6c` pin. No upstream integration was
+performed. Later runtime or package changes require the same tests again.
+
+## Executed receipts
+
+| Scope | Engine source commit | Wrapper source commit | Evidence run | Result |
+| --- | --- | --- | --- | --- |
+| Native HTTP authorization and retained audit | `d02c34f2426f1913395740ce73890a955d6b459a` | launcher only | `candidate-_m34n9y9` | 1 passed, 548 assertions, 17.63 s |
+| Actual Python transport and writer | `70a2bd59d7f7e1df72b9654b51625dd0f6c7f85b` | `6294257d52e2e28cc8289957b27c214df6f7a513` | `candidate-hwjwdewg` | 1 passed, 11 Bun assertions plus Python assertions, 11.71 s |
+
+Evidence directories are under
+`/home/floridastyle/gbrain-candidate-qualification/runs/`. Each contains the
+executed command, exact raw-blob source manifest, archive and private Bun hashes,
+full output and exit code. Cross-stack runs additionally retain the wrapper
+archive hash and wrapper source manifest. Failed exploratory runs remain
+historical receipts; they are not successful qualifications.
+
+## Native authorization coverage
+
+`test/e2e/multiuser-http-qualification.serial.test.ts` registers two distinct
+content principals, a separate synthetic operator and a separate four-operation
+service principal through native CLI commands before service startup. It then
+mints every token over the real `/token` endpoint.
+
+The exact operation registry generates the negative matrix. The first receipt
+covered all 24 non-local admin operations for a read/write token, all 28 non-local
+write operations for a read token, and all 14 local-only operations over HTTP.
+The output retains the actual operation names. Positive controls include native
+`get_stats` for the operator and `whoami` for the read token. This is HTTP
+authorization evidence, rather than a source-code or helper-dispatch assertion.
+
+The test also covers admin/API-key/grant/TTL endpoint denial, disabled `/ingest`
+and `/webhooks/github`, default-source writes versus neighboring-source
+federated reads, create and conditional overwrite by distinct authenticated
+principals, stale CAS, immutable intent reuse, the same request UUID in different
+principal namespaces, exact replay, malformed force values and forced writes
+from all three scopes, foreign receipt denial and retained version history.
+Revocation uses a separate synthetic admin login. Previously minted bearer
+requests and new token issuance fail with HTTP 401 within 60 seconds. After
+shutdown, a read-only native database inspection proves retained principal,
+source, operation, target and revision attribution for three committed requests.
+
+## Actual Python/native integration
+
+`test/e2e/multiuser-http-crossstack.serial.test.ts` requires the read-only
+`/wrapper` mount supplied by the launcher. Absence fails the test; it is never a
+skip. The wrapper fixture is
+`ops/qualification/native_http_client.py` in the wrapper repository.
+
+The Python fixture starts a transparent synthetic TLS frontend using an ephemeral
+localhost certificate and calls the real `OAuthMcpTransport`. CA, hostname and
+certificate-pin verification stay enabled. A wrong pin fails before any HTTP
+request or OAuth credential reaches the frontend. The frontend forwards native
+requests and responses without synthesizing OAuth tokens, MCP payloads or
+persistence receipts.
+
+Two service principals have the exact native grant
+`whoami,put_page,get_write_request,list_write_requests`, read/write scopes,
+`source_id=default`, `federated_read=[default]` and an explicitly approved
+source-only null prefix fence. An unrestricted native client returns
+`allowed_operations=null`, which this wrapper deliberately rejects; operators
+must apply the explicit service grant with native `auth rescope-client
+--allowed-operations`.
+
+The fixture creates an actual `AtlasControlPlane`, schema-managed SQLite store,
+private POSIX `IntentCache` and conditional writer. It exercises create, another
+principal's conditional overwrite, stale conflict, receipt ownership, immutable
+local intent, replay and status. A connection is dropped only after the actual
+native server has returned the committed mutation. The writer reports unknown,
+then resumes the same UUID and immutable input to the original revision.
+Revocation blocks that service while the second identity remains usable. A final
+native read-only audit proves all three receipts and overwritten page history
+remain after revocation.
+
+## Repeat
+
+Read the wrapper repository's `ops/qualification/README.md`. Export both selected
+committed repositories with `stage_engine_source.py --committed`; that exports
+raw Git blobs rather than newline-transformed Windows checkout bytes. Run only
+through the mandatory private Bun 1.3.14/bubblewrap launcher:
+
+```powershell
+wsl -d Ubuntu -- python3 /mnt/c/Users/Dan/org-brain-multiuser-impl/ops/qualification/engine_sandbox.py --source /mnt/c/Users/Dan/gbrain-http-qualification --archive /mnt/c/Users/Dan/scratchpad/gbrain-http-qualification.tar --wrapper-archive /mnt/c/Users/Dan/scratchpad/org-brain-crossstack.tar -- /toolchain/bun test test/e2e/multiuser-http-qualification.serial.test.ts test/e2e/multiuser-http-crossstack.serial.test.ts
+```
+
+Dependency preparation and the isolation probe are separate commands; do not
+mount wrapper source during either. Normal execution has loopback only, private
+home/environment/process namespaces, read-only dependencies and no production
+paths or credentials. Do not substitute direct engine execution when isolation
+fails.
+
+## Limits
+
+These are PGLite HTTP and actual wrapper protocol tests. The native database,
+SQLite WAL and cache are under the namespace's memory-backed `/tmp`; fsync calls
+and replay logic are exercised but power-loss durability is not established.
+These receipts do not qualify PostgreSQL, transaction-pooler behavior, RLS,
+production TLS/DNS/firewalls, service UID separation, backup restoration,
+revocation overlays, deployment activation or a soak. Production gates remain
+empty. The synthetic approval's brain fingerprint is a fixture input; the native
+protocol does not independently attest that deployment fingerprint.
+
+No git-backed source is configured in these tests. Retained database
+principal/request/source/revision attribution is verified. Git commit actor
+trailers and commit-to-request linkage are not established, and are not an
+additional rollout gate invented by this harness. No providers, production APIs,
+VPS commands, production manifests or frozen specifications are used or changed.
