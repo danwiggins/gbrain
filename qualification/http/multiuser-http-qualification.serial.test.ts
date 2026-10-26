@@ -11,6 +11,8 @@ import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { PostgresEngine } from '../../src/core/postgres-engine.ts';
 import { keylessBrainEnv } from '../../test/helpers/provider-env.ts';
 
+import { qualificationRuntime as runtime } from './native-runtime.ts';
+
 const BASE = 'http://127.0.0.1:19871';
 const BOOTSTRAP = 'synthetic-qualification-admin-only-0123456789abcdef';
 const BACKEND = process.env.GBRAIN_TEST_HTTP_BACKEND ?? 'pglite';
@@ -55,7 +57,7 @@ test('native client_credentials HTTP contract, authorization, attribution and re
   let logs = '';
   const clients: { id: string; secret: string }[] = [];
   const cli = (args: string[]) => {
-    const child = spawnSync(process.execPath, ['--no-env-file', 'run', 'src/cli.ts', ...args], {
+    const child = spawnSync(runtime.executable, [...runtime.prefix, ...args], {
       cwd: process.cwd(), env, encoding: 'utf8', timeout: 90_000,
     });
     if (child.status !== 0) throw new Error(`Native CLI ${args[0]} failed: ${child.stderr.slice(-1800)}`);
@@ -105,7 +107,7 @@ test('native client_credentials HTTP contract, authorization, attribution and re
       cli(['auth', 'rescope-client', id, '--surface', 'full', ...(name === 'service-fixture'
         ? ['--allowed-operations', 'whoami,put_page,get_write_request,list_write_requests'] : [])]);
     }
-    server = spawn(process.execPath, ['--no-env-file', 'run', 'src/cli.ts', 'serve', '--http',
+    server = spawn(runtime.executable, [...runtime.prefix, 'serve', '--http',
       '--bind', '127.0.0.1', '--port', '19871', '--public-url', BASE, '--surface', 'full'],
       { cwd: process.cwd(), env, stdio: ['ignore', 'pipe', 'pipe'] });
     server.stderr?.on('data', chunk => { logs = (logs + chunk.toString()).slice(-8000); });
@@ -264,7 +266,7 @@ test('native client_credentials HTTP contract, authorization, attribution and re
       expect(rows.find(row => row.request_id === create.request_id && row.principal_id === clients[0].id)).toMatchObject({ principal_kind: 'oauth_client', principal_id: clients[0].id, state: 'committed', source_id: 'default', operation: 'put_page', slug: create.slug, revision: first.revision });
       expect(rows.find(row => row.request_id === update.request_id)).toMatchObject({ principal_kind: 'oauth_client', principal_id: clients[1].id, state: 'committed', source_id: 'default', operation: 'put_page', slug: create.slug, revision: second.revision });
       expect((await engine.getPage(create.slug, { sourceId: 'default' }))!.compiled_truth).toBe('Second shared body');
-      console.log('HTTP_QUALIFICATION', JSON.stringify({ admin_scope_operations_denied: adminOps.map(op => op.name).sort(), read_token_write_operations_denied: writeOps.map(op => op.name).sort(), local_only_operations_denied: localOnlyOps.map(op => op.name).sort(), backend: BACKEND, native_oauth: true, helper_injection: false, retained_receipts_after_revocation: rows.length, production_gates_passed: [] }));
+      console.log('HTTP_QUALIFICATION', JSON.stringify({ admin_scope_operations_denied: adminOps.map(op => op.name).sort(), read_token_write_operations_denied: writeOps.map(op => op.name).sort(), local_only_operations_denied: localOnlyOps.map(op => op.name).sort(), backend: BACKEND, runtime, native_oauth: true, helper_injection: false, retained_receipts_after_revocation: rows.length, production_gates_passed: [] }));
     } finally { await engine.disconnect(); }
   } finally {
     if (server) await stopServer(server);

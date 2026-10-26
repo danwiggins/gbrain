@@ -9,6 +9,8 @@ import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { VERSION } from '../../src/version.ts';
 import { keylessBrainEnv } from '../../test/helpers/provider-env.ts';
 
+import { qualificationRuntime as runtime } from './native-runtime.ts';
+
 const PORT = 19872;
 const BOOTSTRAP = 'synthetic-crossstack-admin-only-0123456789abcdef';
 
@@ -33,7 +35,7 @@ test('actual Python conditional writer, OAuth transport, TLS and native durable 
   let server: ChildProcess | undefined;
   let log = '';
   const cli = (args: string[]) => {
-    const child = spawnSync(process.execPath, ['--no-env-file', 'run', 'src/cli.ts', ...args], {
+    const child = spawnSync(runtime.executable, [...runtime.prefix, ...args], {
       cwd: process.cwd(), env, encoding: 'utf8', timeout: 90_000,
     });
     if (child.status !== 0) throw new Error(`Native CLI ${args[0]} failed: ${child.stderr.slice(-2000)}`);
@@ -55,7 +57,7 @@ test('actual Python conditional writer, OAuth transport, TLS and native durable 
       cli(['auth', 'rescope-client', id, '--surface', 'full', '--allowed-operations',
         'whoami,put_page,get_write_request,list_write_requests']);
     }
-    server = spawn(process.execPath, ['--no-env-file', 'run', 'src/cli.ts', 'serve', '--http',
+    server = spawn(runtime.executable, [...runtime.prefix, 'serve', '--http',
       '--bind', '127.0.0.1', '--port', String(PORT), '--public-url', `http://127.0.0.1:${PORT}`, '--surface', 'full'],
       { cwd: process.cwd(), env, stdio: ['ignore', 'pipe', 'pipe'] });
     server.stderr?.on('data', data => { log = (log + data.toString()).slice(-5000); });
@@ -92,7 +94,7 @@ test('actual Python conditional writer, OAuth transport, TLS and native durable 
       }
       expect((await engine.getPage('crossstack/shared', { sourceId: 'default' }))!.compiled_truth).toBe('Second body from distinct actual wrapper writer');
       expect((await engine.getVersions('crossstack/shared', { sourceId: 'default' })).some(version => version.compiled_truth === 'First body from actual wrapper writer')).toBe(true);
-      console.log('CROSSSTACK_QUALIFICATION', JSON.stringify({ ...result, receipts_retained_after_revocation: rows.length,
+      console.log('CROSSSTACK_QUALIFICATION', JSON.stringify({ ...result, runtime, receipts_retained_after_revocation: rows.length,
         storage: 'PGLite and POSIX SQLite/cache on memory-backed namespace tmp; no power-loss claim' }));
     } finally { await engine.disconnect(); }
   } finally {
