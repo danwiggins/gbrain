@@ -9,7 +9,50 @@ The runtime base for the first receipts was
 `d13aa742fd68b71bfd6c98be3dda5813791f1d6c` pin. No upstream integration was
 performed. Later runtime or package changes require the same tests again.
 
-## Executed receipts
+## Composed artifact qualification
+
+The completed HTTP matrix used the same retained Linux executable in every
+backend. Runtime source commit:
+`1fb8b5f3e260dceed4387768a02a08d075b21324`; source tree:
+`33453b5cbb42d062024e4663c760c6da162df470`; raw source archive SHA-256:
+`a7226e4ceb41054fc13058d37092f004855757f9f9ac3228fff4bedfaa31210e`.
+Package/runtime version is `0.51.0.9001`. Executable SHA-256:
+`44d4024333ce4dfde933a83e107a1a28de53d0071692f5dc2c9cd750e3d1a669`.
+
+| Backend and scope | Evidence run | Result |
+| --- | --- | --- |
+| PGLite native HTTP plus actual Python/TLS conditional writer | `candidate-am8mux8l` | 2 passed, 563 Bun assertions plus Python assertions, 38.69 s |
+| Native HTTP on real PostgreSQL | `orgbrain-qual-30fec6985885` | 1 passed, 552 assertions, 14.12 s |
+| Native HTTP through transaction-mode PgBouncer | `orgbrain-qual-3a43d1bbc146` | 1 passed, 552 assertions, 14.26 s |
+
+Every test executed; no skip or helper-injected authentication was used. Native
+activation, native client registration and native HTTP service startup used
+`/work/bin/gbrain`. The runtime output independently hashed the loaded executable.
+All three backends exercised the generated 24 admin / 28 write / 14 local-only
+negative operation matrices, separate positive controls, scalar write versus
+federated read grants, CAS, exact replay, forced/malformed-force denial, settings
+and alternate-ingress denial, revocation and retained actor/request/source/revision
+history. The Python transport, canonical SQLite store and private POSIX cache
+were qualified against PGLite; Python-over-PostgreSQL is not claimed.
+
+The PGLite build used private Bun 1.3.14, executable toolchain SHA-256
+`9fd36f87e4b90b07632b987a2e4ec81ca15a62c81bf983190cea6d715be2ad74`,
+and canonical `bun run build` within the mandatory bubblewrap launcher. The
+retained executable was copied once to a digest-named qualification directory.
+The Docker runner's `--qualified-binary` input validated the adjacent build
+manifest against source commit, tree, raw archive and binary digests before
+creating any resources, then mounted those exact bytes read-only. No rebuild
+occurred in either final PostgreSQL run.
+
+Docker evidence is under
+`C:/Users/Dan/scratchpad/engine-postgres-qualification/`. Both final invocation
+records contain `network_internal=true`, `host_ports=[]`, `storage=memory`,
+`cleanup_errors=[]`, `final_exit_code=0` and `production_gates_passed=[]`.
+The disposable containers, networks and volumes were removed by their owning
+launchers. These are SQL/protocol/process qualifications, not power-loss,
+production restoration, UID separation or cutover approvals.
+
+## Initial executed receipts
 
 | Scope | Engine source commit | Wrapper source commit | Evidence run | Result |
 | --- | --- | --- | --- | --- |
@@ -147,7 +190,9 @@ the actual operator activation; the runtime guard was not relaxed.
 The initial successful receipts above are PGLite HTTP and actual wrapper protocol tests. The native database,
 SQLite WAL and cache are under the namespace's memory-backed `/tmp`; fsync calls
 and replay logic are exercised but power-loss durability is not established.
-These receipts do not qualify PostgreSQL, transaction-pooler behavior, RLS,
+The initial PGLite receipts do not qualify PostgreSQL or transaction-pooler behavior.
+The final composed matrix above adds native HTTP SQL/protocol coverage for those
+backends, while these HTTP tests do not independently qualify RLS,
 production TLS/DNS/firewalls, service UID separation, backup restoration,
 revocation overlays, deployment activation or a soak. Production gates remain
 empty. The synthetic approval's brain fingerprint is a fixture input; the native
