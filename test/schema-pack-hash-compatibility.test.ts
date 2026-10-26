@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { computeManifestSha8, type SchemaPackManifest } from '../src/core/schema-pack/manifest-v1.ts';
+import { computeManifestSha8, parseSchemaPackManifest, type SchemaPackManifest } from '../src/core/schema-pack/manifest-v1.ts';
 import { computeAliasClosureHash } from '../src/core/schema-pack/closure.ts';
 
 function manifest(unicode: boolean): SchemaPackManifest {
@@ -13,7 +13,7 @@ function manifest(unicode: boolean): SchemaPackManifest {
         aliases: [names[1]], extractable: false, expert_routing: false },
       { name: names[1], primitive: 'concept', path_prefixes: [], aliases: [], extractable: false, expert_routing: false },
     ],
-    link_types: [], frontmatter_links: [], takes_kinds: ['fact', 'take', 'bet', 'hunch'], enrichable_types: [],
+    link_types: [], frontmatter_links: [], takes_kinds: ['fact', 'take', 'bet', 'hunch'], enrichable_types: [], filing_rules: [],
   };
 }
 
@@ -37,12 +37,16 @@ function reverseKeys(value: unknown): unknown {
 }
 
 for (const vector of [
-  { label: 'ASCII', unicode: false, manifestHash: 'b2e910cf', closureHash: '1c1bc97adee6a0ef',
+  { label: 'ASCII', unicode: false, manifestHash: '4265a401', closureHash: '1c1bc97adee6a0ef',
     closureJSON: '{"concept-a":["concept-a","concept-b"],"concept-b":["concept-a","concept-b"]}' },
-  { label: 'Unicode', unicode: true, manifestHash: 'b64e001b', closureHash: '8f3eb9a8ac2e7974',
+  { label: 'Unicode', unicode: true, manifestHash: '39f7565e', closureHash: '8f3eb9a8ac2e7974',
     closureJSON: '{"\u03bb":["\u03bb","\u6e2c\u8a66"],"\u6e2c\u8a66":["\u03bb","\u6e2c\u8a66"]}' },
 ]) {
   describe(`${vector.label} schema hash compatibility`, () => {
+    test('fixture includes the complete parsed schema defaults', () => {
+      const input = manifest(vector.unicode);
+      expect(parseSchemaPackManifest(input)).toEqual(input);
+    });
     test('manifest hash retains the Promise API, canonical UTF-8 bytes and first four digest bytes', async () => {
       const input = manifest(vector.unicode);
       const pending = computeManifestSha8(input);
