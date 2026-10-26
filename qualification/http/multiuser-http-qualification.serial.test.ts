@@ -12,6 +12,7 @@ import { PostgresEngine } from '../../src/core/postgres-engine.ts';
 import { keylessBrainEnv } from '../../test/helpers/provider-env.ts';
 
 import { qualificationRuntime as runtime } from './native-runtime.ts';
+import { seedSyntheticOriginOwnedLink, qualifyAuthenticatedHttpLinks, auditRetainedHttpLinks } from './link-cases.ts';
 
 const BASE = 'http://127.0.0.1:19871';
 const BOOTSTRAP = 'synthetic-qualification-admin-only-0123456789abcdef';
@@ -94,6 +95,7 @@ test('native client_credentials HTTP contract, authorization, attribution and re
     const activation = JSON.parse(cli(['sources', 'writer', 'activate', '--confirm-quiesced', '--json']));
     expect(activation.enabled).toBe(true);
     cli(['sources', 'add', 'neighboring']);
+    await seedSyntheticOriginOwnedLink(configured, home);
     for (const name of ['content-a', 'content-b', 'operator-fixture', 'service-fixture']) {
       const output = cli(['auth', 'register-client', `qualification-${name}`,
         '--grant-types', 'client_credentials', '--scopes', name === 'operator-fixture' ? 'admin' : 'read write',
@@ -231,6 +233,7 @@ test('native client_credentials HTTP contract, authorization, attribution and re
       expect(forced.isError).toBe(true);
       expect(decoded(forced).error).toBe('permission_denied');
     }
+    const linkEvidence = await qualifyAuthenticatedHttpLinks(call, a, b);
     const foreign = await call(a, 'get_write_request', { request_id: update.request_id });
     expect(foreign.isError).toBe(true);
     expect(decoded(foreign).error).toBe('not_found');
@@ -266,6 +269,8 @@ test('native client_credentials HTTP contract, authorization, attribution and re
       expect(rows.find(row => row.request_id === create.request_id && row.principal_id === clients[0].id)).toMatchObject({ principal_kind: 'oauth_client', principal_id: clients[0].id, state: 'committed', source_id: 'default', operation: 'put_page', slug: create.slug, revision: first.revision });
       expect(rows.find(row => row.request_id === update.request_id)).toMatchObject({ principal_kind: 'oauth_client', principal_id: clients[1].id, state: 'committed', source_id: 'default', operation: 'put_page', slug: create.slug, revision: second.revision });
       expect((await engine.getPage(create.slug, { sourceId: 'default' }))!.compiled_truth).toBe('Second shared body');
+      await auditRetainedHttpLinks(engine, linkEvidence, clients[0].id, clients[1].id);
+      console.log('HTTP_LINK_QUALIFICATION', JSON.stringify({ native_oauth: true, operator_seed_fixture_only: true, committed_link_receipts: linkEvidence.committed.length, refused_request_ids: linkEvidence.refused_request_ids.length, same_key_replay_after_update_and_removal: true, origin_owned_edge_preserved: true, backend: BACKEND, runtime, production_gates_passed: [] }));
       console.log('HTTP_QUALIFICATION', JSON.stringify({ admin_scope_operations_denied: adminOps.map(op => op.name).sort(), read_token_write_operations_denied: writeOps.map(op => op.name).sort(), local_only_operations_denied: localOnlyOps.map(op => op.name).sort(), backend: BACKEND, runtime, native_oauth: true, helper_injection: false, retained_receipts_after_revocation: rows.length, production_gates_passed: [] }));
     } finally { await engine.disconnect(); }
   } finally {
