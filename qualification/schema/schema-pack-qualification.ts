@@ -40,6 +40,7 @@ export async function qualifySelectedPack(argv: string[]): Promise<void> {
     assert.equal(sha256(selected.fixture), selected.sha256, 'Fixture bytes differ from the selected raw committed pack');
     assert.equal(runtime.kind, 'compiled', 'The retained compiled /work/bin/gbrain artifact must be explicitly selected');
     const raw = loadPackFromFile(selected.fixture);
+    assert(/^[a-z0-9][a-z0-9-]*$/.test(raw.name) && selected.fixture.endsWith(`/${raw.name}/pack.yaml`), 'Fixture pack name must match its contained wrapper directory');
     assert.equal(raw.page_types.length, selected.declaredCount, 'Declared type coverage changed');
     assert(raw.link_types.length > 0, 'Selected fixture must declare a link vocabulary to qualify');
     assert.equal(new Set(raw.page_types.map(type => type.name)).size, raw.page_types.length);
@@ -120,6 +121,7 @@ export async function qualifySelectedPack(argv: string[]): Promise<void> {
     }
     phase = 'cross-cofounder original-revision update, semantic tag and durable declared-vocabulary link';
     const verbs = raw.link_types.map(type => type.name);
+    assert(cases.length >= verbs.length, 'Coverage rows cannot cover every declared link verb');
     for (const [index, item] of cases.entries()) {
       const updater = clients[(item.owner + 1) % clients.length];
       const tagger = clients[(item.owner + 2) % clients.length];
