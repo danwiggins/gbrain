@@ -21,7 +21,9 @@ async function discover(engine: BrainEngine, ids: readonly number[]): Promise<Ge
 }
 
 /** Caller already holds its transaction (and any delegated OAuth-client lock).
- * Lock parents before children; unrelated parents at each layer retain ID order.
+ * The complete component locks in one ascending-ID order, matching bulk parent
+ * locks across unrelated graphs. Normal admission creates parents before their
+ * children, and every parent is locked before any child UPDATE/bookkeeping.
  * Re-discovery catches children admitted before their parent lock was acquired.
  * Generic admission also takes this fence before insertion, closing that race.
  * Explicit owner control retains unknown generic legacy recovery. This mode does not authorize worker execution. */
@@ -29,25 +31,18 @@ export async function lockGenericJobGraph(engine: BrainEngine, ids: readonly num
   const locked = new Set<number>();
   let rows = await discover(engine, ids);
   while (true) {
-    const pending = new Map(rows.filter(row => !locked.has(row.id)).map(row => [row.id, row]));
-    while (pending.size) {
-      let ready = [...pending.values()].filter(row => row.parent_job_id === null || locked.has(row.parent_job_id) || !pending.has(row.parent_job_id));
-      if (!ready.length) {
-        if (mode !== 'owner-cancel') throw new OperationError('permission_denied', 'Cyclic generic graph requires explicit local recovery.');
-        // No parent-first order exists for a corrupt cycle. Only explicit owner
-        // cancellation may recover it; all cycle rows lock in stable ID order.
-        ready = [...pending.values()];
-      }
-      const readyIds = ready.map(row => row.id).sort((a, b) => a - b);
+    const pending = rows.filter(row => !locked.has(row.id));
+    if (pending.length) {
+      const prior = new Map(pending.map(row => [row.id, row.parent_job_id]));
+      const pendingIds = pending.map(row => row.id).sort((a, b) => a - b);
       const actual = await engine.executeRaw<{ id: number; parent_job_id: number | null }>(
-        'SELECT id,parent_job_id FROM minion_jobs WHERE id=ANY($1::int[]) ORDER BY id FOR UPDATE', [readyIds]);
+        'SELECT id,parent_job_id FROM minion_jobs WHERE id=ANY($1::int[]) ORDER BY id FOR UPDATE', [pendingIds]);
       for (const row of actual) {
-        if (row.parent_job_id !== pending.get(row.id)?.parent_job_id && row.parent_job_id !== null && !locked.has(row.parent_job_id)) {
+        if (row.parent_job_id !== prior.get(row.id) && row.parent_job_id !== null && !locked.has(row.parent_job_id)) {
           throw new OperationError('permission_denied', 'Generic graph changed during validation; retry the original control request.');
         }
         locked.add(row.id);
       }
-      for (const id of readyIds) pending.delete(id);
     }
     rows = await discover(engine, ids);
     if (rows.every(row => locked.has(row.id))) break;
