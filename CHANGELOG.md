@@ -2,6 +2,24 @@
 
 All notable changes to GBrain will be documented in this file.
 
+## [0.51.0.9001] - 2026-10-25
+
+**Downstream qualification candidate; unpublished and not approved for production.**
+
+This maintained org-brain fork starts at upstream `d13aa742f` (0.51.0.0).
+Its private downstream micro-version distinguishes patched bytes from the upstream
+candidate. It does not claim to be a newer upstream release or a supported final
+upgrade target. Exact source, build and artifact hashes remain required.
+
+Ordinary forced overwrites are refused. Retention defaults to hold, including
+scheduled maintenance and recovery artifacts; retained clone capacity is accounted
+without blocking subsequent qualified publication. Deployment must still pass the
+writer, identity, database and recovery gates recorded by the wrapper project.
+
+To qualify this candidate, use the isolated downstream build and test procedures.
+Do not use an upstream install/update command to promote it or treat these source
+changes as approval to issue production credentials.
+
 ## [0.51.0.0] - 2026-09-16
 
 **Concurrent edits now have durable outcomes, safe retries, and one coherent page revision.**
