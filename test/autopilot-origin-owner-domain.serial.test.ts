@@ -24,9 +24,10 @@ async function sourceProfile(sourceId: string) {
   const [source] = await engine.executeRaw<{ incarnation: string }>('SELECT incarnation FROM sources WHERE id=$1', [sourceId]);
   const client = await oauth.registerClientManual('synthetic-owner-initializer', ['client_credentials'], 'read write', [], sourceId, [sourceId], 'client_secret_post');
   await oauth.rescopeClient(client.clientId, { allowedOperations: ['get_page', 'extract_facts'] });
-  return { profile: { version: 1 as const, protocol: EXTRACTION_OWNER_PROTOCOL, clientId: client.clientId, sourceId,
-    sourceIncarnation: source.incarnation, deploymentEpoch: randomUUID(), mode: 'require-empty' as const,
-    quiescence: 'old-and-new-producers-stopped' as const },
+  const profile: OwnerBootstrapApproval = { version: 1, protocol: EXTRACTION_OWNER_PROTOCOL, clientId: client.clientId, sourceId,
+    sourceIncarnation: source.incarnation, deploymentEpoch: randomUUID(), mode: 'require-empty',
+    quiescence: 'old-and-new-producers-stopped' };
+  return { profile,
     secret: client.clientSecret!, token: (await oauth.exchangeClientCredentials(client.clientId, client.clientSecret!, 'read write')).access_token };
 }
 beforeAll(async () => {
@@ -49,6 +50,7 @@ afterAll(async () => {
 test('native current OAuth creates a real measured empty proof and no canonical/provider work', async () => {
   const api = make(); expect(await api.status(bearer)).toMatchObject({ state: 'uninitialized' });
   const ready = await api.initialize(bearer);
+  if (ready.state !== 'ready' || typeof ready.gateId !== 'number') throw new Error('Expected a materialized native ownership gate');
   expect(ready).toMatchObject({ state: 'ready', sourceId: 'default', sourceIncarnation: approval.sourceIncarnation, protocol: EXTRACTION_OWNER_PROTOCOL });
   const [row] = await engine.executeRaw<{ id: number; data: Record<string, unknown>; submission_authority: Record<string, unknown> }>('SELECT id,data,submission_authority FROM minion_jobs WHERE idempotency_key=$1', [ownerDomainKey(approval.sourceIncarnation)]);
   expect(row.id).toBe(ready.gateId); expect(row.submission_authority).toMatchObject({ kind: EXTRACTION_OWNER_KIND, controlDigest: digest(row.data) });
