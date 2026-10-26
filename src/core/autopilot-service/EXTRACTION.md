@@ -260,3 +260,40 @@ failure backlog is insufficient. A later distinct actual native-commit origin
 and protected service publisher must cover fresh write->work->native fact
 receipt, without fabricated legacy facts:absorb events or a raw SQL escape.
 Original-author/session/private data ceilings remain explicit pending contracts.
+
+## Default-off owner-domain initializer checkpoint
+
+`extraction-origin-owner.ts` provides a separate typed protected initializer with
+only `initialize(bearer)` and read-only `status(bearer)`. Deployment configuration
+binds its protocol, source incarnation, client and epoch; no request body, proof,
+force, engine or provider is accepted/returned. Actual native OAuth and live
+source/client/token checks are repeated in the control transaction. Source guards
+precede client/token locks, and a final DB-clock authorization check follows the
+inventory reads before the first control write.
+
+This checkpoint measures global private service/extraction parent and child
+inventory, not absence of a source field or index. Any retained parent/child or
+event-owner control record refuses initialization. Coherent gate-only records may
+exist while all planned source gates are initialized during one quiescent window.
+Old unindexed producers must be stopped and new producers must remain inactive
+through that window; the proof does not establish those process facts itself.
+Nonempty or ambiguous legacy domains require a separately protected reconciliation
+lifecycle. No original job, snapshot, UUID or receipt is retagged or deleted.
+
+The gate and reserved immutable measurement attachment commit atomically under
+the existing unique native control key. Existing-gate replay verifies its original
+approval/proof and returns a historical measurement time; it never claims fresh
+emptiness. Status accepts current read-only authority for the approved identity,
+uses a read-only transaction and never creates/repairs a proof. Global gate-only
+bootstrap validation is limited to64 gates including the new gate, with each
+control JSONB/proof read capped at64KiB. Larger initialization requires a separately
+qualified bounded lifecycle; no row is silently ignored.
+
+The new owner queue/kind and event/domain key prefixes are shared constants for
+the root-owned B2 guard work. Those generic read/mutation/attachment/retention/key
+guards remain a prerequisite before any wiring. This checkpoint implements ONLY
+the domain initializer: event index + immutable gate presence + parent + snapshot
+creation, restart consistency and mandatory indexed-only v2 cutover remain the
+next source checkpoint. The existing bounded producer is still an unqualified
+default-off component; an initialized gate alone authorizes no provider, canonical
+fact, native receipt or recovery tombstone. No production activation is claimed.
