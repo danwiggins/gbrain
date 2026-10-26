@@ -83,6 +83,7 @@ export function deploymentRuntime(engine: BrainEngine): BrainEngine {
     const proxy = new Proxy(Object.create(null) as BrainEngine, { get(_facade, key) {
       const actual = target;
       if (key === 'kind') return actual.kind;
+      if (typeof key !== 'string' || key === 'sql' || key === 'db' || key.startsWith('_')) return undefined;
       if (key === 'connect') return async (...args: Parameters<BrainEngine['connect']>) => {
         await actual.connect(...args);
         try { await installGuard(actual); } catch (error) { await actual.disconnect(); throw error; }
