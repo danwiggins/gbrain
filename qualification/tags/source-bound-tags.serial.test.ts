@@ -63,6 +63,20 @@ test('actual OAuth tags bind source/revision, preserve original replay and rejec
     const [a, b, c] = await Promise.all(credentials.map(client => native.mint(client)));
     const who = await native.read(a, 'whoami');
     expect(who.source_id).toBe('default'); expect([...who.federated_read].sort()).toEqual(['default', 'neighboring']);
+    const catalogResponse = await fetch(BASE + '/mcp', { method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', Authorization: `Bearer ${a.token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) });
+    expect(catalogResponse.status).toBe(200);
+    const catalogText = (await catalogResponse.text()).trim();
+    const catalog = JSON.parse(catalogText.startsWith('{') ? catalogText : catalogText.split('\n').filter(line => line.startsWith('data:')).at(-1)!.slice(5));
+    for (const operation of ['add_tag', 'remove_tag']) {
+      const schema = catalog.result.tools.find((tool: any) => tool.name === operation).inputSchema;
+      expect(schema.properties.source_id.type).toBe('string');
+      expect(schema.properties.expected_revision.type).toBe('string');
+      expect(schema.properties.force).toBeUndefined();
+      expect(schema.required).toContain('request_id');
+    }
+
     const page = await committed(a, 'default', 'put_page', { slug: SLUG, content: 'Default source content', source_id: 'default' });
     const neighbor = await committed(c, 'neighboring', 'put_page', { slug: SLUG, content: 'Neighbor source content', source_id: 'neighboring' });
     expect((await native.read(a, 'get_page', { slug: SLUG, source_id: 'neighboring' })).compiled_truth).toContain('Neighbor source content');
