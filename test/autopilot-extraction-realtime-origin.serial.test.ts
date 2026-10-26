@@ -255,7 +255,9 @@ test.each(['damaged-history', 'duplicate-owner'] as const)('post-provider %s pre
   let historyId: number | undefined;
   if (mode === 'damaged-history') {
     const generic = createExtractionProducer(engine, { enabled: true, approvals: [approval], provider: empty });
-    historyId = (await generic.start(bearer, input())).id; requestId = randomUUID();
+    historyId = (await generic.start(bearer, input())).id;
+    await generic.discover(bearer, (await generic.claim(bearer))!.lease!);
+    calls = 0; requestId = randomUUID();
   }
   await nativeFailure(); let startedId: number;
   const service = make(async snap => {
@@ -288,7 +290,7 @@ test('preexisting duplicate experimental owners remain blocked and original snap
 });
 
 test('malformed native origin metadata refuses before task admission with bounded origin classification', async () => {
-  const id = await nativeFailure(); await engine.executeRaw('UPDATE ingest_log SET pages_updated=NULL WHERE id=$1', [id]);
+  const id = await nativeFailure(); await engine.executeRaw("UPDATE ingest_log SET pages_updated='null'::jsonb WHERE id=$1", [id]);
   await expect(make(empty).start(bearer, input())).rejects.toMatchObject({ code: 'recovery_origin_invalid' });
   expect(calls).toBe(0);
 });
