@@ -300,3 +300,27 @@ test('self-links and concurrent reciprocal links retain exact outgoing identitie
   expect(removed.removed).toBe(1);
   expect(await runtime.getLinks('pair/a', { sourceId: 'default' })).toHaveLength(1);
 }, 15_000);
+
+test('normalized endpoint aliases retain original caller intent and never refresh a stale revision', async () => {
+  const ctx = context(runtime, 'default');
+  const current = (await runtime.readPageSnapshot('pair/a', { sourceId: 'default' }))!;
+  const original = { from: 'PAIR/A', to: 'PAIR/B', context: 'Case-normalized reference', link_source: 'case-probe', expected_revision: current.revision, request_id: randomUUID() };
+  const committed = await operationsByName.add_link!.handler(ctx, original) as Record<string, any>;
+  expect(committed.from).toBe('pair/a'); expect(committed.to).toBe('pair/b');
+  expect((await operationsByName.add_link!.handler(ctx, original) as Record<string, any>).revision).toBe(committed.revision);
+  await expect(operationsByName.add_link!.handler(ctx, { ...original, from: 'pair/a', to: 'pair/b' })).rejects.toMatchObject({ code: 'idempotency_conflict' });
+  await expect(operationsByName.add_link!.handler(ctx, { ...original, context: 'Stale case-normalized intent', request_id: randomUUID() })).rejects.toMatchObject({ code: 'revision_conflict' });
+});
+
+test('custom provenance cannot erase a foreign origin-owned edge', async () => {
+  await fixture.addLink('from', 'to', 'Foreign canonical ownership', '', 'origin-probe', 'origin', 'related', { ...endpoints, originSourceId: 'foreign-probe' });
+  const current = (await fixture.readPageSnapshot('from', scope))!;
+  const before = await fixture.executeRaw('SELECT id FROM persistence_requests');
+  for (const operation of ['add_link', 'remove_link']) {
+    await expect(submitPageMutation(context(fixture), { operation, params: {
+      from: 'from', to: 'to', link_source: 'origin-probe', link_type: '', expected_revision: current.revision, request_id: randomUUID(),
+    } })).rejects.toMatchObject({ code: 'invalid_params' });
+  }
+  expect(await fixture.executeRaw('SELECT id FROM persistence_requests')).toEqual(before);
+  expect((await fixture.getLinks('from', scope)).find(link => link.link_source === 'origin-probe')!.context).toBe('Foreign canonical ownership');
+});
