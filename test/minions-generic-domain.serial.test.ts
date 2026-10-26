@@ -638,3 +638,75 @@ test('attachment reads preserve genuinely missing files and jobs as empty', asyn
   expect(await queue.getAttachment(2_000_000_000, 'missing.txt')).toBeNull();
   expect(await graphSnapshot()).toEqual(before);
 });
+
+
+for (const privateTarget of [false, true]) {
+  test(`owner-filtered cancellation does not discover or lock a foreign ${privateTarget ? 'private' : 'generic'} root`, async () => {
+    // This native owner-filter fixture is not an HTTP principal verifier.
+    const foreign = privateTarget ? await seed('autopilot-service-v1', 'autopilot_service')
+      : (await queue.add('fixture-foreign-root', { __owner_client_id: 'fixture-victim' })).id;
+    if (privateTarget) await engine.executeRaw("UPDATE minion_jobs SET data=jsonb_build_object('__owner_client_id','fixture-victim') WHERE id=$1", [foreign]);
+    const before = await graphSnapshot();
+    const trace: string[] = [];
+    const observed = new MinionQueue(observeTransaction(async (_tx, sql) => { trace.push(sql); }));
+    expect(await observed.cancelJobs([foreign], { ownerClientId: 'fixture-caller' })).toEqual([]);
+    expect(trace.filter(sql => sql.includes('WITH RECURSIVE component') || sql.includes('FROM minion_jobs') && sql.includes('FOR UPDATE'))).toEqual([]);
+    expect(await graphSnapshot()).toEqual(before);
+  });
+}
+
+test('owner filtering excludes separate foreign inputs before the authorized graph is locked', async () => {
+  const owned = await queue.add('fixture-owned-root', { __owner_client_id: 'fixture-caller' });
+  const child = await queue.add('fixture-owned-descendant', { __owner_client_id: 'fixture-other-descendant' }, { parent_job_id: owned.id });
+  const foreign = await seed('autopilot-service-v1', 'autopilot_service');
+  await engine.executeRaw("UPDATE minion_jobs SET data=jsonb_build_object('__owner_client_id','fixture-victim') WHERE id=$1", [foreign]);
+  const foreignBefore = await snapshot(foreign);
+  const locked: number[] = [];
+  const observed = new MinionQueue(observeTransaction(async (_tx, sql, params) => {
+    if (sql.includes('FROM minion_jobs') && sql.includes('ORDER BY id FOR UPDATE')) locked.push(...params?.[0] as number[]);
+  }));
+  const cancelled = await observed.cancelJobs([owned.id, foreign], { ownerClientId: 'fixture-caller' });
+  expect(cancelled.map(job => job.id).sort((a, b) => a - b)).toEqual([owned.id, child.id].sort((a, b) => a - b));
+  expect(locked).not.toContain(foreign);
+  expect(await snapshot(foreign)).toEqual(foreignBefore);
+});
+
+test('owner drift after seed authorization explicitly refuses and rolls back graph control', async () => {
+  const owned = await queue.add('fixture-owner-drift', { __owner_client_id: 'fixture-caller' });
+  const before = await graphSnapshot();
+  let changed = false;
+  const observed = new MinionQueue(observeTransaction(async (tx, sql) => {
+    if (!changed && sql.startsWith('WITH RECURSIVE component')) {
+      changed = true;
+      // Deterministic transaction interposition; real concurrent transfer is a
+      // separate PostgreSQL qualification. The refusal rolls back this hook too.
+      await tx.executeRaw("UPDATE minion_jobs SET data=jsonb_set(data,'{__owner_client_id}',to_jsonb('fixture-victim'::text)) WHERE id=$1", [owned.id]);
+    }
+  }));
+  await expect(observed.cancelJobs([owned.id], { ownerClientId: 'fixture-caller' })).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(changed).toBe(true);
+  expect(await graphSnapshot()).toEqual(before);
+});
+
+test('waiting-only owner cancellation preserves a job actually claimed during graph acquisition', async () => {
+  const owned = await queue.add('fixture-owned-waiting', { __owner_client_id: 'fixture-caller' });
+  let claimed = false;
+  const observed = new MinionQueue(observeTransaction(async (tx, sql) => {
+    if (!claimed && sql.startsWith('WITH RECURSIVE component')) {
+      claimed = true;
+      expect((await new MinionQueue(tx).claim('actual-claim', 60_000, 'default', ['fixture-owned-waiting']))?.id).toBe(owned.id);
+    }
+  }));
+  expect(await observed.cancelJobs([owned.id], { ownerClientId: 'fixture-caller', rootStatuses: ['waiting'] })).toEqual([]);
+  expect(claimed).toBe(true);
+  expect(await engine.executeRaw('SELECT status,lock_token,attempts_started,claim_generation::text AS generation FROM minion_jobs WHERE id=$1', [owned.id]))
+    .toEqual([{ status: 'active', lock_token: 'actual-claim', attempts_started: 1, generation: '1' }]);
+});
+
+test('an explicitly owned graph containing private work still refuses all effects', async () => {
+  const owned = await queue.add('fixture-owned-mixed', { __owner_client_id: 'fixture-caller' });
+  await seed('autopilot-extraction-v1', 'autopilot_extraction', owned.id);
+  const before = await graphSnapshot();
+  await expect(queue.cancelJobs([owned.id], { ownerClientId: 'fixture-caller' })).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(await graphSnapshot()).toEqual(before);
+});
