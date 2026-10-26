@@ -67,7 +67,7 @@ export async function normalizeDirectLinkIntent(ctx: OperationContext, operation
   validateDirectLinkParams(operation, p);
   p.from = String(p.from).toLowerCase(); p.to = String(p.to).toLowerCase();
   p.link_type = p.link_type ?? ''; p.link_source = p.link_source ?? 'manual'; p.context = sanitizeForJsonb(String(p.context ?? ''));
-  if (p.from !== snapshot?.page.slug || snapshot.page.deleted_at) throw new OperationError('page_not_found', 'The outgoing link page is not active.');
+  if (!snapshot || p.from !== snapshot.page.slug || snapshot.page.deleted_at) throw new OperationError('page_not_found', 'The outgoing link page is not active.');
   assertPageRevision(snapshot, engineMutationPrecondition(parseMutationPrecondition(p)));
   await requireWritablePage(ctx, String(p.to), operation, 'to');
   await authorizePageVisibility(ctx.engine, authority, String(p.to));

@@ -77,7 +77,8 @@ No adapter fresh-reads a revision to authorize an old replacement body.
 | Raw-data/file upload | `ops/raw-data.ts`, `ops/files.ts`, `commands/files.ts` | Disabled before effects. Direct facade raw-data/file primitives also deny. |
 | Raw HTTP ingest / GitHub webhook | `commands/serve-http.ts` route fences | Disabled before body/queue work. |
 | Entity extraction/review, fact extraction and ontology proposals | `ops/extraction.ts`, `facts.ts`, `chronicle.ts` | Disabled before providers or mutation acknowledgment. Ontology facts also face the canonical facts trigger. |
-| Direct add/remove links and entity identity changes | `ops/links.ts`, `entity-identity.ts` | Disabled pending durable semantic contracts. Automatic page-derived links remain inside guarded canonical publication. Cofounder direct-link completeness remains an open gate. |
+| Direct add/remove links | `ops/links.ts` -> `persistence/direct-links.ts`, page journal/coordinator | Supported for one exact same-source manual/custom edge, with original outgoing revision, bounded permanent before/after history and retained target identity/visibility authority. Removal requires explicit provenance and type (empty for untyped). Managed origins, wildcards and oversized histories refuse before admission. See `durable-direct-links.md`. |
+| Entity identity changes | `entity-identity.ts` | Disabled pending a durable semantic contract. |
 | Loop close/mute/unmute | `ops/loops.ts` | Disabled before writes; federated read scope cannot become write authority. |
 | Ingest log submission | `ops/ingest-log.ts` | Disabled as a public mutation until durable acknowledgment/attribution is defined. Internal server request telemetry is separate trusted operational data. |
 | Generic job/agent submit, retry, replay, pause/resume/cancel/message | `ops/jobs.ts`, registry gate | Disabled as ordinary mutations until every job kind has a reviewed contract. Managed sync uses its own reviewed journal path, not generic job admission. |
@@ -131,6 +132,8 @@ method/constructor census and existing writer census are separate growth guards.
 Only the exact integrated committed source/artifact and captured launcher run can
 be qualified. Memory-backed PGLite/PostgreSQL evidence establishes protocol and
 SQL behavior, not persistent-storage durability, power-loss recovery, real TLS,
-production UID isolation, migration safety or operational cutover. Full content
-links, fresh agent-install support, consumer-specific migration, external writer
+production UID isolation, migration safety or operational cutover. Direct links
+retain relational history in the database, separately from Markdown page versions;
+managed/wildcard relationships remain outside that narrowed API. Fresh agent-install
+support, consumer-specific migration, external writer
 fences and the final production gates remain explicit completion obligations.
