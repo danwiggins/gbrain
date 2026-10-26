@@ -1,6 +1,7 @@
 import { assertAutomaticRetention, currentRetentionDecision, denyManualPurge } from '../retention-policy.ts';
 import { EXTRACTION_CHILD_QUEUE, EXTRACTION_QUEUE, RESERVED_EXTRACTION_PREFIX } from '../autopilot-service/extraction-contract.ts';
 import { OperationError } from '../ops/contract.ts';
+import { assertGenericJobDomain, genericJobDomainSql } from './generic-domain.ts';
 /**
  * MinionQueue — Postgres-native job queue inspired by BullMQ.
  *
@@ -220,6 +221,7 @@ export class MinionQueue {
     // canonical form. Without the trim-before-check, `queue.add(' shell ', ...)`
     // would evade the guard and insert a job literally named 'shell'.
     if (currentSubmissionAuthority() && currentSubmissionAuthority()!.kind !== 'application') throw new Error('Remote jobs cannot submit descendant jobs');
+    assertGenericJobDomain({ queue: opts?.queue ?? 'default', submission_authority: trusted?.submissionAuthority ?? APPLICATION_AUTHORITY });
     const authority = parseSubmissionAuthority(trusted?.submissionAuthority ?? APPLICATION_AUTHORITY);
     if (!authority) throw new Error('Unsupported submission authority');
     const delegatedClientId = authority.kind === 'remote_agent' ? authority.principal.id : trusted?.delegatedClientId;
@@ -566,6 +568,7 @@ export class MinionQueue {
         if (parentRows.length === 0) {
           throw new Error(`parent_job_id ${opts.parent_job_id} not found`);
         }
+        assertGenericJobDomain(parentRows[0] as { queue: unknown; submission_authority: unknown });
         const parent = rowToMinionJob(parentRows[0]);
         if (parent.submission_authority && parent.submission_authority.kind !== 'application') throw new Error('Remote jobs cannot have descendants');
 
@@ -1995,6 +1998,7 @@ export class MinionQueue {
         started_at = NULL,
         lock_token = NULL, lock_until = NULL, updated_at = now()
        WHERE id = $3 AND status = 'active' AND lock_token = $4
+         AND ${genericJobDomainSql()}
        RETURNING *`,
       [errorText, backoffMs, id, lockToken],
     );
@@ -2007,6 +2011,7 @@ export class MinionQueue {
     const rows = await this.engine.executeRaw<Record<string, unknown>>(
       `UPDATE minion_jobs SET progress = $1::jsonb, updated_at = now()
        WHERE id = $2 AND status = 'active' AND lock_token = $3
+         AND ${genericJobDomainSql()}
        RETURNING id`,
       [progress, id, lockToken]
     );
@@ -2037,6 +2042,7 @@ export class MinionQueue {
     const rows = await this.engine.executeRawDirect<Record<string, unknown>>(
       `UPDATE minion_jobs SET lock_until = now() + ($1::double precision * interval '1 millisecond'), updated_at = now()
        WHERE id = $2 AND lock_token = $3 AND status = 'active'
+         AND ${genericJobDomainSql()}
        RETURNING id`,
       [lockDurationMs, id, lockToken],
       opts
@@ -2227,6 +2233,7 @@ export class MinionQueue {
       `UPDATE minion_jobs SET status = 'paused',
         lock_token = NULL, lock_until = NULL, updated_at = now()
        WHERE id = $1 AND status IN ('waiting', 'active', 'delayed')
+         AND ${genericJobDomainSql()}
        RETURNING *`,
       [id]
     );
@@ -2296,6 +2303,7 @@ export class MinionQueue {
         tokens_cache_read = tokens_cache_read + $3,
         updated_at = now()
        WHERE id = $4 AND status = 'active' AND lock_token = $5
+         AND ${genericJobDomainSql()}
        RETURNING id`,
       [tokens.input ?? 0, tokens.output ?? 0, tokens.cache_read ?? 0, id, lockToken]
     );
