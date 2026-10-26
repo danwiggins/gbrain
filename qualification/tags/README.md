@@ -1,0 +1,13 @@
+# Source-bound native tag qualification
+
+The additive tag contract declares optional source_id and expected_revision for add_tag/remove_tag. Only actual omission preserves ambient routing or legacy semantic merging; explicit null/empty/malformed bindings reject. Force remains unsupported. No schema migration or wrapper tag enablement is included.
+
+Governed page-to-tag-to-link contributions require the tag expected_revision frozen from the validated predecessor receipt. The tag receipt then supplies the next required operation's revision. An unconditional semantic tag could merge an intervening edit and produce a new revision that blesses stale intent, so it is unsuitable for that aggregate chain. Existing old UUID requests retain their original argument tuple; adding source_id or expected_revision on replay is a different intent, not a migration.
+
+Run source-bound-tags.serial.test.ts only after building this changed source and explicitly selecting its new /work/bin/gbrain. It uses actual native client-credentials OAuth/MCP, two readable sources with one scalar write grant, real admin rescope, both tag operations, source and revision denials, durable stale revision pairs, identical replay and post-stop native SQL audit. The preceding04f/203e binary cannot qualify this changed API.
+
+queued-tag-authority.serial.test.ts uses the actual runtime factory and native OAuth provider registration, credential exchange and verification. A deterministic preparation barrier permits native grant rescope/prefix narrowing/revocation after admission but before publication. Both source snapshots and original source/incarnation/revision/UUID digest must remain unchanged, with a retained failed receipt. Its separate operator bootstrap arranges only the synthetic database; it is not ordinary user authority or an HTTP test.
+
+Both suites use the existing strict qualification backend allowlist (PGLite, disposable direct PostgreSQL, or disposable transaction pooler). Request those modes explicitly and run through the mandatory wrapper qualification launcher; a requested real backend must not fall back or skip. Wrapper transport still refuses tag-bearing contributions until a separately integrated caller/aggregate proof exists.
+
+Initial exact-source df942a7cd focused run candidate-k4sbkk05 passed31tests/151assertions across parameter, thin-client, legacy semantic and cold-import suites; full typecheck passed. The CLI flag generator executed in the same sandbox and produced no tracked changes. Actual new HTTP/queued suites remain unexecuted at this checkpoint. All production gates remain empty.
