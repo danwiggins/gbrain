@@ -300,3 +300,84 @@ test('native re-discovery refuses a lower ID before locking it and rolls back al
   expect(locks).toEqual([[parent, child]]);
   expect(await graphSnapshot()).toEqual(before);
 });
+
+test('retry, resume and replay refuse either private dimension without changing job history', async () => {
+  for (const [queueName, kind] of [
+    ['autopilot-service-v1', 'application'], ['autopilot-extraction-v1', 'application'], ['autopilot-extraction-children-v1', 'application'],
+    ['default', 'autopilot_service'], ['default', 'autopilot_extraction'], ['default', 'autopilot_extraction_child'],
+  ]) {
+    for (const [state, action] of [
+      ['failed', (id: number) => queue.retryJob(id)], ['paused', (id: number) => queue.resumeJob(id)], ['completed', (id: number) => queue.replayJob(id)],
+    ] as const) {
+      const id = await seed(queueName, kind);
+      await engine.executeRaw('UPDATE minion_jobs SET status=$1 WHERE id=$2', [state, id]);
+      const before = await graphSnapshot();
+      await expect(action(id)).rejects.toMatchObject({ code: 'permission_denied' });
+      expect(await graphSnapshot()).toEqual(before);
+    }
+  }
+});
+
+test('explicit parent and dependency helpers refuse mixed private graphs atomically', async () => {
+  const parent = await seed('default', 'application');
+  const child = await seed('autopilot-service-v1', 'autopilot_service', parent);
+  await engine.executeRaw("UPDATE minion_jobs SET status='waiting-children' WHERE id=$1", [parent]);
+  const before = await graphSnapshot();
+  for (const action of [() => queue.resolveParent(parent), () => queue.failParent(parent, child, 'fixture'), () => queue.removeChildDependency(child)]) {
+    await expect(action()).rejects.toMatchObject({ code: 'permission_denied' });
+    expect(await graphSnapshot()).toEqual(before);
+  }
+});
+
+test('legacy retry, resume and replay stay positive beside private work without changing original authority', async () => {
+  const retried = await queue.add('fixture-retry', { original: true });
+  expect((await queue.claim('fixture-lock', 60_000, 'default', ['fixture-retry']))?.id).toBe(retried.id);
+  await queue.failJob(retried.id, 'fixture-lock', 'fixture failure', 'dead');
+  const paused = await queue.add('fixture-resume', {});
+  await queue.pauseJob(paused.id);
+  const replayed = await queue.add('fixture-replay', { original: true });
+  expect((await queue.claim('fixture-lock', 60_000, 'default', ['fixture-replay']))?.id).toBe(replayed.id);
+  await queue.completeJob(replayed.id, 'fixture-lock', { actual: true });
+  const original = await engine.executeRaw('SELECT id,submission_authority FROM minion_jobs ORDER BY id');
+  const privateId = await seed('autopilot-service-v1', 'autopilot_service');
+  const privateBefore = await snapshot(privateId);
+  expect((await queue.retryJob(retried.id))?.status).toBe('waiting');
+  expect((await queue.resumeJob(paused.id))?.status).toBe('waiting');
+  const replay = await queue.replayJob(replayed.id);
+  expect(replay?.id).not.toBe(replayed.id);
+  expect(replay).toMatchObject({ status: 'waiting', data: { original: true } });
+  expect(await engine.executeRaw('SELECT id,submission_authority FROM minion_jobs WHERE id=ANY($1::int[]) ORDER BY id', [[retried.id, paused.id, replayed.id]])).toEqual(original);
+  expect(await snapshot(privateId)).toEqual(privateBefore);
+});
+
+test('remaining worker controls refuse unknown generic authority while explicit owner cancellation remains available', async () => {
+  for (const [state, action] of [
+    ['failed', (id: number) => queue.retryJob(id)], ['paused', (id: number) => queue.resumeJob(id)], ['completed', (id: number) => queue.replayJob(id)],
+  ] as const) {
+    const id = await seed('default', 'unknown');
+    await engine.executeRaw('UPDATE minion_jobs SET status=$1 WHERE id=$2', [state, id]);
+    const before = await graphSnapshot();
+    await expect(action(id)).rejects.toMatchObject({ code: 'permission_denied' });
+    expect(await graphSnapshot()).toEqual(before);
+  }
+});
+
+test('legacy parent recovery and dependency detach preserve their positive behavior', async () => {
+  const parent = await queue.add('fixture-parent-recovery', {});
+  const done = await queue.add('fixture-parent-done', {}, { parent_job_id: parent.id });
+  expect((await queue.claim('fixture-lock', 60_000, 'default', ['fixture-parent-done']))?.id).toBe(done.id);
+  await queue.completeJob(done.id, 'fixture-lock');
+  // Explicit operator arrangement of a historically stranded aggregator.
+  await engine.executeRaw("UPDATE minion_jobs SET status='waiting-children' WHERE id=$1", [parent.id]);
+  expect((await queue.resolveParent(parent.id))?.status).toBe('waiting');
+  const detachParent = await queue.add('fixture-detach-parent', {});
+  const detachChild = await queue.add('fixture-detach-child', {}, { parent_job_id: detachParent.id });
+  await queue.removeChildDependency(detachChild.id);
+  expect(await engine.executeRaw('SELECT parent_job_id FROM minion_jobs WHERE id=$1', [detachChild.id])).toEqual([{ parent_job_id: null }]);
+  const failParent = await queue.add('fixture-explicit-parent-fail', {});
+  const failedChild = await queue.add('fixture-explicit-failed-child', {}, { parent_job_id: failParent.id, on_child_fail: 'continue' });
+  await queue.add('fixture-other-child', {}, { parent_job_id: failParent.id });
+  expect((await queue.claim('fixture-lock', 60_000, 'default', ['fixture-explicit-failed-child']))?.id).toBe(failedChild.id);
+  await queue.failJob(failedChild.id, 'fixture-lock', 'fixture failure', 'failed');
+  expect((await queue.failParent(failParent.id, failedChild.id, 'fixture failure'))?.status).toBe('failed');
+});

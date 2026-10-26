@@ -2,7 +2,7 @@ import { assertAutomaticRetention, currentRetentionDecision, denyManualPurge } f
 import { EXTRACTION_CHILD_QUEUE, EXTRACTION_QUEUE, RESERVED_EXTRACTION_PREFIX } from '../autopilot-service/extraction-contract.ts';
 import { OperationError } from '../ops/contract.ts';
 import { assertGenericJobDomain, genericJobDomainSql } from './generic-domain.ts';
-import { originalGenericAuthority } from './generic-authority.ts';
+import { originalGenericAuthority, type GenericAuthorityRow } from './generic-authority.ts';
 import { lockGenericJobGraph } from './generic-graph.ts';
 /**
  * MinionQueue — Postgres-native job queue inspired by BullMQ.
@@ -1274,18 +1274,24 @@ export class MinionQueue {
    */
   async retryJob(id: number): Promise<MinionJob | null> {
     return this.engine.transaction(async tx => {
-      const [prior] = await tx.executeRaw<Record<string, unknown>>('SELECT * FROM minion_jobs WHERE id = $1', [id]);
+      const [prior] = await tx.executeRaw<Record<string, unknown> & GenericAuthorityRow>('SELECT *,jsonb_typeof(submission_authority) AS authority_type FROM minion_jobs WHERE id = $1', [id]);
       if (!prior) return null;
+      const originalAuthority = originalGenericAuthority(prior);
       await authorizeJobExecution(tx, rowToMinionJob(prior));
       if (!await admitDelegatedRetry(tx, id)) return null;
+      await lockGenericJobGraph(tx, [id], 'worker');
+      const [current] = await tx.executeRaw<Record<string, unknown>>('SELECT * FROM minion_jobs WHERE id=$1', [id]);
+      if (!current) return null;
+      await authorizeJobExecution(tx, rowToMinionJob(current));
       const rows = await tx.executeRaw<Record<string, unknown>>(
         `UPDATE minion_jobs SET status = 'waiting', error_text = NULL,
           lock_token = NULL, lock_until = NULL, delay_until = NULL,
           finished_at = NULL, started_at = NULL, attempts_made = 0,
           attempts_started = 0, stalled_counter = 0, updated_at = now()
-         WHERE id = $1 AND status IN ('failed', 'dead')
+         WHERE id = $1 AND status IN ('failed', 'dead') AND ${genericJobDomainSql()}
+           AND submission_authority=$2::jsonb AND queue=$3
          RETURNING *`,
-        [id]
+        [id, originalAuthority, prior.queue]
       );
       return rows.length > 0 ? rowToMinionJob(rows[0]) : null;
     });
@@ -2250,30 +2256,37 @@ export class MinionQueue {
    * on_child_fail='continue'/'ignore' doesn't strand the parent.
    */
   async resolveParent(parentId: number): Promise<MinionJob | null> {
-    const rows = await this.engine.executeRaw<Record<string, unknown>>(
-      `UPDATE minion_jobs SET status = 'waiting', started_at = NULL, updated_at = now()
-       WHERE id = $1 AND status = 'waiting-children'
-         AND NOT EXISTS (
-           SELECT 1 FROM minion_jobs
-           WHERE parent_job_id = $1
-             AND status NOT IN ('completed', 'failed', 'dead', 'cancelled')
-         )
-       RETURNING *`,
-      [parentId]
-    );
-    return rows.length > 0 ? rowToMinionJob(rows[0]) : null;
+    return this.engine.transaction(async tx => {
+      const graph = await lockGenericJobGraph(tx, [parentId], 'worker');
+      const target = graph.get(parentId);
+      if (!target) return null;
+      const authority = originalGenericAuthority(target);
+      const rows = await tx.executeRaw<Record<string, unknown>>(
+        `UPDATE minion_jobs SET status = 'waiting', started_at = NULL, updated_at = now()
+         WHERE id = $1 AND status = 'waiting-children' AND ${genericJobDomainSql()}
+           AND submission_authority=$2::jsonb
+           AND NOT EXISTS (
+             SELECT 1 FROM minion_jobs
+             WHERE parent_job_id = $1 AND status NOT IN ('completed', 'failed', 'dead', 'cancelled')
+           ) RETURNING *`, [parentId, authority]);
+      return rows.length > 0 ? rowToMinionJob(rows[0]) : null;
+    });
   }
 
   /** Fail the parent when a child fails with fail_parent policy. */
   async failParent(parentId: number, childId: number, errorText: string): Promise<MinionJob | null> {
-    const rows = await this.engine.executeRaw<Record<string, unknown>>(
-      `UPDATE minion_jobs SET status = 'failed',
-        error_text = $1, finished_at = now(), updated_at = now()
-       WHERE id = $2 AND status = 'waiting-children'
-       RETURNING *`,
-      [`child job ${childId} failed: ${errorText}`, parentId]
-    );
-    return rows.length > 0 ? rowToMinionJob(rows[0]) : null;
+    return this.engine.transaction(async tx => {
+      const graph = await lockGenericJobGraph(tx, [parentId, childId], 'worker');
+      const target = graph.get(parentId);
+      if (!target) return null;
+      const authority = originalGenericAuthority(target);
+      const rows = await tx.executeRaw<Record<string, unknown>>(
+        `UPDATE minion_jobs SET status = 'failed', error_text = $1, finished_at = now(), updated_at = now()
+         WHERE id = $2 AND status = 'waiting-children' AND ${genericJobDomainSql()}
+           AND submission_authority=$3::jsonb RETURNING *`,
+        [`child job ${childId} failed: ${errorText}`, parentId, authority]);
+      return rows.length > 0 ? rowToMinionJob(rows[0]) : null;
+    });
   }
 
   /** Pause a waiting or active job. For active jobs, clears the lock so the worker's
@@ -2295,17 +2308,23 @@ export class MinionQueue {
 
   /** Resume a paused job back to waiting. */
   async resumeJob(id: number): Promise<MinionJob | null> {
-    const prior = await this.getJob(id);
-    if (!prior) return null;
-    await authorizeJobExecution(this.engine, prior);
-    const rows = await this.engine.executeRaw<Record<string, unknown>>(
-      `UPDATE minion_jobs SET status = 'waiting',
-        lock_token = NULL, lock_until = NULL, updated_at = now()
-       WHERE id = $1 AND status = 'paused'
-       RETURNING *`,
-      [id]
-    );
-    return rows.length > 0 ? rowToMinionJob(rows[0]) : null;
+    return this.engine.transaction(async tx => {
+      const [prior] = await tx.executeRaw<Record<string, unknown> & GenericAuthorityRow>(
+        'SELECT *,jsonb_typeof(submission_authority) AS authority_type FROM minion_jobs WHERE id=$1', [id]);
+      if (!prior) return null;
+      const originalAuthority = originalGenericAuthority(prior);
+      await authorizeJobExecution(tx, rowToMinionJob(prior));
+      await lockGenericJobGraph(tx, [id], 'worker');
+      const [current] = await tx.executeRaw<Record<string, unknown>>('SELECT * FROM minion_jobs WHERE id=$1', [id]);
+      if (!current) return null;
+      await authorizeJobExecution(tx, rowToMinionJob(current));
+      const rows = await tx.executeRaw<Record<string, unknown>>(
+        `UPDATE minion_jobs SET status = 'waiting', lock_token = NULL, lock_until = NULL, updated_at = now()
+         WHERE id = $1 AND status = 'paused' AND ${genericJobDomainSql()}
+           AND submission_authority=$2::jsonb AND queue=$3 RETURNING *`,
+        [id, originalAuthority, prior.queue]);
+      return rows.length > 0 ? rowToMinionJob(rows[0]) : null;
+    });
   }
 
   /** Send a message to a job's inbox. Sender must be the parent job or 'admin'. */
@@ -2368,8 +2387,11 @@ export class MinionQueue {
 
   /** Replay a completed/failed/dead job with optional data overrides. Creates a new job. */
   async replayJob(id: number, dataOverrides?: Record<string, unknown>): Promise<MinionJob | null> {
-    const source = await this.getJob(id);
-    if (!source) return null;
+    const [stored] = await this.engine.executeRaw<Record<string, unknown> & GenericAuthorityRow>(
+      'SELECT *,jsonb_typeof(submission_authority) AS authority_type FROM minion_jobs WHERE id=$1', [id]);
+    if (!stored) return null;
+    originalGenericAuthority(stored);
+    const source = rowToMinionJob(stored);
     if (!['completed', 'failed', 'dead'].includes(source.status)) return null;
     const authority = await authorizeJobExecution(this.engine, source);
     if (authority.kind !== 'application' && dataOverrides && Object.keys(dataOverrides).length) throw new Error('Remote job replay cannot override accepted data; submit a new job');
@@ -2389,10 +2411,16 @@ export class MinionQueue {
 
   /** Remove a child's dependency on its parent. */
   async removeChildDependency(childId: number): Promise<void> {
-    await this.engine.executeRaw(
-      `UPDATE minion_jobs SET parent_job_id = NULL, updated_at = now() WHERE id = $1`,
-      [childId]
-    );
+    return this.engine.transaction(async tx => {
+      const graph = await lockGenericJobGraph(tx, [childId], 'worker');
+      const target = graph.get(childId);
+      if (!target) return;
+      const authority = originalGenericAuthority(target);
+      await tx.executeRaw(
+        `UPDATE minion_jobs SET parent_job_id = NULL, updated_at = now()
+         WHERE id = $1 AND ${genericJobDomainSql()} AND submission_authority=$2::jsonb`,
+        [childId, authority]);
+    });
   }
 
   /**
