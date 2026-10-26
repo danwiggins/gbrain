@@ -164,6 +164,7 @@ async function restrictedRegistration(): Promise<LocalRegistration> {
   return local;
 }
 async function enqueueLink(local: LocalRegistration, suffix: string) {
+  await disposePersistenceConsumer(fixture);
   const slug = `allowed/${suffix}`;
   const to = `outside/${suffix}`;
   for (const name of [slug, to]) await fixture.putPage(name, { type: 'note', title: 'Scoped link', compiled_truth: 'Scoped body' }, scope);
@@ -193,6 +194,9 @@ test('target references outside outgoing prefix succeed, with permanent authenti
   expect(committed.outcome!.relationship).toMatchObject({ before: null, after: { context: 'Retained scoped context' } });
   const targetBefore = (await fixture.readPageSnapshot('outside/history', scope))!.revision;
   await fixture.executeRaw("UPDATE persistence_requests SET completed_at=now()-interval '400 days' WHERE id=$1", [row.id]);
+  // Publication's independent embedding effect is settled by a separate worker.
+  // This test supplies that terminal fixture state to exercise history compaction.
+  await fixture.executeRaw("UPDATE persistence_effects SET state='committed' WHERE request_id=$1", [row.id]);
   const decision = currentRetentionDecision('receipt-history');
   await compactWriteReceipts(fixture, 0);
   const retained = (await getWriteRequest(fixture, row.authority.principal, row.request_id))!;
@@ -210,7 +214,8 @@ test('target deletion/recreation between preparation and publication conflicts w
   const row = await enqueueLink(await restrictedRegistration(), 'recreated');
   const prepared = await prepareDirectLinkMutation(fixture, row);
   const before = (await fixture.readPageSnapshot(row.slug, scope))!.revision;
-  await fixture.deletePage('outside/recreated', scope);
+  // Fixture-only operator SQL models source/target loss; ordinary purge stays denied.
+  await fixture.executeRaw('DELETE FROM pages WHERE source_id=$1 AND slug=$2', [scope.sourceId, 'outside/recreated']);
   await fixture.putPage('outside/recreated', { type: 'note', title: 'New identity', compiled_truth: 'New target' }, scope);
   const result = await publishMutation(fixture, row, prepared);
   expect(result.state).toBe('conflict'); expect(result.error_code).toBe('page_identity_changed');
