@@ -1,3 +1,4 @@
+import { prepareBookMirrorPublication, runBookMirrorCmd } from '../src/commands/book-mirror.ts';
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import { createEngine } from '../src/core/engine-factory.ts';
@@ -30,6 +31,9 @@ test('caller UUID is required in shared schema and validated before registration
     ]) await expect(attempt()).rejects.toMatchObject({ code: 'invalid_params' });
     expect(await counts()).toEqual(before);
   }
+  await expect(prepareBookMirrorPublication(engine, 'media/books/unqualified')).rejects.toMatchObject({ code: 'writer_coordinator_required' });
+  await expect(runBookMirrorCmd(engine, ['--chapters-dir', '/nonexistent-fixture-input', '--slug', 'unqualified', '--no-confirm'])).rejects.toMatchObject({ code: 'writer_coordinator_required' });
+  expect(await counts()).toEqual(before);
   expect(() => requireWriteRequestId(undefined)).toThrow('caller-supplied UUID');
   expect(requireWriteRequestId(randomUUID().toUpperCase())).toMatch(/^[a-f0-9-]{36}$/);
 });

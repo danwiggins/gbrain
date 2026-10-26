@@ -81,6 +81,7 @@ No adapter fresh-reads a revision to authorize an old replacement body.
 | Entity identity changes | `entity-identity.ts` | Disabled pending a durable semantic contract. |
 | Loop close/mute/unmute | `ops/loops.ts` | Disabled before writes; federated read scope cannot become write authority. |
 | Ingest log submission | `ops/ingest-log.ts` | Disabled as a public mutation until durable acknowledgment/attribution is defined. Internal server request telemetry is separate trusted operational data. |
+| Book-mirror fanout/publication | `commands/book-mirror.ts:runBookMirrorCmd/prepareBookMirrorPublication` | Ordinary runtime explicitly refuses before chapter input/provider/job work and before legacy volatile publication UUID allocation. Trusted isolated operator helpers remain outside ordinary activation and require separate durable-job qualification. |
 | Generic job/agent submit, retry, replay, pause/resume/cancel/message | `ops/jobs.ts`, registry gate | Disabled as ordinary mutations until every job kind has a reviewed contract. Managed sync uses its own reviewed journal path, not generic job admission. |
 | Think with save/take | read-scoped `ops/takes.ts` | Explicitly denied before providers. Read-only think remains supported. |
 | Request-tools surface enrollment | read-scoped `ops/request-tools.ts` | Surface persistence denied. Read-only descriptors/catalog remain available. |

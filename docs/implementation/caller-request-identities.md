@@ -36,3 +36,17 @@ fails. Native HTTP client tests verify no OAuth or tool delivery on missing IDs
 and preserve supplied IDs after refresh or acknowledgment loss. CLI delegation
 checks real subprocess flags, refusal before owner contact and retained raw input.
 These isolated tests do not qualify production onboarding or caller restart storage.
+
+Ordinary runtime book-mirror publication is explicitly fenced before input loading,
+job/provider work or its legacy volatile publication UUID. Its low-level helper is
+also fenced when passed an ordinary runtime. Enrich already has the same early
+legacy-writer refusal. UUID generation retained in those trusted isolated legacy
+helpers, operator topology lifecycle, journal internals and conformance fixtures
+is not proof of caller persistence and is not an ordinary client exception. Such
+jobs need their own reviewed durable intent/cursor qualification before activation.
+
+The native local wire operation allowlist includes qualified add/remove links and
+fact withdrawal, not just their mutation classification. Supplied IDs therefore
+route to the resident owner instead of falling through to a competing PGLite open.
+Native CLI `call` tests prove this real socket handoff; actual link semantics remain
+covered by the separately composed durable-link engine qualification.
