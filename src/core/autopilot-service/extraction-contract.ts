@@ -126,7 +126,7 @@ export interface ExtractionStatus {
   failureReason?: string;
   factCount?: number;
   reservations?: readonly ExtractionReservation[];
-  publicationBlocked?: 'extraction_disabled';
+  publicationBlocked?: 'extraction_disabled' | 'ownership_domain_unqualified';
   lease?: Lease;
 }
 /** Fixed owner-injected test/provider seam; it receives no engine or credentials. */

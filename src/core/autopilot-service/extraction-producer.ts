@@ -14,18 +14,14 @@ import { BudgetExhausted } from '../budget/budget-tracker.ts';
 import { hashToken } from '../utils.ts';
 import { deny, lockService, serviceVerifier, type VerifiedService } from './authority.ts';
 import type { Lease } from './contracts.ts';
-import type { ExtractionApproval, ExtractionPlan, ExtractionProducer, ExtractionProvider, ExtractionSnapshot,
+import type { ExtractionApproval, ExtractionAuthority, ExtractionPlan, ExtractionProducer, ExtractionProvider, ExtractionSnapshot,
   ExtractionStart, ExtractionStatus, FrozenDiscoveryOutcome } from './extraction-contract.ts';
 import { buildExtractionPlan, EXTRACTION_CHILD_QUEUE, EXTRACTION_QUEUE, ExtractionIntegrityError,
   extractionScalar, freezeDiscoveryOutcome, insertExtractionArtifact, MAX_ARTIFACT_BYTES, PLAN_FILE, QUARANTINE_FILE, readExtractionArtifact, SNAPSHOT_FILE } from './extraction-plan.ts';
-import { assertRealtimeOriginOwnership, captureRealtimeRecoveryOrigin, REALTIME_RECOVERY_TASK, RealtimeOriginChangedError, RealtimeOwnershipRefusal,
+import { captureRealtimeRecoveryOrigin, REALTIME_RECOVERY_TASK, RealtimeOriginChangedError,
   realtimeRecoveryOriginResolved, validateRealtimeRecoveryOrigin } from './extraction-realtime-origin.ts';
-
-interface ExtractionAuthority {
-  version: 1; kind: 'autopilot_extraction'; clientId: string; sourceId: string; sourceIncarnation: string;
-  requestId: string; requestDigest: string; snapshotDigest: string; approvalDigest: string;
-  discoveryVersion?: 2; originDigest?: string; originFailureId?: number; originAttempt?: 1;
-}
+import type { OwnerDomainConfig } from './extraction-origin-owner.ts';
+import { assertIndexedOwner, IndexedOwnerRefusal, ownerDomainConfig, reserveIndexedParent } from './extraction-owner-index.ts';
 interface Row {
   id: number; name: string; status: string; submission_authority: ExtractionAuthority;
   data: ExtractionStart; claim_generation: string | number; lock_token: string | null;
@@ -111,6 +107,8 @@ function view(row: Row, plan?: ExtractionPlan, lease?: Lease): ExtractionStatus 
 /** No public registry entry, daemon activation, schema change or publication API. */
 interface ExtractionProducerOptions {
   enabled?: boolean; approvals: readonly ExtractionApproval[]; provider?: ExtractionProvider; leaseMs?: number;
+  /** Protected deployment domain configuration, never discovery request data. */
+  ownerDomains?: readonly OwnerDomainConfig[];
 }
 export function createExtractionProducer(engine: BrainEngine, options: ExtractionProducerOptions): ExtractionProducer {
   return createProducer(engine, options, 1);
@@ -123,6 +121,19 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
   const approvals = structuredClone(options.approvals);
   approvals.forEach(validateApproval);
   if (discoveryVersion === 2 && approvals.some(a => a.task !== REALTIME_RECOVERY_TASK || a.recipe.provenance !== 'mcp:put_page' || a.recipe.visibility !== 'private')) return invalid();
+  const domains = (options.ownerDomains ?? []).map(ownerDomainConfig);
+  if (new Set(domains.map(d => d.sourceId)).size !== domains.length) return invalid();
+  const domainFor = (snapshot: ExtractionSnapshot) => {
+    const domain = domains.find(d => d.sourceId === snapshot.sourceId && d.sourceIncarnation === snapshot.sourceIncarnation);
+    if (!domain) throw new OperationError('ownership_domain_unqualified', 'This native recovery source has no protected indexed ownership domain.');
+    return domain;
+  };
+  const indexed = async (tx: BrainEngine, row: Row, snapshot: ExtractionSnapshot) => {
+    if (snapshot.version !== 2) return;
+    if (!row.submission_authority.ownership) throw new OperationError('ownership_domain_unqualified',
+      'This retained unindexed recovery intent requires explicit protected reconciliation; its bytes were not upgraded.');
+    await assertIndexedOwner(tx, snapshot, { id: Number(row.id), authority: row.submission_authority }, domainFor(snapshot));
+  };
   const baseApprovals = approvals.map(a => ({ clientId: a.clientId, sourceId: a.sourceId, roles: a.roles,
     tasks: [{ name: a.task, requiresPublication: false, publicationOperations: [] }] }));
   const verify = serviceVerifier(engine, baseApprovals);
@@ -321,6 +332,7 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
       const existing = await engine.executeRaw<{ id: number }>('SELECT id FROM minion_jobs WHERE idempotency_key=$1', [key]);
       if (existing.length) return checked(v, a, existing[0].id, async (tx, row, snap) => {
         if (digest(input) !== row.submission_authority.requestDigest) throw new OperationError('idempotency_conflict', 'This extraction identity already names different original input.');
+        await indexed(tx, row, snap);
         return report(tx, row, await planFor(tx, row, snap));
       });
       const page = await nativeRead(bearer, a, input.slug);
@@ -332,7 +344,10 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
         if (winner) {
           const row = await retained(tx, v, a, winner.id);
           if (digest(input) !== row.submission_authority.requestDigest) throw new OperationError('idempotency_conflict', 'This extraction identity already names different original input.');
-          try { return report(tx, row, await planFor(tx, row, await snapshotFor(tx, row))); }
+          try {
+            const snap = await snapshotFor(tx, row); await indexed(tx, row, snap);
+            return report(tx, row, await planFor(tx, row, snap));
+          }
           catch (error) {
             if (!(error instanceof ExtractionIntegrityError)) throw error;
             await latch(tx, row); return error;
@@ -353,13 +368,16 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
         await sourceUnchanged(tx, snapshot);
         if (discoveryVersion === 2) {
           snapshot = { ...snapshot, version: 2, origin: await captureRealtimeRecoveryOrigin(tx, snapshot) };
-          await assertRealtimeOriginOwnership(tx, snapshot);
         }
         const authority: ExtractionAuthority = { version: 1, kind: 'autopilot_extraction', clientId: v.clientId,
           sourceId: v.sourceId, sourceIncarnation: incarnation, requestId: input.requestId, requestDigest: digest(input),
           snapshotDigest: digest(snapshot), approvalDigest: digest(a),
           ...(snapshot.version === 2 ? { discoveryVersion: 2, originDigest: digest(snapshot.origin),
             originFailureId: snapshot.origin.failure.id, originAttempt: 1 } : {}) };
+        if (snapshot.version === 2) {
+          const parent = await reserveIndexedParent(tx, snapshot, input, authority, domainFor(snapshot), v);
+          return report(tx, parent);
+        }
         const inserted = await tx.executeRaw<Row>(`INSERT INTO minion_jobs(name,queue,data,submission_authority,idempotency_key)
           VALUES($1,$2,$3::text::jsonb,$4::text::jsonb,$5) ON CONFLICT(idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING *`,
           [a.task, EXTRACTION_QUEUE, JSON.stringify(input), JSON.stringify(authority), key]);
@@ -383,6 +401,7 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
         [EXTRACTION_QUEUE, v.clientId, v.sourceId, String(discoveryVersion)]);
       if (!candidate.length) return null;
       return checked(v, a, candidate[0].id, async (tx, row, snap) => {
+        await indexed(tx, row, snap);
         await planFor(tx, row, snap);
         if (discoveryVersion === 2 && !await isFactsExtractionEnabled(tx)) return disabledClaim();
         const [eligible] = await tx.executeRaw<{ yes: boolean }>("SELECT status='waiting' OR status='active' AND lock_until<=clock_timestamp() AS yes FROM minion_jobs WHERE id=$1", [row.id]);
@@ -397,6 +416,7 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
       const { v, a } = await authenticated(bearer, 'worker');
       lease = originalLease(lease);
       return checked(v, a, lease.jobId, async (tx, row, snap) => {
+        await indexed(tx, row, snap);
         await currentLease(tx, row, lease); await planFor(tx, row, snap);
         await tx.executeRaw("UPDATE minion_jobs SET lock_until=clock_timestamp()+($2::integer * interval '1 millisecond'),updated_at=clock_timestamp() WHERE id=$1", [row.id, leaseMs]);
         return report(tx, row, undefined, lease);
@@ -406,6 +426,7 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
       const { v, a } = await authenticated(bearer, 'worker');
       lease = originalLease(lease);
       const original = await checked(v, a, lease.jobId, async (tx, row, snap) => {
+        await indexed(tx, row, snap);
         const plan = await planFor(tx, row, snap);
         if (plan) return { done: await report(tx, row, plan), snap };
         await currentLease(tx, row, lease);
@@ -418,7 +439,7 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
           sourceChanged = true;
         }
         const originResolved = snap.version === 2 && await realtimeRecoveryOriginResolved(tx, snap);
-        if (snap.version === 2) await assertRealtimeOriginOwnership(tx, snap, Number(row.id));
+        if (snap.version === 2) await indexed(tx, row, snap);
         await tx.executeRaw('UPDATE minion_jobs SET result=$2::text::jsonb,updated_at=clock_timestamp() WHERE id=$1',
           [row.id, JSON.stringify({ providerClaim: digest(lease) })]);
         return { snap, sourceChanged, originResolved };
@@ -477,9 +498,9 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
         if (snap.version === 2) {
           try {
             if (await realtimeRecoveryOriginResolved(tx, snap)) plan = buildExtractionPlan(snap, { ok: false, reason: 'origin_resolved' });
-            await assertRealtimeOriginOwnership(tx, snap, Number(row.id));
+            await indexed(tx, row, snap);
           } catch (error) {
-            if (!(error instanceof RealtimeOriginChangedError || error instanceof RealtimeOwnershipRefusal) || !providerInvoked) throw error;
+            if (!(error instanceof RealtimeOriginChangedError || error instanceof IndexedOwnerRefusal) || !providerInvoked) throw error;
             throw new QuarantineOriginFailure(quarantinedResult(original.snap, outcome, lease, error.condition), digest(lease));
           }
         }
@@ -515,6 +536,10 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
         // fault neither reads a damaged artifact nor attempts to repair it.
         if (row.result?.integrityFailure) return report(tx, row);
         const snap = await snapshotFor(tx, row);
+        if (snap.version === 2 && !row.submission_authority.ownership) return {
+          ...await report(tx, row, await planFor(tx, row, snap)), publicationBlocked: 'ownership_domain_unqualified' as const,
+        };
+        await indexed(tx, row, snap); // read-only exact control proof; never repairs a missing index
         return report(tx, row, await planFor(tx, row, snap));
       });
     },

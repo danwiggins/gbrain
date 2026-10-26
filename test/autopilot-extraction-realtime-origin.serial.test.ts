@@ -10,7 +10,9 @@ import { GBrainOAuthProvider } from '../src/core/oauth-provider.ts';
 import { sqlQueryForEngine } from '../src/core/sql-query.ts';
 import { createExtractionProducer, createRealtimeRecoveryProducer } from '../src/core/autopilot-service/extraction-producer.ts';
 import type { ExtractionApproval, ExtractionProvider, ExtractionSnapshot } from '../src/core/autopilot-service/extraction-contract.ts';
-import { captureRealtimeRecoveryOrigin, recoveryInputDigest, REALTIME_RECOVERY_TASK, validateRealtimeRecoveryOrigin } from '../src/core/autopilot-service/extraction-realtime-origin.ts';
+import { assertRealtimeOriginOwnership, captureRealtimeRecoveryOrigin, recoveryInputDigest, REALTIME_RECOVERY_TASK, validateRealtimeRecoveryOrigin } from '../src/core/autopilot-service/extraction-realtime-origin.ts';
+import { createExtractionOwnerInitializer, EXTRACTION_OWNER_PROTOCOL, type OwnerDomainConfig } from '../src/core/autopilot-service/extraction-origin-owner.ts';
+import { ownerEventKey, ownerPresenceFile } from '../src/core/autopilot-service/extraction-owner-index.ts';
 import { PLAN_FILE, QUARANTINE_FILE, SNAPSHOT_FILE, buildExtractionPlan, insertExtractionArtifact, readExtractionArtifact } from '../src/core/autopilot-service/extraction-plan.ts';
 import { writeFactsAbsorbFailure, writeFactsAbsorbLog } from '../src/core/facts/absorb-log.ts';
 import { TAKES_FENCE_BEGIN, TAKES_FENCE_END } from '../src/core/takes-fence.ts';
@@ -23,8 +25,9 @@ import { __setChatTransportForTests, resetGateway } from '../src/core/ai/gateway
 let engine: BrainEngine; let oauth: GBrainOAuthProvider; let approval: ExtractionApproval;
 let bearer: string; let slug: string; let requestId: string; let calls: number;
 let directory: string; let config: { engine: 'pglite'; database_path: string }; let open = false;
+let domain: OwnerDomainConfig;
 const input = () => ({ requestId, slug, task: REALTIME_RECOVERY_TASK });
-const make = (provider?: ExtractionProvider, leaseMs?: number) => createRealtimeRecoveryProducer(engine, { enabled: true, approvals: [approval], provider, leaseMs });
+const make = (provider?: ExtractionProvider, leaseMs?: number) => createRealtimeRecoveryProducer(engine, { enabled: true, approvals: [approval], provider, leaseMs, ownerDomains: [domain] });
 const empty: ExtractionProvider = async () => { calls++; return { ok: true, completion: 'provider', facts: [] }; };
 const one: ExtractionProvider = async snap => { calls++; return { ok: true, completion: 'provider', facts: [{
   fact: 'A synthetic origin-bound fact.', kind: 'fact', confidence: 0.37, notability: 'high', entity_slug: null,
@@ -56,6 +59,9 @@ async function historicalCopy(id: number, options: { encodedBytes?: number; comp
   const data = { ...row.data, requestId: nextRequestId };
   const authority = { ...row.submission_authority, requestId: nextRequestId, requestDigest: digest(data), snapshotDigest: digest(snapshot),
     ...(snapshot.version === 2 ? { originDigest: digest(snapshot.origin) } : {}) };
+  // Historical reconstruction has no indexed authority; never copy a live
+  // owner's private control pointers into another job and call it migration.
+  delete authority.ownership;
   const [inserted] = await engine.executeRaw<{ id: number }>(`INSERT INTO minion_jobs(name,queue,data,submission_authority,idempotency_key)
     VALUES($1,$2,$3::text::jsonb,$4::text::jsonb,$5) RETURNING id`,
     [row.name, row.queue, JSON.stringify(data), JSON.stringify(authority), `${row.queue}:${approval.clientId}:${nextRequestId}`]);
@@ -76,6 +82,13 @@ beforeAll(async () => {
   open = true;
   await engine.setConfig('sync.write_through', 'false');
   oauth = new GBrainOAuthProvider({ sql: sqlQueryForEngine(engine), transaction: fn => engine.transaction(tx => fn(sqlQueryForEngine(tx))) });
+  const [source] = await engine.executeRaw<{ incarnation: string }>("SELECT incarnation FROM sources WHERE id='default'");
+  domain = { protocol: EXTRACTION_OWNER_PROTOCOL, sourceId: 'default', sourceIncarnation: source.incarnation, deploymentEpoch: randomUUID() };
+  const bootstrap = await oauth.registerClientManual('synthetic-empty-bootstrap', ['client_credentials'], 'read write', [], 'default', ['default'], 'client_secret_post');
+  await oauth.rescopeClient(bootstrap.clientId, { allowedOperations: ['extract_facts'] });
+  const token = (await oauth.exchangeClientCredentials(bootstrap.clientId, bootstrap.clientSecret!, 'read write')).access_token;
+  await createExtractionOwnerInitializer(engine, { enabled: true, approval: { version: 1, ...domain, clientId: bootstrap.clientId,
+    mode: 'require-empty', quiescence: 'old-and-new-producers-stopped' } }).initialize(token);
 }, 60000);
 beforeEach(async () => {
   await engine.setConfig('facts.extraction_enabled', 'true');
@@ -510,7 +523,7 @@ test('two actual approved clients concurrently request one native event; exactly
   await oauth.rescopeClient(other.clientId, { allowedOperations: ['get_page', 'extract_facts'] });
   const otherBearer = (await oauth.exchangeClientCredentials(other.clientId, other.clientSecret!, 'read write')).access_token;
   const first = make(one); const second = createRealtimeRecoveryProducer(engine, { enabled: true,
-    approvals: [{ ...approval, clientId: other.clientId }], provider: one });
+    approvals: [{ ...approval, clientId: other.clientId }], provider: one, ownerDomains: [domain] });
   const secondInput = { ...input(), requestId: randomUUID() };
   const outcomes = await Promise.allSettled([first.start(bearer, input()), second.start(otherBearer, secondInput)]);
   expect(outcomes.filter(v => v.status === 'fulfilled')).toHaveLength(1);
@@ -684,7 +697,7 @@ test('fresh process resumes native OAuth and original v2 origin before its first
     const input=await Bun.stdin.json(); const engine=await createOperatorEngine(input.config); await engine.connect(input.config);
     let calls=0, failureId=null;
     try {
-      const service=createRealtimeRecoveryProducer(engine,{enabled:true,approvals:[input.approval],provider:async snap=>{
+      const service=createRealtimeRecoveryProducer(engine,{enabled:true,approvals:[input.approval],ownerDomains:[input.domain],provider:async snap=>{
         calls++; failureId=snap.origin.failure.id; return {ok:true,completion:'provider',facts:[]};
       }});
       const first=await service.discover(input.bearer,input.lease); const replay=await service.discover(input.bearer,input.lease);
@@ -693,7 +706,7 @@ test('fresh process resumes native OAuth and original v2 origin before its first
   `;
   try {
     const child = Bun.spawn([process.execPath, '-e', program], { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', cwd: process.cwd() });
-    child.stdin.write(JSON.stringify({ config, approval, bearer, lease })); child.stdin.end();
+    child.stdin.write(JSON.stringify({ config, approval, domain, bearer, lease })); child.stdin.end();
     const [output, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     expect(code).toBe(0); expect(stderr).not.toContain(bearer);
     const result = JSON.parse(output);

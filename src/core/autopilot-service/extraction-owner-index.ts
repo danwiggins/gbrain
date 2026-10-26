@@ -88,11 +88,16 @@ export function ownerPresenceFile(eventId: number): string {
 }
 export function ownerDomainConfig(raw: OwnerDomainConfig): OwnerDomainConfig {
   try {
+    const keys = Reflect.ownKeys(raw);
+    const fields = Object.getOwnPropertyDescriptors(raw);
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)
-      || Object.keys(raw).sort().join(',') !== 'deploymentEpoch,protocol,sourceId,sourceIncarnation'
-      || raw.protocol !== EXTRACTION_OWNER_PROTOCOL || !isValidSourceId(raw.sourceId)) throw new Error('Invalid protected domain');
-    return Object.freeze({ protocol: EXTRACTION_OWNER_PROTOCOL, sourceId: raw.sourceId,
-      sourceIncarnation: requireUuid(raw.sourceIncarnation), deploymentEpoch: requireUuid(raw.deploymentEpoch) });
+      || ![Object.prototype, null].includes(Object.getPrototypeOf(raw))
+      || keys.some(k => typeof k !== 'string') || keys.sort().join(',') !== 'deploymentEpoch,protocol,sourceId,sourceIncarnation'
+      || Object.values(fields).some(f => !f.enumerable || !('value' in f))) throw new Error('Invalid protected domain');
+    const values = Object.fromEntries(Object.entries(fields).map(([k, f]) => [k, f.value]));
+    if (values.protocol !== EXTRACTION_OWNER_PROTOCOL || !isValidSourceId(values.sourceId)) throw new Error('Invalid protected domain');
+    return Object.freeze({ protocol: EXTRACTION_OWNER_PROTOCOL, sourceId: values.sourceId,
+      sourceIncarnation: requireUuid(values.sourceIncarnation), deploymentEpoch: requireUuid(values.deploymentEpoch) });
   } catch { throw new OperationError('invalid_params', 'Invalid protected ownership-domain configuration.'); }
 }
 function originalSnapshot(snapshot: ExtractionSnapshot): asserts snapshot is ExtractionSnapshot & { version: 2 } {
@@ -125,6 +130,7 @@ const columns = `id,name,queue,status,idempotency_key,
   CASE WHEN octet_length(data::text)<=65536 THEN data ELSE NULL END AS data,
   CASE WHEN octet_length(submission_authority::text)<=65536 THEN submission_authority ELSE NULL END AS submission_authority`;
 async function eventState(tx: BrainEngine, snapshot: ExtractionSnapshot & { version: 2 }, config: OwnerDomainConfig) {
+  if (snapshot.sourceId !== config.sourceId || snapshot.sourceIncarnation !== config.sourceIncarnation) return deny('The protected owner domain excludes this original source.');
   const gate = await qualified(tx, config); const key = ownerEventKey(snapshot.sourceIncarnation, snapshot.origin.failure.id);
   const indices = await tx.executeRaw<IndexRow>(`SELECT ${columns} FROM minion_jobs WHERE idempotency_key=$1 LIMIT 2`, [key]);
   const present = await tx.executeRaw<{ id: number }>('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=$2 LIMIT 2',
@@ -196,10 +202,74 @@ export async function assertIndexedOwner(tx: BrainEngine, snapshot: ExtractionSn
   }
 }
 
-/** Internal new-parent reservation; write implementation follows producer integration. */
-export async function assertEventAvailable(tx: BrainEngine, snapshot: ExtractionSnapshot, config: OwnerDomainConfig): Promise<void> {
+/** Atomic new parent/index/presence reservation. Caller already holds S/A/P/E. */
+export async function reserveIndexedParent(tx: BrainEngine, snapshot: ExtractionSnapshot, input: ExtractionStart,
+  authority: ExtractionAuthority, config: OwnerDomainConfig, verified: VerifiedService): Promise<IndexedParentRow> {
   originalSnapshot(snapshot);
   const state = await eventState(tx, snapshot, config);
   if (state.index) throw new OperationError('recovery_origin_owned', 'This native event already has a retained indexed owner.',
     'Replay the original request or use separately qualified explicit retry; no state implicitly releases an owner.');
+  if (digest(input) !== authority.requestDigest || digest(snapshot) !== authority.snapshotDigest
+    || authority.clientId !== verified.clientId || authority.clientId !== snapshot.clientId
+    || verified.sourceId !== snapshot.sourceId || authority.sourceId !== snapshot.sourceId
+    || authority.sourceIncarnation !== snapshot.sourceIncarnation || authority.originDigest !== digest(snapshot.origin)
+    || authority.originFailureId !== snapshot.origin.failure.id || authority.originAttempt !== 1
+    || input.requestId !== snapshot.requestId || input.slug !== snapshot.slug || input.task !== snapshot.task
+    || authority.requestId !== snapshot.requestId || authority.discoveryVersion !== 2 || authority.ownership !== undefined) {
+    throw new TypeError('The indexed reservation requires the original validated authority and snapshot.');
+  }
+  if (jsonBytes(snapshot) > MAX_ARTIFACT_BYTES) throw new OperationError('request_too_large', 'The original extraction snapshot exceeds its encoded private artifact bound.');
+  // Sequences may retain gaps after rollback; no canonical identity is replaced.
+  const [allocated] = await tx.executeRaw<{ index_id: string | number; parent_id: string | number }>(
+    "SELECT nextval('minion_jobs_id_seq') AS index_id,nextval('minion_jobs_id_seq') AS parent_id");
+  const indexId = Number(allocated?.index_id); const parentId = Number(allocated?.parent_id);
+  if (!positive(indexId) || !positive(parentId) || indexId === parentId) throw new OperationError('storage_error', 'Native ownership identities were not allocated safely.');
+  const presence: EventPresence = { version: 1, recordType: 'event-presence', ...config,
+    gateId: state.gate.gateId, gateProofDigest: state.gate.proofDigest, indexId, indexKey: state.key,
+    eventId: snapshot.origin.failure.id, eventRecordDigest: snapshot.origin.failure.recordDigest,
+    clientId: snapshot.clientId, rootJobId: parentId, rootRequestId: snapshot.requestId,
+    rootSnapshotDigest: digest(snapshot), rootOriginDigest: digest(snapshot.origin) };
+  const data: EventOwner = { version: 1, recordType: 'event-owner', ...config,
+    gateId: state.gate.gateId, gateProofDigest: state.gate.proofDigest, indexKey: state.key,
+    eventId: snapshot.origin.failure.id, eventRecordDigest: snapshot.origin.failure.recordDigest, slug: snapshot.slug,
+    clientId: snapshot.clientId, rootJobId: parentId, rootRequestId: snapshot.requestId,
+    rootSnapshotDigest: digest(snapshot), rootOriginDigest: digest(snapshot.origin),
+    tipJobId: parentId, tipRequestId: snapshot.requestId, tipSnapshotDigest: digest(snapshot), tipOriginDigest: digest(snapshot.origin),
+    attempt: 1, links: [], presenceDigest: digest(presence) };
+  const ownership: ExtractionOwnerBinding = { version: 1, protocol: EXTRACTION_OWNER_PROTOCOL, deploymentEpoch: config.deploymentEpoch,
+    gateId: state.gate.gateId, gateProofDigest: state.gate.proofDigest, indexId, indexKey: state.key,
+    presenceDigest: digest(presence), rootJobId: parentId, rootRequestId: snapshot.requestId, attempt: 1 };
+  const control = { version: 1, kind: EXTRACTION_OWNER_KIND, recordType: 'event-owner', sourceId: snapshot.sourceId,
+    sourceIncarnation: snapshot.sourceIncarnation, controlDigest: digest(data) };
+  const parentAuthority = { ...authority, ownership };
+  if ([data, control, parentAuthority, presence].some(value => jsonBytes(value) > MAX_METADATA_BYTES)) {
+    throw new OperationError('request_too_large', 'The original ownership metadata exceeds its encoded private bound.');
+  }
+  // Check current individual-token expiry after all bounded validation, before
+  // the first write; the already-held client/token locks serialize revocation.
+  if (await lockService(tx, verified) !== snapshot.sourceIncarnation) return deny('The original source incarnation changed.');
+  const [grant] = await tx.executeRaw<{ scope: string | null; allowed_operations: string[] | null }>('SELECT scope,allowed_operations FROM oauth_clients WHERE client_id=$1', [verified.clientId]);
+  const [token] = await tx.executeRaw<{ scopes: string[] | null }>(`SELECT scopes FROM oauth_tokens WHERE token_hash=$1 AND client_id=$2
+    AND token_type='access' AND expires_at>EXTRACT(EPOCH FROM clock_timestamp())`, [verified.tokenHash, verified.clientId]);
+  if (typeof grant?.scope !== 'string' || !grant.scope.split(/\s+/).includes('read') || !token?.scopes?.includes('read')
+    || grant.allowed_operations !== null && (!grant.allowed_operations.includes('get_page') || !grant.allowed_operations.includes('extract_facts'))) {
+    return deny('The current grant excludes native recovery discovery.');
+  }
+  try {
+    await tx.executeRaw(`INSERT INTO minion_jobs(id,name,queue,status,data,submission_authority,idempotency_key)
+      VALUES($1,$2,$3,'paused',$4::text::jsonb,$5::text::jsonb,$6)`,
+      [indexId, EVENT_NAME, EXTRACTION_OWNER_QUEUE, JSON.stringify(data), JSON.stringify(control), state.key]);
+    const [parent] = await tx.executeRaw<IndexedParentRow>(`INSERT INTO minion_jobs(id,name,queue,data,submission_authority,idempotency_key)
+      VALUES($1,$2,$3,$4::text::jsonb,$5::text::jsonb,$6) RETURNING *`,
+      [parentId, input.task, EXTRACTION_QUEUE, JSON.stringify(input), JSON.stringify(parentAuthority), `${EXTRACTION_QUEUE}:${verified.clientId}:${input.requestId}`]);
+    if (!parent) throw new OperationError('storage_error', 'The indexed reservation returned no original parent.');
+    await insertExtractionArtifact(tx, parentId, SNAPSHOT_FILE, snapshot);
+    await insertExtractionArtifact(tx, state.gate.gateId, ownerPresenceFile(snapshot.origin.failure.id), presence);
+    return parent;
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === '23505') {
+      throw new OperationError('ownership_domain_conflict', 'A retained native ownership identity collided; the complete reservation was rolled back.');
+    }
+    throw error; // caller transaction rolls back all four records; never adopt a collision
+  }
 }
