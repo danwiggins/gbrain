@@ -671,7 +671,7 @@ test('owner filtering excludes separate foreign inputs before the authorized gra
   expect(await snapshot(foreign)).toEqual(foreignBefore);
 });
 
-test('owner drift after seed authorization explicitly refuses and rolls back graph control', async () => {
+test.each(['owner', 'authority', 'queue'] as const)('%s drift after seed authorization explicitly refuses and rolls back graph control', async field => {
   const owned = await queue.add('fixture-owner-drift', { __owner_client_id: 'fixture-caller' });
   const before = await graphSnapshot();
   let changed = false;
@@ -680,7 +680,9 @@ test('owner drift after seed authorization explicitly refuses and rolls back gra
       changed = true;
       // Deterministic transaction interposition; real concurrent transfer is a
       // separate PostgreSQL qualification. The refusal rolls back this hook too.
-      await tx.executeRaw("UPDATE minion_jobs SET data=jsonb_set(data,'{__owner_client_id}',to_jsonb('fixture-victim'::text)) WHERE id=$1", [owned.id]);
+      if (field === 'owner') await tx.executeRaw("UPDATE minion_jobs SET data=jsonb_set(data,'{__owner_client_id}',to_jsonb('fixture-victim'::text)) WHERE id=$1", [owned.id]);
+      if (field === 'authority') await tx.executeRaw('UPDATE minion_jobs SET submission_authority=$1::jsonb WHERE id=$2', [{ version: 1, kind: 'application', fixtureGeneration: 2 }, owned.id]);
+      if (field === 'queue') await tx.executeRaw("UPDATE minion_jobs SET queue='fixture-other-generic' WHERE id=$1", [owned.id]);
     }
   }));
   await expect(observed.cancelJobs([owned.id], { ownerClientId: 'fixture-caller' })).rejects.toMatchObject({ code: 'permission_denied' });
