@@ -79,7 +79,7 @@ test('all existing generic leaf transitions remain positive alongside private wo
     if (transition.name === 'progress') expect(row.progress).toEqual({ done: 1 });
     if (transition.name === 'tokens') expect(row.tokens_input).toBe(4);
     if (transition.name === 'renewal') {
-      const [renewed] = await engine.executeRaw<{ extended: boolean }>('SELECT lock_until > now()+interval '90 seconds' AS extended FROM minion_jobs WHERE id=$1', [id]);
+      const [renewed] = await engine.executeRaw<{ extended: boolean }>("SELECT lock_until > now()+interval '90 seconds' AS extended FROM minion_jobs WHERE id=$1", [id]);
       expect(renewed.extended).toBe(true);
     }
     if (transition.name === 'lease release') expect(row).toMatchObject({ status: 'delayed', lock_token: null });
