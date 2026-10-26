@@ -500,6 +500,7 @@ test.each(['queue', 'authority', 'data', 'name', 'priority'] as const)('replay r
   });
   await expect(raced.queue.replayJob(original.id)).rejects.toMatchObject({ code: 'permission_denied' });
   expect(raced.changed()).toBe(true);
+  if (changedSnapshot === undefined) throw new Error('Replay admission race hook did not capture its committed source change');
   expect(await graphSnapshot()).toEqual(changedSnapshot);
   expect(await engine.executeRaw('SELECT count(*)::int AS n FROM minion_jobs')).toEqual([{ n: 1 }]);
 });
