@@ -167,16 +167,19 @@ test('revision evidence is strictly bounded and remote MCP clients retain only t
 });
 
 test('repeated recovery marking preserves the first failure tuple and never backfills legacy missing evidence', () => isolated(async () => {
-  for (const includeOriginalPair of [true, false]) {
-    const { row, snapshot } = await queued('add_link', `first-failure-${includeOriginalPair}`);
+  for (const scenario of ['original-pair', 'legacy-no-pair', 'legacy-null-message']) {
+    const includeOriginalPair = scenario === 'original-pair';
+    const legacyNullMessage = scenario === 'legacy-null-message';
+    const { row, snapshot } = await queued('add_link', `first-failure-${scenario}`);
     const firstPair = { expected_revision: snapshot.revision, current_revision: randomUUID() };
     const laterPair = { expected_revision: snapshot.revision, current_revision: randomUUID() };
     const firstFailure = { code: 'revision_conflict', message: 'First captured failure',
       ...(includeOriginalPair ? { revision_conflict: firstPair } : {}) };
-    await markRecovering(operator, row, 'first', firstFailure);
+    if (legacyNullMessage) await operator.executeRaw("UPDATE persistence_requests SET state='recovering',error_code='revision_conflict',error_message=NULL WHERE id=$1", [row.id]);
+    else await markRecovering(operator, row, 'first', firstFailure);
     await markRecovering(operator, row, 'later', { code: 'revision_conflict', message: 'Later conflicting failure', revision_conflict: laterPair });
     const retained = (await getWriteRequestById(operator, row.id))!;
-    expect(retained.error_code).toBe('revision_conflict'); expect(retained.error_message).toBe('First captured failure');
+    expect(retained.error_code).toBe('revision_conflict'); expect(retained.error_message).toBe(legacyNullMessage ? null : 'First captured failure');
     expect(retained.outcome).toEqual(includeOriginalPair ? { revision_conflict: firstPair } : null);
     // Complete the same first failure so this source's FIFO is not left blocked.
     await operator.transaction(tx => completeWrite(tx, row, 'conflict', includeOriginalPair ? { revision_conflict: firstPair } : {}, firstFailure));
