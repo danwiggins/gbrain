@@ -1,4 +1,4 @@
-import { drainLastRetrievedWrites } from '../src/core/last-retrieved.ts';
+import { awaitPendingLastRetrievedWrites } from '../src/core/last-retrieved.ts';
 import { upsertSessionContextState, getSessionContextState, appendCheckpointManifest, getCheckpointManifest } from '../src/core/context/session-state.ts';
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
@@ -155,7 +155,7 @@ test('read-scoped conditional mutations are rejected before provider work', asyn
 test('runtime reads retain retrieval telemetry and scoped session/checkpoint continuity', async () => {
   for (engine of engines) {
     await operationsByName.get_page!.handler(ctx(), { slug: 'runtime/example' });
-    await drainLastRetrievedWrites();
+    await awaitPendingLastRetrievedWrites();
     const [row] = await engine.executeRaw<{ tracked: boolean }>("SELECT last_retrieved_at IS NOT NULL AS tracked FROM pages WHERE slug='runtime/example'");
     expect(row?.tracked).toBe(true);
     const session = randomUUID();

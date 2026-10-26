@@ -45,7 +45,7 @@ claimed to be protected by row triggers. A DB owner remains an operator.
 
 Managed filesystem activation is still explicit and requires quiescence, verified
 native ownership, durable root markers and the existing activation transaction.
-The factory does not silently set the activation flag or claim worktree migration.
+The factory does not silently set the activation flag or claim worktree migration. It records refusal-only canonical/default-sync/datastore roots independently of that flag; these conservative markers grant no publication authority.
 It registers refusal-only filesystem roots (including the default sync.repo_path
 fallback and selected PGLite datastore) independently of that flag. These markers
 conservatively prohibit legacy writes; they grant no ownership or publication authority.
