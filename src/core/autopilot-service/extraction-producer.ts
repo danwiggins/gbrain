@@ -173,7 +173,12 @@ export function createExtractionProducer(engine: BrainEngine, options: {
       logger: { info() {}, warn() {}, error() {} },
     });
     if (result.isError || result.content.length !== 1) return deny('The input page is not readable under the current native service grant.');
-    const page = JSON.parse(result.content[0].text) as Record<string, unknown>;
+    let page: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(result.content[0].text);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return deny('The native input projection is malformed.');
+      page = parsed as Record<string, unknown>;
+    } catch { return deny('The native input projection is malformed.'); }
     if (page.slug !== slug || page.source_id !== a.sourceId || !Number.isSafeInteger(page.id)
       || typeof page.compiled_truth !== 'string' || typeof page.revision !== 'string') return deny('The native input projection is not exact.');
     requireUuid(page.revision);
@@ -373,6 +378,9 @@ export function createExtractionProducer(engine: BrainEngine, options: {
           [EXTRACTION_QUEUE, `${EXTRACTION_QUEUE}:${v.clientId}:${requireUuid(requestId)}`, v.clientId, v.sourceId]);
         if (!found) return null;
         const row = await retained(tx, v, a, found.id, true);
+        // Current read authority is established above. Reporting a retained
+        // fault neither reads a damaged artifact nor attempts to repair it.
+        if (row.result?.integrityFailure) return view(row);
         const snap = await snapshotFor(tx, row);
         return view(row, await planFor(tx, row, snap));
       });

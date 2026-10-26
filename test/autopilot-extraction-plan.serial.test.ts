@@ -251,7 +251,7 @@ test('empty-plan integrity latch retains original plan and claim references with
   await expect(empty.discover(bearer, lease)).rejects.toMatchObject({ code: 'extraction_integrity' });
   expect((await engine.executeRaw<{ result: Record<string, unknown> }>('SELECT result FROM minion_jobs WHERE id=$1', [job.id]))[0].result)
     .toEqual({ ...before.result, integrityFailure: true });
-  await expect(empty.status(bearer, job.requestId)).rejects.toMatchObject({ code: 'extraction_integrity' });
+  expect(await empty.status(bearer, job.requestId)).toMatchObject({ state: 'failed', disposition: 'integrity-failure' });
   expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
 });
 
@@ -266,6 +266,57 @@ test('malformed latch metadata is dropped; validated references remain and never
   await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'extraction_integrity' });
   expect(calls).toBe(0);
   expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
+});
+
+test('latched status is authenticated and read-only even when the original snapshot is missing', async () => {
+  const input = request(); const job = await service.start(bearer, input); const lease = (await service.claim(bearer))!.lease!;
+  await engine.executeRaw('DELETE FROM minion_attachments WHERE job_id=$1 AND filename=$2', [job.id, SNAPSHOT_FILE]);
+  await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'extraction_integrity' });
+  const before = await engine.executeRaw('SELECT * FROM minion_jobs');
+  const attachments = await engine.executeRaw('SELECT * FROM minion_attachments');
+  expect(await service.status(bearer, input.requestId)).toMatchObject({ state: 'failed', disposition: 'integrity-failure' });
+  expect(await engine.executeRaw('SELECT * FROM minion_jobs')).toEqual(before);
+  expect(await engine.executeRaw('SELECT * FROM minion_attachments')).toEqual(attachments);
+  const client = await oauth.clientsStore.getClient(approval.clientId); await oauth.revokeToken(client!, { token: bearer });
+  await expect(service.status(bearer, input.requestId)).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(calls).toBe(0);
+});
+
+test('generic attachment reads fence parent/child queues and reserved names while preserving ordinary attachments', async () => {
+  const parent = await service.start(bearer, request()); const lease = (await service.claim(bearer))!.lease!; await service.discover(bearer, lease);
+  const [child] = await engine.executeRaw<{ id: number }>('SELECT id FROM minion_jobs WHERE queue=$1', [EXTRACTION_CHILD_QUEUE]);
+  const queue = new MinionQueue(engine);
+  for (const id of [parent.id, child.id]) {
+    await expect(queue.listAttachments(id)).rejects.toMatchObject({ code: 'permission_denied' });
+    await expect(queue.getAttachment(id, 'ordinary.json')).rejects.toMatchObject({ code: 'permission_denied' });
+  }
+  const ordinary = await queue.add('noop', {});
+  await queue.addAttachment(ordinary.id, { filename: 'normal.txt', content_type: 'text/plain', content_base64: Buffer.from('synthetic ordinary bytes').toString('base64') });
+  await engine.executeRaw(`INSERT INTO minion_attachments(job_id,filename,content_type,content,size_bytes,sha256)
+    VALUES($1,$2,'application/json',$3,2,$4)`, [ordinary.id, SNAPSHOT_FILE, Buffer.from('{}'), 'a'.repeat(64)]);
+  expect((await queue.listAttachments(ordinary.id)).map(a => a.filename)).toEqual(['normal.txt']);
+  await expect(queue.getAttachment(ordinary.id, SNAPSHOT_FILE)).rejects.toMatchObject({ code: 'permission_denied' });
+  expect((await queue.getAttachment(ordinary.id, 'normal.txt'))?.bytes.toString()).toBe('synthetic ordinary bytes');
+  await expect(queue.addAttachment(ordinary.id, { filename: {}, content_type: 'text/plain', content_base64: 'eA==' } as never))
+    .rejects.toMatchObject({ code: 'invalid_params' });
+});
+
+test('caller renewal remains live concurrently with a slow provider beyond the original lease deadline', async () => {
+  let enter!: () => void; let release!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const slow = createExtractionProducer(engine, { enabled: true, approvals: [approval], leaseMs: 4000,
+    provider: async () => { enter(); await gate; return { ok: true, completion: 'provider', facts: [] }; } });
+  const job = await slow.start(bearer, request()); const lease = (await slow.claim(bearer))!.lease!;
+  const [original] = await engine.executeRaw<{ deadline: string }>('SELECT lock_until::text AS deadline FROM minion_jobs WHERE id=$1', [job.id]);
+  const pending = slow.discover(bearer, lease);
+  try {
+    await entered;
+    await Bun.sleep(2300); expect((await slow.renew(bearer, lease)).state).toBe('active');
+    await Bun.sleep(2300); expect((await slow.renew(bearer, lease)).state).toBe('active');
+    expect((await engine.executeRaw<{ elapsed: boolean }>('SELECT clock_timestamp()>$1::timestamptz AS elapsed', [original.deadline]))[0].elapsed).toBe(true);
+    release(); expect(await pending).toMatchObject({ state: 'completed', disposition: 'provider-empty' });
+  } finally { release(); await pending.catch(() => {}); }
 });
 
 test('legacy attachments and prune cannot replace or remove original snapshot, plan or child lineage', async () => {

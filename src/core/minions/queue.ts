@@ -2381,6 +2381,15 @@ export class MinionQueue {
    */
   async addAttachment(jobId: number, input: AttachmentInput): Promise<Attachment> {
     await this.ensureSchema();
+    try {
+      const fields = Object.getOwnPropertyDescriptors(input);
+      const stringField = (key: keyof AttachmentInput): string => {
+        const value = fields[key];
+        if (!value || !('value' in value) || typeof value.value !== 'string') throw new Error('invalid field');
+        return value.value;
+      };
+      input = { filename: stringField('filename'), content_type: stringField('content_type'), content_base64: stringField('content_base64') };
+    } catch { throw new OperationError('invalid_params', 'Attachment fields must be plain strings.'); }
 
     if (typeof input.filename === 'string' && input.filename.startsWith(RESERVED_EXTRACTION_PREFIX)) {
       throw new OperationError('permission_denied', 'Reserved extraction artifacts require the authenticated producer.');
@@ -2412,6 +2421,9 @@ export class MinionQueue {
       throw new Error(`attachment validation failed: ${result.error}`);
     }
     const { filename, content_type, bytes, size_bytes, sha256 } = result.normalized;
+    if (filename.startsWith(RESERVED_EXTRACTION_PREFIX)) {
+      throw new OperationError('permission_denied', 'Reserved extraction artifacts require the authenticated producer.');
+    }
 
     const rows = await this.engine.executeRaw<Record<string, unknown>>(
       `INSERT INTO minion_attachments (job_id, filename, content_type, content, size_bytes, sha256)
@@ -2424,12 +2436,13 @@ export class MinionQueue {
 
   /** List attachments for a job (metadata only, no bytes). */
   async listAttachments(jobId: number): Promise<Attachment[]> {
+    await this.assertGenericAttachmentJob(jobId);
     const rows = await this.engine.executeRaw<Record<string, unknown>>(
       `SELECT id, job_id, filename, content_type, storage_uri, size_bytes, sha256, created_at
        FROM minion_attachments
-       WHERE job_id = $1
+       WHERE job_id = $1 AND left(filename,length($2::text))<>$2
        ORDER BY created_at ASC, id ASC`,
-      [jobId]
+      [jobId, RESERVED_EXTRACTION_PREFIX]
     );
     return rows.map(rowToAttachment);
   }
@@ -2439,6 +2452,9 @@ export class MinionQueue {
    * The bytes are returned as a Buffer (Uint8Array under the hood).
    */
   async getAttachment(jobId: number, filename: string): Promise<{ meta: Attachment; bytes: Buffer } | null> {
+    if (typeof filename !== 'string') throw new OperationError('invalid_params', 'An attachment filename must be a string.');
+    if (filename.startsWith(RESERVED_EXTRACTION_PREFIX)) throw new OperationError('permission_denied', 'Reserved extraction artifacts require the authenticated producer.');
+    await this.assertGenericAttachmentJob(jobId);
     const rows = await this.engine.executeRaw<Record<string, unknown>>(
       `SELECT id, job_id, filename, content_type, storage_uri, size_bytes, sha256, created_at, content
        FROM minion_attachments
@@ -2460,6 +2476,13 @@ export class MinionQueue {
       bytes = Buffer.from(raw as ArrayBuffer);
     }
     return { meta, bytes };
+  }
+
+  private async assertGenericAttachmentJob(jobId: number): Promise<void> {
+    const [job] = await this.engine.executeRaw<{ queue: string }>('SELECT queue FROM minion_jobs WHERE id=$1', [jobId]);
+    if (job && [EXTRACTION_QUEUE, EXTRACTION_CHILD_QUEUE].includes(job.queue)) {
+      throw new OperationError('permission_denied', 'Extraction artifacts require their authenticated producer.');
+    }
   }
 
   /** Delete an attachment by job + filename. Returns true if a row was removed. */

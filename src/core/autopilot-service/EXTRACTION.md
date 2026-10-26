@@ -61,6 +61,16 @@ second receipt ledger. Missing/changed artifacts or child reservations latch a
 sanitized integrity fault when an authorized mutation resumes the task. A
 savepoint rolls back partial preparation before retaining that latch. Status
 uses an enforced read-only snapshot and never creates a plan or sends work.
+After an integrity fault, authenticated status reports the retained fault
+without reading damaged artifact bytes or attempting repair. Generic attachment
+reads also refuse both workflow queues and hide/refuse reserved artifact names.
+These are internal confidentiality guards; no remote attachment exposure has
+been established by this component review.
+
+The caller must renew its lease while awaiting a slow provider and abort provider
+work if renewal fails. A focused native test renews concurrently past the initial
+deadline; stale claims still cannot freeze late output. No automatic heartbeat
+or production worker is implied by constructing this component.
 
 Existing legacy workers reject these new authority kinds globally while any
 such task is nonterminal. Coexistence, bounded backlog, cancellation/fairness,
