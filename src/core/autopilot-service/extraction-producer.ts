@@ -17,18 +17,34 @@ import type { Lease } from './contracts.ts';
 import type { ExtractionApproval, ExtractionPlan, ExtractionProducer, ExtractionProvider, ExtractionSnapshot,
   ExtractionStart, ExtractionStatus, FrozenDiscoveryOutcome } from './extraction-contract.ts';
 import { buildExtractionPlan, EXTRACTION_CHILD_QUEUE, EXTRACTION_QUEUE, ExtractionIntegrityError,
-  extractionScalar, freezeDiscoveryOutcome, insertExtractionArtifact, MAX_ARTIFACT_BYTES, PLAN_FILE, readExtractionArtifact, SNAPSHOT_FILE } from './extraction-plan.ts';
-import { captureRealtimeRecoveryOrigin, REALTIME_RECOVERY_TASK, realtimeRecoveryOriginResolved, validateRealtimeRecoveryOrigin } from './extraction-realtime-origin.ts';
+  extractionScalar, freezeDiscoveryOutcome, insertExtractionArtifact, MAX_ARTIFACT_BYTES, PLAN_FILE, QUARANTINE_FILE, readExtractionArtifact, SNAPSHOT_FILE } from './extraction-plan.ts';
+import { assertRealtimeOriginOwnership, captureRealtimeRecoveryOrigin, REALTIME_RECOVERY_TASK, RealtimeOriginChangedError,
+  realtimeRecoveryOriginResolved, validateRealtimeRecoveryOrigin } from './extraction-realtime-origin.ts';
 
 interface ExtractionAuthority {
   version: 1; kind: 'autopilot_extraction'; clientId: string; sourceId: string; sourceIncarnation: string;
   requestId: string; requestDigest: string; snapshotDigest: string; approvalDigest: string;
-  discoveryVersion?: 2; originDigest?: string;
+  discoveryVersion?: 2; originDigest?: string; originFailureId?: number; originAttempt?: 1;
 }
 interface Row {
   id: number; name: string; status: string; submission_authority: ExtractionAuthority;
   data: ExtractionStart; claim_generation: string | number; lock_token: string | null;
-  result: { planDigest?: string; integrityFailure?: boolean; claimDigest?: string; providerClaim?: string } | null;
+  result: { planDigest?: string; quarantineDigest?: string; integrityFailure?: boolean; claimDigest?: string; providerClaim?: string } | null;
+}
+class QuarantineOriginFailure extends ExtractionIntegrityError {
+  constructor(readonly artifact: Record<string, unknown>, readonly claimDigest: string) { super(); }
+}
+function quarantinedResult(snap: ExtractionSnapshot, outcome: FrozenDiscoveryOutcome, lease: Lease, condition: string): Record<string, unknown> {
+  const references = { version: 1, condition, snapshotDigest: digest(snap),
+    originDigest: snap.version === 2 ? digest(snap.origin) : null, claimDigest: digest(lease),
+    outcomeDigest: digest(outcome), encodedOutcomeBytes: jsonBytes(outcome) };
+  const full = { ...references, retention: 'full-sanitized-outcome', outcome };
+  return jsonBytes(full) <= MAX_ARTIFACT_BYTES ? full
+    : { ...references, retention: 'digest-only-capacity-refusal', reason: 'artifact_capacity', fullOutcomeRetained: false };
+}
+function disabledClaim(): never {
+  throw new OperationError('extraction_disabled', 'Automatic extraction is disabled; no work was claimed.',
+    'Use bounded polling backoff and retry after the operator re-enables extraction. Existing intent and lease are unchanged.');
 }
 const invalid = (): never => { throw new OperationError('invalid_params', 'Invalid original extraction request.'); };
 function originalInput(raw: ExtractionStart): ExtractionStart {
@@ -76,7 +92,9 @@ function view(row: Row, plan?: ExtractionPlan, lease?: Lease): ExtractionStatus 
   const a = row.submission_authority;
   const result: ExtractionStatus = { id: Number(row.id), requestId: a.requestId, sourceId: a.sourceId,
     state: row.status, snapshotDigest: a.snapshotDigest, ...(lease ? { lease } : {}) };
-  if (row.result?.integrityFailure) return { ...result, disposition: 'integrity-failure' };
+  if (row.result?.integrityFailure) return { ...result, disposition: 'integrity-failure',
+    ...(typeof row.result.quarantineDigest === 'string' && /^[0-9a-f]{64}$/.test(row.result.quarantineDigest)
+      ? { quarantineDigest: row.result.quarantineDigest } : {}) };
   if (!plan) return result;
   result.planDigest = digest(plan);
   result.reservations = plan.reservations;
@@ -104,7 +122,7 @@ export function createRealtimeRecoveryProducer(engine: BrainEngine, options: Ext
 function createProducer(engine: BrainEngine, options: ExtractionProducerOptions, discoveryVersion: 1 | 2): ExtractionProducer {
   const approvals = structuredClone(options.approvals);
   approvals.forEach(validateApproval);
-  if (discoveryVersion === 2 && approvals.some(a => a.task !== REALTIME_RECOVERY_TASK || a.recipe.provenance !== 'mcp:put_page')) return invalid();
+  if (discoveryVersion === 2 && approvals.some(a => a.task !== REALTIME_RECOVERY_TASK || a.recipe.provenance !== 'mcp:put_page' || a.recipe.visibility !== 'private')) return invalid();
   const baseApprovals = approvals.map(a => ({ clientId: a.clientId, sourceId: a.sourceId, roles: a.roles,
     tasks: [{ name: a.task, requiresPublication: false, publicationOperations: [] }] }));
   const verify = serviceVerifier(engine, baseApprovals);
@@ -174,7 +192,9 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
       || snap.promptSha256 !== sha256(snap.prompt)) throw new ExtractionIntegrityError();
     if (snap.version === 2) {
       validateRealtimeRecoveryOrigin(snap);
-      if (digest(snap.origin) !== a.originDigest) throw new ExtractionIntegrityError();
+      if (digest(snap.origin) !== a.originDigest || a.originFailureId !== undefined && a.originFailureId !== snap.origin.failure.id
+        || a.originAttempt !== undefined && a.originAttempt !== 1
+        || snap.origin.policy.eligibilityInput !== undefined && (a.originFailureId === undefined || a.originAttempt !== 1)) throw new ExtractionIntegrityError();
     }
     return snap;
   };
@@ -253,7 +273,7 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
     const retained: Record<string, string | boolean> = { integrityFailure: true };
     // Keep original recovery references, including empty plans with no child
     // pointer. A retained hash never authorizes replay past this latched fault.
-    for (const key of ['planDigest', 'claimDigest', 'providerClaim'] as const) {
+    for (const key of ['planDigest', 'quarantineDigest', 'claimDigest', 'providerClaim'] as const) {
       const value = row.result?.[key];
       if (typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)) retained[key] = value;
     }
@@ -275,11 +295,19 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
         // Roll back any partial artifact/child insertion before committing the
         // integrity latch. The original snapshot remains outside this savepoint.
         await tx.executeRaw('ROLLBACK TO SAVEPOINT extraction_checked');
+        if (error instanceof QuarantineOriginFailure) {
+          const quarantineDigest = await insertExtractionArtifact(tx, Number(row.id), QUARANTINE_FILE, error.artifact);
+          row.result = { ...row.result, quarantineDigest, claimDigest: error.claimDigest };
+        }
         await latch(tx, row);
         return error;
       }
     });
-    if (result instanceof ExtractionIntegrityError) throw result;
+    if (result instanceof ExtractionIntegrityError) {
+      // The internal carrier contains private output only until durable custody.
+      // Never expose that carrier (or its enumerable artifact) to a caller/logger.
+      throw result instanceof QuarantineOriginFailure ? new ExtractionIntegrityError() : result;
+    }
     return result;
   };
   return Object.freeze({
@@ -323,11 +351,15 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
           providerRouting: null };
         if (snapshot.providerRequest.disposition === 'provider') snapshot.providerRouting = factsExtractionRoutingDescriptor();
         await sourceUnchanged(tx, snapshot);
-        if (discoveryVersion === 2) snapshot = { ...snapshot, version: 2, origin: await captureRealtimeRecoveryOrigin(tx, snapshot) };
+        if (discoveryVersion === 2) {
+          snapshot = { ...snapshot, version: 2, origin: await captureRealtimeRecoveryOrigin(tx, snapshot) };
+          await assertRealtimeOriginOwnership(tx, snapshot);
+        }
         const authority: ExtractionAuthority = { version: 1, kind: 'autopilot_extraction', clientId: v.clientId,
           sourceId: v.sourceId, sourceIncarnation: incarnation, requestId: input.requestId, requestDigest: digest(input),
           snapshotDigest: digest(snapshot), approvalDigest: digest(a),
-          ...(snapshot.version === 2 ? { discoveryVersion: 2, originDigest: digest(snapshot.origin) } : {}) };
+          ...(snapshot.version === 2 ? { discoveryVersion: 2, originDigest: digest(snapshot.origin),
+            originFailureId: snapshot.origin.failure.id, originAttempt: 1 } : {}) };
         const inserted = await tx.executeRaw<Row>(`INSERT INTO minion_jobs(name,queue,data,submission_authority,idempotency_key)
           VALUES($1,$2,$3::text::jsonb,$4::text::jsonb,$5) ON CONFLICT(idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING *`,
           [a.task, EXTRACTION_QUEUE, JSON.stringify(input), JSON.stringify(authority), key]);
@@ -340,13 +372,17 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
     },
     async claim(bearer: string) {
       const { v, a } = await authenticated(bearer, 'worker');
+      if (discoveryVersion === 2) {
+        await live(engine, v, true);
+        if (!await isFactsExtractionEnabled(engine)) return disabledClaim();
+      }
       const candidate = await engine.executeRaw<{ id: number }>(`SELECT id FROM minion_jobs WHERE queue=$1
         AND submission_authority->>'clientId'=$2 AND submission_authority->>'sourceId'=$3
         AND (status='waiting' OR status='active' AND lock_until<=clock_timestamp()) ORDER BY id LIMIT 1`, [EXTRACTION_QUEUE, v.clientId, v.sourceId]);
       if (!candidate.length) return null;
       return checked(v, a, candidate[0].id, async (tx, row, snap) => {
         await planFor(tx, row, snap);
-        if (discoveryVersion === 2 && !await isFactsExtractionEnabled(tx)) return null;
+        if (discoveryVersion === 2 && !await isFactsExtractionEnabled(tx)) return disabledClaim();
         const [eligible] = await tx.executeRaw<{ yes: boolean }>("SELECT status='waiting' OR status='active' AND lock_until<=clock_timestamp() AS yes FROM minion_jobs WHERE id=$1", [row.id]);
         if (!eligible?.yes) return null;
         const [claimed] = await tx.executeRaw<Row>(`UPDATE minion_jobs SET status='active',claim_generation=claim_generation+1,
@@ -373,13 +409,14 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
         await currentLease(tx, row, lease);
         if (discoveryVersion === 2 && !await isFactsExtractionEnabled(tx)) return { done: await report(tx, row), snap };
         if (row.result?.providerClaim === digest(lease)) return { done: await report(tx, row), snap };
-        const originResolved = snap.version === 2 && await realtimeRecoveryOriginResolved(tx, snap);
         let sourceChanged = false;
         try { await sourceUnchanged(tx, snap); }
         catch (error) {
           if (!(error instanceof PageRevisionConflictError)) throw error;
           sourceChanged = true;
         }
+        const originResolved = snap.version === 2 && await realtimeRecoveryOriginResolved(tx, snap);
+        if (snap.version === 2) await assertRealtimeOriginOwnership(tx, snap, Number(row.id));
         await tx.executeRaw('UPDATE minion_jobs SET result=$2::text::jsonb,updated_at=clock_timestamp() WHERE id=$1',
           [row.id, JSON.stringify({ providerClaim: digest(lease) })]);
         return { snap, sourceChanged, originResolved };
@@ -401,6 +438,7 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
         }
       }
       let outcome: FrozenDiscoveryOutcome;
+      let providerInvoked = false;
       try {
         if (original.originResolved) outcome = { ok: false, reason: 'origin_resolved' };
         else if (original.snap.version === 2 && !original.snap.origin.policy.eligibility.ok) outcome = {
@@ -410,7 +448,7 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
         }
         else if (original.snap.providerMode !== providerMode) outcome = { ok: false, reason: 'recipe_changed' };
         else if (signal?.aborted) outcome = { ok: false, reason: 'aborted' };
-        else outcome = freezeDiscoveryOutcome(await provider(structuredClone(original.snap), signal), original.snap);
+        else { providerInvoked = true; outcome = freezeDiscoveryOutcome(await provider(structuredClone(original.snap), signal), original.snap); }
       } catch (error) {
         outcome = { ok: false, reason: error instanceof BudgetExhausted ? 'budget_exhausted'
           : error instanceof OperationError && error.code === 'recipe_changed' ? 'recipe_changed'
@@ -434,7 +472,15 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
           plan = buildExtractionPlan(snap, { ok: false, reason: 'source_changed' });
         }
         if (row.result?.providerClaim !== digest(lease)) throw new ExtractionIntegrityError();
-        if (snap.version === 2 && await realtimeRecoveryOriginResolved(tx, snap)) plan = buildExtractionPlan(snap, { ok: false, reason: 'origin_resolved' });
+        if (snap.version === 2) {
+          try {
+            if (await realtimeRecoveryOriginResolved(tx, snap)) plan = buildExtractionPlan(snap, { ok: false, reason: 'origin_resolved' });
+            await assertRealtimeOriginOwnership(tx, snap, Number(row.id));
+          } catch (error) {
+            if (!(error instanceof RealtimeOriginChangedError) || !providerInvoked) throw error;
+            throw new QuarantineOriginFailure(quarantinedResult(original.snap, outcome, lease, error.condition), digest(lease));
+          }
+        }
         const planDigest = await insertExtractionArtifact(tx, Number(row.id), PLAN_FILE, plan);
         for (const reservation of plan.reservations) {
           const childAuthority = { version: 1, kind: 'autopilot_extraction_child', clientId: v.clientId,

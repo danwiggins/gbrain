@@ -109,7 +109,8 @@ constructor snapshots; changing them requires controlled reconstruction.
 ## True recovery-v2 origin checkpoint
 
 The separate code-owned createRealtimeRecoveryProducer factory is default-off
-and fixes task realtime-absorb-recovery-v2 and source mcp:put_page. It requires
+and fixes task realtime-absorb-recovery-v2, source mcp:put_page and private fact
+visibility. Generic v1 visibility policy is unchanged. It requires
 both native get_page and extract_facts when the OAuth operation ceiling is set.
 It does not register an ordinary operation. It selects an actual latest
 unresolved facts:absorb native ingest_log row for the authenticated source and
@@ -129,20 +130,30 @@ The baseline policy is source=mcp:put_page, source_session=null and context=null
 DB-only dates use import-time defaults; entity-page facts preserve a fact date
 or use import time. The policy is frozen before provider; a later concrete
 publisher must freeze the actual import default once in immutable intent.
-Failure created_at is never used as a fact event date. Native eligibility
-(including dream, short-body and subagent exclusions) is reused unchanged from
-the production pin. Ineligible outcomes are explicit skips, not provider runs.
+Failure created_at is never used as a fact event date. The production pin's
+eligibility predicate is reused, but its input here is the authenticated
+get_page projection, which may omit protected/private content. The origin
+explicitly records eligibilityInput=authenticated-get_page-projection and
+permanentEligibilityAcknowledgment=false. A projected too-short result is NOT
+proof that the full source page is permanently ineligible. Ineligible outcomes
+are source-bound discovery skips, not provider runs or permanent recovery
+acknowledgments. Actual trusted private-input/full baseline parity remains a
+required gate; this checkpoint does not widen reads or waive old functionality.
 
-The current facts.extraction_enabled flag is checked before start/provider.
-Disabled start has no task; disabled existing work remains pending without a
-provider call and can resume the same original lease/input after reenable.
+The current facts.extraction_enabled flag is checked before capture/provider;
+capture derives its recorded policy from its own live read. Disabled start has
+no task. Disabled claim returns a distinct extraction_disabled refusal before
+candidate/client/job locking (and rechecks authoritatively before claiming).
+Workers must use bounded polling backoff. Disabled existing work remains pending
+without a provider call and can resume the same original lease/input after
+reenable while that lease is still live; expiry requires a new legitimate claim.
 Already-billed private results remain frozen if disabled midflight; status and
 resume expose publicationBlocked=extraction_disabled. That flag is an explicit
 current publication condition, not permission to execute a canonical effect.
 Future admission and apply must independently recheck the current kill switch.
 
-Missing/changed captured native events latch integrity; a prior recovery of the
-captured event creates a bounded origin_resolved refusal. Newer failures never
+Missing/changed captured native events before provider work latch integrity;
+a prior recovery of the captured event creates a bounded origin_resolved refusal. Newer failures never
 replace the frozen cutoff. This checkpoint writes NO recovery tombstone.
 A later acknowledgment/backlog protocol MUST cover only the captured failure
 ID/cutoff and actual owning canonical fact receipts. A timestamp-only tombstone
@@ -156,3 +167,43 @@ remain the same; no DDL, journal admission, canonical fact apply, background
 scheduler or production phase is enabled here. Actual realtime baseline
 restoration still requires native receipt-gated publication/tombstones and
 separate scheduling, recovery, retention and backend qualification.
+
+## Native origin ownership and private quarantine checkpoint
+
+Each native failure has at most one retained discovery owner for its source
+incarnation, across approved clients. Source/client guards precede the exact
+page guard, then the existing native failure row's exclusive lock. That lock
+serializes ownership lookup and job insertion without new DDL. Ownership is
+derived from the retained, hash-validated snapshot/origin, not merely trusted
+from the query field. Changed or inconsistent owner metadata refuses new work.
+The original caller UUID key, job, source snapshot, plan and child UUIDs remain.
+Same-request replay returns original state; a new request cannot replace ANY
+existing owner, including failed/completed discovery or pending/unknown work.
+Explicit bounded replaceFailed is a separate immediately required next slice;
+there is no implicit terminal-state release or retry implementation here.
+Old valid experimental v2 data remains unchanged; absent projection labels are
+conservatively unqualified for permanent acknowledgment, never filled in or
+upgraded to a full-source claim. Generic v1 is never an origin owner.
+
+If a native marker disappears/changes after provider computation, still-valid
+original actor/lease checks precede storage of a distinct private quarantined
+result artifact and integrity latch. Partial normal preparation rolls back;
+there is no accepted plan, child publication or tombstone. The quarantine keeps
+sanitized output and original snapshot/origin/claim references under the existing
+reserved BYTEA retention boundary. The thrown error contains no private output.
+Repeated calls cannot run the provider again or replace the quarantine. If the
+full encoded capsule exceeds4MiB, it stores ONLY explicit digest/encoded-size
+capacity-refusal metadata and does not claim the full output can be recovered.
+Status may expose the validated quarantine digest, which is custody metadata,
+not an accepted receipt or recoverability guarantee. Revocation/expiry/source/
+lease loss and database failures never use this path as an authorization bypass.
+No in-tree ordinary ingest-log pruner was established by the source review;
+future event retention must preserve or explicitly handle this lineage.
+
+Ongoing new page writes are a separate mandatory migration gate. The current
+native page backstop/outbox may explicitly skip writer_coordinator_required,
+and legacy failure logging can be fenced by the ordinary runtime. Restoring old
+failure backlog is insufficient. A later distinct actual native-commit origin
+and protected service publisher must cover fresh write->work->native fact
+receipt, without fabricated legacy facts:absorb events or a raw SQL escape.
+Original-author/session/private data ceilings remain explicit pending contracts.

@@ -84,6 +84,8 @@ export interface ExtractionStatus {
   state: string;
   snapshotDigest: string;
   planDigest?: string;
+  /** Private quarantine pointer, not a claim the full output is recoverable. */
+  quarantineDigest?: string;
   disposition?: 'facts-prepared' | 'provider-empty' | 'skipped' | 'provider-failure' | 'discovery-refused' | 'integrity-failure';
   skipReason?: string;
   failureReason?: string;

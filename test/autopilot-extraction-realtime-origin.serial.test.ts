@@ -10,9 +10,12 @@ import { GBrainOAuthProvider } from '../src/core/oauth-provider.ts';
 import { sqlQueryForEngine } from '../src/core/sql-query.ts';
 import { createExtractionProducer, createRealtimeRecoveryProducer } from '../src/core/autopilot-service/extraction-producer.ts';
 import type { ExtractionApproval, ExtractionProvider, ExtractionSnapshot } from '../src/core/autopilot-service/extraction-contract.ts';
-import { REALTIME_RECOVERY_TASK } from '../src/core/autopilot-service/extraction-realtime-origin.ts';
-import { PLAN_FILE, SNAPSHOT_FILE, buildExtractionPlan } from '../src/core/autopilot-service/extraction-plan.ts';
-import { writeFactsAbsorbFailure } from '../src/core/facts/absorb-log.ts';
+import { captureRealtimeRecoveryOrigin, REALTIME_RECOVERY_TASK, validateRealtimeRecoveryOrigin } from '../src/core/autopilot-service/extraction-realtime-origin.ts';
+import { PLAN_FILE, QUARANTINE_FILE, SNAPSHOT_FILE, buildExtractionPlan } from '../src/core/autopilot-service/extraction-plan.ts';
+import { writeFactsAbsorbFailure, writeFactsAbsorbLog } from '../src/core/facts/absorb-log.ts';
+import { TAKES_FENCE_BEGIN, TAKES_FENCE_END } from '../src/core/takes-fence.ts';
+import { isFactsBackstopEligible } from '../src/core/facts/eligibility.ts';
+import { isFactsExtractionEnabled } from '../src/core/facts/extract.ts';
 import { digest, sha256 } from '../src/core/persistence/digest.ts';
 import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
 import { __setChatTransportForTests, resetGateway } from '../src/core/ai/gateway.ts';
@@ -61,7 +64,10 @@ afterAll(async () => {
 }, 60000);
 
 test('actual native failure selection is durably bound before provider, without copying failure body or publishing', async () => {
-  const failureId = await nativeFailure(); let observed: ExtractionSnapshot | undefined;
+  await writeFactsAbsorbLog(engine, slug, 'gateway_error', 'PRIVATE_FAILURE_BODY_CANARY', 'default');
+  const [raw] = await engine.executeRaw<{ id: number; summary: string }>("SELECT id,summary FROM ingest_log WHERE source_ref=$1 AND source_type='facts:absorb' ORDER BY id DESC LIMIT 1", [slug]);
+  expect(raw.summary).toContain('PRIVATE_FAILURE_BODY_CANARY');
+  const failureId = Number(raw.id); let observed: ExtractionSnapshot | undefined;
   const service = make(async snap => {
     observed = snap;
     const [job] = await engine.executeRaw<{ id: number }>("SELECT id FROM minion_jobs WHERE submission_authority->>'requestId'=$1", [requestId]);
@@ -184,6 +190,183 @@ test('real default native parser freezes a valid origin plan, not a seeded posit
   expect(await service.discover(bearer, lease)).toMatchObject({ state: 'completed', disposition: 'provider-empty' });
   expect((await artifact(started.id, SNAPSHOT_FILE)).origin.failure.sourceRef).toBe(slug); expect(transportCalls).toBe(1);
   expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
+});
+
+test.each(['task', 'provenance', 'visibility'] as const)('v2 factory refuses unsupported %s before any task/provider', field => {
+  const changed = field === 'task' ? { ...approval, task: 'unqualified-task' }
+    : { ...approval, recipe: { ...approval.recipe, ...(field === 'provenance' ? { provenance: 'mcp:extract_facts' } : { visibility: 'world' as const }) } };
+  expect(() => createRealtimeRecoveryProducer(engine, { enabled: true, approvals: [changed], provider: empty }))
+    .toThrow(expect.objectContaining({ code: 'invalid_params' }));
+  expect(calls).toBe(0);
+});
+
+test('two actual approved clients concurrently request one native event; exactly one owner/provider survives', async () => {
+  await nativeFailure();
+  const other = await oauth.registerClientManual('second-native-recovery', ['client_credentials'], 'read write', [], 'default', ['default'], 'client_secret_post');
+  await oauth.rescopeClient(other.clientId, { allowedOperations: ['get_page', 'extract_facts'] });
+  const otherBearer = (await oauth.exchangeClientCredentials(other.clientId, other.clientSecret!, 'read write')).access_token;
+  const first = make(one); const second = createRealtimeRecoveryProducer(engine, { enabled: true,
+    approvals: [{ ...approval, clientId: other.clientId }], provider: one });
+  const secondInput = { ...input(), requestId: randomUUID() };
+  const outcomes = await Promise.allSettled([first.start(bearer, input()), second.start(otherBearer, secondInput)]);
+  expect(outcomes.filter(v => v.status === 'fulfilled')).toHaveLength(1);
+  const rejected = outcomes.find(v => v.status === 'rejected') as PromiseRejectedResult;
+  expect(rejected.reason).toMatchObject({ code: 'recovery_origin_owned' }); expect(calls).toBe(0);
+  const index = outcomes[0].status === 'fulfilled' ? 0 : 1;
+  const owner = index === 0 ? first : second; const ownerBearer = index === 0 ? bearer : otherBearer;
+  const ownerInput = index === 0 ? input() : secondInput;
+  const started = await owner.start(ownerBearer, ownerInput);
+  const lease = (await owner.claim(ownerBearer))!.lease!;
+  expect(await owner.discover(ownerBearer, lease)).toMatchObject({ state: 'waiting-children', factCount: 1 }); expect(calls).toBe(1);
+  await expect(first.start(bearer, { ...input(), requestId: randomUUID() })).rejects.toMatchObject({ code: 'recovery_origin_owned' });
+  await expect(second.start(otherBearer, { ...input(), requestId: randomUUID() })).rejects.toMatchObject({ code: 'recovery_origin_owned' });
+  expect((await owner.start(ownerBearer, ownerInput)).snapshotDigest).toBe(started.snapshotDigest); expect(calls).toBe(1);
+});
+
+test.each(['completed', 'failed'] as const)('retained %s owner cannot be implicitly replaced by a changed request', async state => {
+  await nativeFailure(); const service = make(state === 'completed' ? empty : async () => { calls++; return { ok: false, reason: 'provider_error' }; });
+  const started = await service.start(bearer, input()); const lease = (await service.claim(bearer))!.lease!;
+  expect((await service.discover(bearer, lease)).state).toBe(state);
+  const before = await artifact(started.id, SNAPSHOT_FILE);
+  await expect(service.start(bearer, { ...input(), requestId: randomUUID() })).rejects.toMatchObject({ code: 'recovery_origin_owned' });
+  expect(await artifact(started.id, SNAPSHOT_FILE)).toEqual(before); expect(calls).toBe(1);
+});
+
+test.each(['originFailureId', 'originDigest'] as const)('corrupt owner %s refuses a new intent instead of hiding the old owner', async field => {
+  await nativeFailure(); const service = make(empty); const started = await service.start(bearer, input());
+  await engine.executeRaw('UPDATE minion_jobs SET submission_authority=jsonb_set(submission_authority,$2::text[],$3::text::jsonb) WHERE id=$1',
+    [started.id, [field], JSON.stringify(field === 'originFailureId' ? 999999999 : '0'.repeat(64))]);
+  await expect(service.start(bearer, { ...input(), requestId: randomUUID() })).rejects.toMatchObject({ code: 'extraction_integrity' });
+  expect(calls).toBe(0);
+  expect(await engine.executeRaw("SELECT id FROM minion_jobs WHERE data->>'slug'=$1", [slug])).toHaveLength(1);
+});
+
+test.each(['deleted', 'tampered'] as const)('post-provider native marker %s retains sanitized private quarantine and no accepted effects', async mode => {
+  const id = await nativeFailure();
+  const service = make(async snap => {
+    const outcome = await one(snap);
+    if (mode === 'deleted') await engine.executeRaw('DELETE FROM ingest_log WHERE id=$1', [id]);
+    else await engine.executeRaw("UPDATE ingest_log SET summary='changed after provider' WHERE id=$1", [id]);
+    return outcome;
+  });
+  const started = await service.start(bearer, input()); const lease = (await service.claim(bearer))!.lease!;
+  let failure: unknown;
+  try { await service.discover(bearer, lease); } catch (error) { failure = error; }
+  expect(failure).toMatchObject({ code: 'extraction_integrity' });
+  expect(JSON.stringify(failure)).not.toContain('A synthetic origin-bound fact.');
+  expect(Object.prototype.hasOwnProperty.call(failure, 'artifact')).toBe(false);
+  const quarantine = await artifact(started.id, QUARANTINE_FILE);
+  expect(quarantine).toMatchObject({ condition: mode === 'deleted' ? 'origin_missing' : 'origin_changed', retention: 'full-sanitized-outcome',
+    snapshotDigest: started.snapshotDigest, outcome: { ok: true, facts: [{ confidence: 0.37, source: 'mcp:put_page' }] } });
+  expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=$2', [started.id, PLAN_FILE])).toHaveLength(0);
+  expect(await engine.executeRaw('SELECT id FROM minion_jobs WHERE parent_job_id=$1', [started.id])).toHaveLength(0);
+  expect(await service.status(bearer, requestId)).toMatchObject({ state: 'failed', disposition: 'integrity-failure', quarantineDigest: digest(quarantine) });
+  await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'extraction_integrity' }); expect(calls).toBe(1);
+  expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
+});
+
+test('oversized post-provider quarantine is explicit digest/size-only refusal, never claims full output recovery', async () => {
+  const id = await nativeFailure(); approval = { ...approval, recipe: { ...approval.recipe, maxFacts: 25 } };
+  const service = make(async snap => {
+    const outcome = await one(snap); if (!outcome.ok || outcome.completion !== 'provider') throw new Error('Expected fact');
+    await engine.executeRaw('DELETE FROM ingest_log WHERE id=$1', [id]);
+    return { ...outcome, facts: Array.from({ length: 25 }, () => ({ ...outcome.facts[0], fact: '\u6e2c'.repeat(16000), context: '\u6e2c'.repeat(65536) })) };
+  });
+  const started = await service.start(bearer, input()); const lease = (await service.claim(bearer))!.lease!;
+  await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'extraction_integrity' });
+  const quarantine = await artifact(started.id, QUARANTINE_FILE);
+  expect(quarantine).toMatchObject({ retention: 'digest-only-capacity-refusal', reason: 'artifact_capacity', fullOutcomeRetained: false });
+  expect(quarantine.encodedOutcomeBytes).toBeGreaterThan(4194304); expect(quarantine.outcomeDigest).toMatch(/^[0-9a-f]{64}$/);
+  expect(quarantine.outcome).toBeUndefined(); expect(JSON.stringify(quarantine).length).toBeLessThan(1024); expect(calls).toBe(1);
+});
+
+test('revoked actor cannot use marker damage to obtain a quarantine write', async () => {
+  const id = await nativeFailure(); const client = await oauth.clientsStore.getClient(approval.clientId);
+  const service = make(async snap => {
+    const outcome = await one(snap); await engine.executeRaw('DELETE FROM ingest_log WHERE id=$1', [id]);
+    await oauth.revokeToken(client!, { token: bearer }); return outcome;
+  });
+  const started = await service.start(bearer, input()); const lease = (await service.claim(bearer))!.lease!;
+  await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=$2', [started.id, QUARANTINE_FILE])).toHaveLength(0);
+  expect(calls).toBe(1);
+});
+
+test('database failure at the post-provider marker read propagates without an origin-missing quarantine', async () => {
+  await nativeFailure(); const transaction = engine.transaction.bind(engine);
+  const unavailable = new Error('SYNTHETIC_MARKER_READ_DATABASE_FAILURE'); let providerFinished = false;
+  engine.transaction = fn => transaction(async tx => {
+    const execute = tx.executeRaw;
+    tx.executeRaw = new Proxy(execute, { apply(target, self, args) {
+      if (providerFinished && String(args[0]).includes('FROM ingest_log f')) throw unavailable;
+      return Reflect.apply(target, self, args);
+    } });
+    try { return await fn(tx); } finally { tx.executeRaw = execute; }
+  });
+  try {
+    const service = make(async snap => { const outcome = await one(snap); providerFinished = true; return outcome; });
+    const started = await service.start(bearer, input()); const lease = (await service.claim(bearer))!.lease!;
+    await expect(service.discover(bearer, lease)).rejects.toBe(unavailable);
+    expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=$2', [started.id, QUARANTINE_FILE])).toHaveLength(0);
+    expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=$2', [started.id, PLAN_FILE])).toHaveLength(0);
+    expect((await engine.executeRaw<{ status: string }>('SELECT status FROM minion_jobs WHERE id=$1', [started.id]))[0].status).toBe('active');
+    expect(calls).toBe(1);
+  } finally { engine.transaction = transaction; }
+});
+
+test('projected ineligibility is explicitly non-permanent and never widens the private input read', async () => {
+  const full = `Visible.\n${TAKES_FENCE_BEGIN}\n${'PRIVATE_BODY_CANARY '.repeat(20)}\n${TAKES_FENCE_END}`;
+  expect(isFactsBackstopEligible(slug, { type: 'note', compiled_truth: full, frontmatter: {} })).toEqual({ ok: true });
+  const before = await engine.readPageSnapshot(slug, { sourceId: 'default' });
+  await engine.putPage(slug, { ...before!.page, compiled_truth: full }, { sourceId: 'default', expectedRevision: before!.revision });
+  await nativeFailure(); const service = make(empty); const started = await service.start(bearer, input());
+  const snap = await artifact(started.id, SNAPSHOT_FILE);
+  expect(snap.prompt).not.toContain('PRIVATE_BODY_CANARY'); expect(snap.prompt.trim().length).toBeLessThan(80);
+  expect(snap.origin.policy).toMatchObject({ eligibilityInput: 'authenticated-get_page-projection', permanentEligibilityAcknowledgment: false,
+    eligibility: { ok: false, reason: 'too_short' } });
+  const lease = (await service.claim(bearer))!.lease!;
+  expect(await service.discover(bearer, lease)).toMatchObject({ disposition: 'skipped', skipReason: 'eligibility_failed:too_short' }); expect(calls).toBe(0);
+  expect(await engine.executeRaw("SELECT id FROM ingest_log WHERE source_ref=$1 AND source_type='facts:absorb-recovered'", [slug])).toHaveLength(0);
+});
+
+test('disabled claim refuses distinctly before a candidate/locking transaction and preserves the original task', async () => {
+  await nativeFailure(); const service = make(empty); const started = await service.start(bearer, input());
+  await engine.setConfig('facts.extraction_enabled', 'false'); const before = await engine.executeRaw('SELECT * FROM minion_jobs WHERE id=$1', [started.id]);
+  const transaction = engine.transaction.bind(engine); let transactions = 0;
+  engine.transaction = async fn => { transactions++; return transaction(fn); };
+  try { await expect(service.claim(bearer)).rejects.toMatchObject({ code: 'extraction_disabled' }); }
+  finally { engine.transaction = transaction; }
+  expect(transactions).toBe(0); expect(await engine.executeRaw('SELECT * FROM minion_jobs WHERE id=$1', [started.id])).toEqual(before); expect(calls).toBe(0);
+});
+
+test.each(['missing', 'truthy', 'extra', 'long-reason', 'selectedAt'] as const)('origin validator rejects exact malformed %s metadata', async mode => {
+  await nativeFailure(); const service = make(empty); const started = await service.start(bearer, input());
+  const snap = await artifact(started.id, SNAPSHOT_FILE);
+  if (mode === 'missing') delete snap.origin.policy.eligibility;
+  if (mode === 'truthy') snap.origin.policy.eligibility = { ok: 'true' };
+  if (mode === 'extra') snap.origin.policy.eligibility = { ok: true, reason: 'unexpected' };
+  if (mode === 'long-reason') snap.origin.policy.eligibility = { ok: false, reason: 'x'.repeat(513) };
+  if (mode === 'selectedAt') snap.origin.selectedAt = 'not-a-native-time';
+  expect(() => validateRealtimeRecoveryOrigin(snap)).toThrow(expect.objectContaining({ code: 'extraction_integrity' }));
+  expect(calls).toBe(0);
+});
+
+test('origin capture itself derives current enabled state after an earlier true observation', async () => {
+  await nativeFailure(); const service = make(empty); const started = await service.start(bearer, input());
+  const snap = await artifact(started.id, SNAPSHOT_FILE);
+  await engine.transaction(async tx => {
+    expect(await isFactsExtractionEnabled(tx)).toBe(true);
+    await tx.setConfig('facts.extraction_enabled', 'false');
+    await expect(captureRealtimeRecoveryOrigin(tx, snap)).rejects.toMatchObject({ code: 'extraction_disabled' });
+  });
+  expect(await artifact(started.id, SNAPSHOT_FILE)).toEqual(snap); expect(calls).toBe(0);
+});
+
+test('status with absent enabled flag is read-only and never materializes a config default', async () => {
+  await nativeFailure(); const service = make(empty); const started = await service.start(bearer, input());
+  await engine.executeRaw("DELETE FROM config WHERE key='facts.extraction_enabled'");
+  expect(await service.status(bearer, requestId)).toEqual(started);
+  expect(await engine.executeRaw("SELECT key FROM config WHERE key='facts.extraction_enabled'")).toHaveLength(0); expect(calls).toBe(0);
 });
 
 test('fresh process resumes native OAuth and original v2 origin before its first provider, then replays without another run', async () => {

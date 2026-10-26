@@ -8,6 +8,7 @@ import { RESERVED_EXTRACTION_PREFIX } from './extraction-contract.ts';
 export { EXTRACTION_QUEUE, EXTRACTION_CHILD_QUEUE, RESERVED_EXTRACTION_PREFIX } from './extraction-contract.ts';
 export const SNAPSHOT_FILE = `${RESERVED_EXTRACTION_PREFIX}snapshot.json`;
 export const PLAN_FILE = `${RESERVED_EXTRACTION_PREFIX}plan.json`;
+export const QUARANTINE_FILE = `${RESERVED_EXTRACTION_PREFIX}quarantined-result.json`;
 export const MAX_ARTIFACT_BYTES = 4 * 1024 * 1024;
 export class ExtractionIntegrityError extends OperationError {
   constructor() { super('extraction_integrity', 'The original extraction artifact or reservation no longer matches its retained authority.'); }

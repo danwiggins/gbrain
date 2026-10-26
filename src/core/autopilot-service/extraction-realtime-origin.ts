@@ -2,9 +2,10 @@ import type { BrainEngine } from '../engine.ts';
 import { OperationError } from '../ops/contract.ts';
 import type { PageType } from '../types.ts';
 import { isFactsBackstopEligible } from '../facts/eligibility.ts';
+import { isFactsExtractionEnabled } from '../facts/extract.ts';
 import { digest, sha256 } from '../persistence/digest.ts';
 import type { ExtractionSnapshot } from './extraction-contract.ts';
-import { ExtractionIntegrityError, extractionScalar } from './extraction-plan.ts';
+import { EXTRACTION_QUEUE, ExtractionIntegrityError, extractionScalar, readExtractionArtifact, SNAPSHOT_FILE } from './extraction-plan.ts';
 
 export const REALTIME_RECOVERY_TASK = 'realtime-absorb-recovery-v2';
 export interface RealtimeRecoveryOrigin {
@@ -21,6 +22,8 @@ export interface RealtimeRecoveryOrigin {
   cutoff: { failureId: number; createdAt: string };
   inputDigest: string;
   policy: { enabledAtSelection: true; eligibility: { ok: true } | { ok: false; reason: string };
+    /** Absent old experimental v2 records remain unqualified, never upgraded. */
+    eligibilityInput?: 'authenticated-get_page-projection'; permanentEligibilityAcknowledgment?: false;
     databaseTime: 'import-time-default'; entityPageTime: 'fact-date-or-import-time-default'; context: null };
 }
 interface FailureRow {
@@ -30,12 +33,13 @@ interface FailureRow {
 // Serialize in SQL at microsecond precision, independent of driver Date parsing
 // and session timezone. Never round to JS milliseconds for lineage comparison.
 const UTC_TIME = (column: string) => `to_char(${column} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
+const canonicalTime = (value: unknown): value is string => typeof value === 'string'
+  && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/.test(value) && Number.isFinite(Date.parse(value));
 const failureColumns = `f.id,f.source_id,f.source_type,f.source_ref,${UTC_TIME('f.created_at')} AS created_at,
   CASE WHEN octet_length(f.summary)<=65536 THEN f.summary ELSE NULL END AS summary,f.pages_updated`;
 function failureProjection(row: FailureRow) {
   if (!Number.isSafeInteger(Number(row.id)) || Number(row.id) <= 0 || row.source_type !== 'facts:absorb'
-    || typeof row.created_at !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/.test(row.created_at)
-    || !Number.isFinite(Date.parse(row.created_at)) || row.summary === null
+    || !canonicalTime(row.created_at) || row.summary === null
     || !Array.isArray(row.pages_updated) || row.pages_updated.length > 64) throw new ExtractionIntegrityError();
   const value = { id: Number(row.id), sourceId: extractionScalar(row.source_id, 255),
     sourceType: 'facts:absorb' as const, sourceRef: extractionScalar(row.source_ref, 255),
@@ -59,27 +63,52 @@ export function validateRealtimeRecoveryOrigin(snapshot: ExtractionSnapshot): vo
     || snapshot.origin.failure.sourceId !== snapshot.sourceId || snapshot.origin.failure.sourceRef !== snapshot.slug
     || snapshot.origin.failure.sourceType !== 'facts:absorb' || snapshot.origin.cutoff.failureId !== snapshot.origin.failure.id
     || snapshot.origin.cutoff.createdAt !== snapshot.origin.failure.createdAt
+    || !Number.isSafeInteger(snapshot.origin.failure.id) || snapshot.origin.failure.id <= 0
+    || !canonicalTime(snapshot.origin.failure.createdAt) || !canonicalTime(snapshot.origin.selectedAt)
+    || !/^[0-9a-f]{64}$/.test(snapshot.origin.failure.recordDigest) || !/^[0-9a-f]{64}$/.test(snapshot.origin.failure.summaryDigest)
     || !snapshot.origin.policy || snapshot.origin.policy.enabledAtSelection !== true
     || snapshot.origin.policy.context !== null || snapshot.origin.policy.databaseTime !== 'import-time-default'
-    || snapshot.origin.policy.entityPageTime !== 'fact-date-or-import-time-default') throw new ExtractionIntegrityError();
+    || snapshot.origin.policy.entityPageTime !== 'fact-date-or-import-time-default'
+    || snapshot.origin.policy.eligibilityInput !== undefined && snapshot.origin.policy.eligibilityInput !== 'authenticated-get_page-projection'
+    || snapshot.origin.policy.permanentEligibilityAcknowledgment !== undefined && snapshot.origin.policy.permanentEligibilityAcknowledgment !== false) throw new ExtractionIntegrityError();
+  const eligibility = snapshot.origin.policy.eligibility;
+  if (!eligibility || typeof eligibility !== 'object' || Array.isArray(eligibility)
+    || (eligibility.ok === true ? Object.keys(eligibility).join(',') !== 'ok'
+      : eligibility.ok !== false || Object.keys(eligibility).sort().join(',') !== 'ok,reason')) throw new ExtractionIntegrityError();
+  if (!eligibility.ok) {
+    try { extractionScalar(eligibility.reason, 512); }
+    catch { throw new ExtractionIntegrityError(); }
+  }
 }
 /** Caller already holds live credential/source and original page guards. */
 export async function captureRealtimeRecoveryOrigin(tx: BrainEngine, snapshot: ExtractionSnapshot): Promise<RealtimeRecoveryOrigin> {
+  if (!await isFactsExtractionEnabled(tx)) throw new OperationError('extraction_disabled', 'Automatic extraction is currently disabled; no native origin was captured.');
   const [row] = await tx.executeRaw<FailureRow>(`SELECT ${failureColumns} FROM ingest_log f
     WHERE f.source_id=$1 AND f.source_ref=$2 AND f.source_type='facts:absorb'
       AND NOT EXISTS (SELECT 1 FROM ingest_log r WHERE r.source_type='facts:absorb-recovered'
         AND r.source_id=f.source_id AND r.source_ref=f.source_ref AND r.created_at>=f.created_at)
-    ORDER BY f.created_at DESC,f.id DESC LIMIT 1 FOR SHARE OF f`, [snapshot.sourceId, snapshot.slug]);
+    ORDER BY f.created_at DESC,f.id DESC LIMIT 1 FOR UPDATE OF f`, [snapshot.sourceId, snapshot.slug]);
   if (!row) throw new OperationError('recovery_origin_missing', 'No unresolved native facts absorption failure names this source page.');
-  const failure = failureProjection(row);
+  let failure;
+  try { failure = failureProjection(row); }
+  catch (error) {
+    if (!(error instanceof ExtractionIntegrityError) && !(error instanceof OperationError && error.code === 'invalid_params')) throw error;
+    throw new OperationError('recovery_origin_invalid', 'The native failure metadata is outside the bounded recovery origin contract.');
+  }
   const [clock] = await tx.executeRaw<{ now: string }>(`SELECT ${UTC_TIME('clock_timestamp()')} AS now`);
+  const type = extractionScalar(snapshot.projection.type, 255) as PageType;
+  const eligibility = isFactsBackstopEligible(snapshot.slug, { type, compiled_truth: snapshot.prompt,
+    frontmatter: snapshot.projection.frontmatter as Record<string, unknown> ?? {} });
+  if (!eligibility.ok) extractionScalar(eligibility.reason, 512);
   return { version: 2, producer: REALTIME_RECOVERY_TASK, source: 'mcp:put_page', sourceSession: null,
     context: null, sourceRef: snapshot.slug, selectedAt: clock.now, failure,
     cutoff: { failureId: failure.id, createdAt: failure.createdAt }, inputDigest: recoveryInputDigest(snapshot),
-    policy: { enabledAtSelection: true, eligibility: isFactsBackstopEligible(snapshot.slug, {
-      type: snapshot.projection.type as PageType, compiled_truth: snapshot.prompt,
-      frontmatter: snapshot.projection.frontmatter as Record<string, unknown> ?? {} }),
+    policy: { enabledAtSelection: true, eligibility, eligibilityInput: 'authenticated-get_page-projection',
+      permanentEligibilityAcknowledgment: false,
       databaseTime: 'import-time-default', entityPageTime: 'fact-date-or-import-time-default', context: null } };
+}
+export class RealtimeOriginChangedError extends ExtractionIntegrityError {
+  constructor(readonly condition: 'origin_missing' | 'origin_changed') { super(); }
 }
 /** Validate the captured row; never substitute a later native failure or page. */
 export async function realtimeRecoveryOriginResolved(tx: BrainEngine, snapshot: ExtractionSnapshot): Promise<boolean> {
@@ -87,11 +116,55 @@ export async function realtimeRecoveryOriginResolved(tx: BrainEngine, snapshot: 
   if (snapshot.version !== 2) throw new ExtractionIntegrityError();
   const origin = snapshot.origin;
   const [row] = await tx.executeRaw<FailureRow>(`SELECT ${failureColumns} FROM ingest_log f
-    WHERE f.id=$1 AND f.source_id=$2 AND f.source_ref=$3 AND f.source_type='facts:absorb' FOR SHARE OF f`,
+    WHERE f.id=$1 AND f.source_id=$2 AND f.source_ref=$3 AND f.source_type='facts:absorb' FOR UPDATE OF f`,
     [origin.failure.id, snapshot.sourceId, snapshot.slug]);
-  if (!row || digest(failureProjection(row)) !== digest(origin.failure)) throw new ExtractionIntegrityError();
+  if (!row) throw new RealtimeOriginChangedError('origin_missing');
+  let current;
+  try { current = failureProjection(row); }
+  catch (error) {
+    if (!(error instanceof ExtractionIntegrityError) && !(error instanceof OperationError && error.code === 'invalid_params')) throw error;
+    throw new RealtimeOriginChangedError('origin_changed');
+  }
+  if (digest(current) !== digest(origin.failure)) throw new RealtimeOriginChangedError('origin_changed');
   const resolved = await tx.executeRaw(`SELECT 1 FROM ingest_log r WHERE r.source_type='facts:absorb-recovered'
     AND r.source_id=$1 AND r.source_ref=$2 AND r.created_at>=$3::timestamptz LIMIT 1`,
     [snapshot.sourceId, snapshot.slug, origin.failure.createdAt]);
   return resolved.length > 0;
+}
+
+/** Existing page -> native event lock serializes global ownership across clients. */
+export async function assertRealtimeOriginOwnership(tx: BrainEngine, snapshot: ExtractionSnapshot, ownJobId?: number): Promise<void> {
+  validateRealtimeRecoveryOrigin(snapshot);
+  if (snapshot.version !== 2) throw new ExtractionIntegrityError();
+  const rows = await tx.executeRaw<{ id: number; name: string; data: Record<string, unknown>; submission_authority: Record<string, unknown> }>(
+    `SELECT id,name,data,submission_authority FROM minion_jobs WHERE queue=$1 AND
+      (((submission_authority->>'sourceId'=$2 OR submission_authority->>'sourceIncarnation'=$3)
+        AND (data->>'slug'=$4 OR submission_authority->>'originFailureId'=$5)) OR id=$6) ORDER BY id`,
+    [EXTRACTION_QUEUE, snapshot.sourceId, snapshot.sourceIncarnation, snapshot.slug, String(snapshot.origin.failure.id), ownJobId ?? null]);
+  const owners: number[] = [];
+  for (const row of rows) {
+    const a = row.submission_authority;
+    if (!a || a.version !== 1 || a.kind !== 'autopilot_extraction' || !row.data
+      || typeof a.snapshotDigest !== 'string' || a.requestDigest !== digest(row.data)) throw new ExtractionIntegrityError();
+    const original = await readExtractionArtifact<ExtractionSnapshot>(tx, Number(row.id), SNAPSHOT_FILE, a.snapshotDigest);
+    if (!original || typeof original !== 'object' || original.clientId !== a.clientId || original.sourceId !== a.sourceId || original.sourceIncarnation !== a.sourceIncarnation
+      || original.slug !== row.data.slug || original.requestId !== a.requestId || original.requestId !== row.data.requestId
+      || original.task !== row.name || original.task !== row.data.task || typeof original.prompt !== 'string'
+      || original.promptSha256 !== sha256(original.prompt)) throw new ExtractionIntegrityError();
+    if (original.version === 1) {
+      if (a.discoveryVersion !== undefined || a.originDigest !== undefined || a.originFailureId !== undefined) throw new ExtractionIntegrityError();
+      continue;
+    }
+    validateRealtimeRecoveryOrigin(original);
+    if (original.version !== 2 || a.discoveryVersion !== 2 || a.originDigest !== digest(original.origin)
+      || a.originFailureId !== undefined && a.originFailureId !== original.origin.failure.id
+      || a.originAttempt !== undefined && a.originAttempt !== 1
+      || original.origin.policy.eligibilityInput !== undefined && (a.originFailureId === undefined || a.originAttempt !== 1)) throw new ExtractionIntegrityError();
+    if (original.sourceIncarnation === snapshot.sourceIncarnation && original.origin.failure.id === snapshot.origin.failure.id) owners.push(Number(row.id));
+  }
+  if (ownJobId !== undefined) {
+    if (owners.length !== 1 || owners[0] !== ownJobId) throw new ExtractionIntegrityError();
+  } else if (owners.length > 1) throw new ExtractionIntegrityError();
+  else if (owners.length) throw new OperationError('recovery_origin_owned', 'This native failure already has a retained discovery owner.',
+    'Replay its original request. A different request cannot replace completed, failed, pending or unknown work; explicit qualified retry is required.');
 }
