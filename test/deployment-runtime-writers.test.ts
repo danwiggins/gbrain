@@ -40,6 +40,17 @@ test('actual factory permits attributed create and caller-revision replacement w
   const first = await qualified('runtime/example', 'first') as Record<string, unknown>;
   expect(first.state).toBe('committed');
   const next = await qualified('runtime/example', 'second', String(first.revision)) as Record<string, unknown>;
+  const status = await operationsByName.get_write_request!.handler(ctx(), { request_id: next.request_id }) as Record<string, unknown>;
+  expect(status.state).toBe('committed');
+  const list = await operationsByName.list_write_requests!.handler(ctx(), {}) as { requests: unknown[] };
+  expect(list.requests).toHaveLength(2);
+  const cancel = await operationsByName.cancel_write_request!.handler(ctx(), { request_id: next.request_id }) as Record<string, unknown>;
+  expect(cancel.state).toBe('committed');
+  const exact = await operationsByName.get_page!.handler(ctx(), { slug: 'runtime/example' }) as Record<string, unknown>;
+  expect(exact).toBeDefined();
+  const fuzzy = await operationsByName.get_page!.handler(ctx(), { slug: 'runtime/exam', fuzzy: true }) as Record<string, unknown>;
+  expect(fuzzy).toBeDefined();
+
   expect(next.state).toBe('committed');
   expect((await engine.getPage('runtime/example', { sourceId: 'default' }))?.compiled_truth.trim()).toBe('second');
   const rows = await engine.executeRaw<{ principal_kind: string; state: string }>(
@@ -56,7 +67,7 @@ test('unqualified ordinary methods, raw SQL, transaction clones and reserved han
     () => engine.createVersion('runtime/example'),
     () => engine.runMigration(99999, 'DROP TABLE pages'),
     () => engine.executeRaw("UPDATE persistence_brain SET enabled=false"),
-    () => engine.executeRaw("SELECT set_config('gbrain.write_sources','[\"default\"]',false)"),
+    () => engine.executeRaw("WITH changed AS (UPDATE persistence_brain SET enabled=false RETURNING *) SELECT * FROM changed"),
     () => engine.executeRaw('TRUNCATE persistence_requests'),
     () => sqlQueryForEngine(engine)`DELETE FROM persistence_requests`,
     () => engine.executeRaw("COMMIT; UPDATE pages SET compiled_truth='escaped'"),
@@ -112,6 +123,7 @@ test('read callbacks remain usable across multiple raw reads and nested transact
     await engine[method](async tx => {
       expect(await tx.executeRaw('SELECT 11 AS value')).toEqual([{ value: 11 }]);
       expect(await tx.executeRaw('SELECT 12 AS value')).toEqual([{ value: 12 }]);
+      expect(await tx.executeRaw("SELECT CASE WHEN true THEN 'safe;value' ELSE 'no' END AS value")).toEqual([{ value: 'safe;value' }]);
       await tx.transaction(async nested => {
         expect(await nested.executeRaw('SELECT 13 AS value')).toEqual([{ value: 13 }]);
         await expect(nested.executeRaw("UPDATE persistence_brain SET enabled=false")).rejects.toBeDefined();

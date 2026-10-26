@@ -1,3 +1,4 @@
+import { persistenceEngine } from '../core/persistence/deployment-runtime.ts';
 import { HARNESS_ADAPTERS } from '../core/harness/registry.ts';
 /**
  * gbrain agent register — mint a scoped OAuth client + access token and print
@@ -422,6 +423,7 @@ export async function runAgentRegister(engine: BrainEngine | null, args: string[
   const url = urlResult.url;
   const urlWarning = urlResult.warning ?? null;
 
+  engine = persistenceEngine(engine); // Explicit local operator credential enrollment.
   const sql = sqlQueryForEngine(engine);
 
   try {

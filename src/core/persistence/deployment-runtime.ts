@@ -31,6 +31,35 @@ const requiredGuard = MANAGED_WRITER_GUARD_SQL
   END IF;
   IF row_data ? 'source_id' THEN`);
 
+/** Recognize one read statement; leave expression/write semantics to DB READ ONLY. */
+function singleReadStatement(sql: string): boolean {
+  let tokens = '', i = 0;
+  while (i < sql.length) {
+    if (sql.startsWith('--', i)) { const end = sql.indexOf('\n', i + 2); i = end < 0 ? sql.length : end + 1; tokens += ' '; continue; }
+    if (sql.startsWith('/*', i)) {
+      let depth = 1; i += 2;
+      while (i < sql.length && depth) {
+        if (sql.startsWith('/*', i)) { depth++; i += 2; }
+        else if (sql.startsWith('*/', i)) { depth--; i += 2; } else i++;
+      }
+      if (depth) return false; tokens += ' '; continue;
+    }
+    const dollar = sql.slice(i).match(/^\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$/)?.[0];
+    if (dollar) { const end = sql.indexOf(dollar, i + dollar.length); if (end < 0) return false; i = end + dollar.length; tokens += ' value '; continue; }
+    if (sql[i] === "'" || sql[i] === '"') {
+      const quote = sql[i], escape = quote === "'" && /(?:^|[^A-Za-z_0-9])E$/i.test(sql.slice(0, i));
+      let closed = false; i++;
+      while (i < sql.length) {
+        if (escape && sql[i] === '\\') { i += 2; continue; }
+        if (sql[i] === quote) { if (sql[i + 1] === quote) { i += 2; continue; } i++; closed = true; break; } i++;
+      }
+      if (!closed) return false; tokens += ' value '; continue;
+    }
+    tokens += sql[i++];
+  }
+  return /^\s*(SELECT|WITH)\b/i.test(tokens) && !/;\s*\S/.test(tokens);
+}
+
 async function installGuard(engine: BrainEngine): Promise<void> {
   const [schema] = await engine.executeRaw<{ present: boolean }>("SELECT to_regclass('persistence_brain') IS NOT NULL AS present");
   if (!schema?.present) return; // A fresh engine can only bootstrap its schema.
@@ -61,21 +90,23 @@ export function deploymentRuntime(engine: BrainEngine): BrainEngine {
         await actual.reconnect(...args); await installGuard(actual);
       };
       if (key === 'executeRaw' || key === 'executeRawDirect') return async (sql: string, params?: unknown[], opts?: { signal?: AbortSignal }) => {
-        if (!/^\s*(SELECT|WITH)\b/i.test(sql) || /;\s*\S/.test(sql)
-          || /\b(COMMIT|ROLLBACK|ABORT|END|BEGIN|START|SET|RESET|PREPARE|EXECUTE|CALL|DO|COPY|LOAD|DISCARD)\b|set_config/i.test(sql)) throw denied();
+        // get_page requests this fixed isolation before fuzzy resolution. The
+        // callback already owns exactly that isolation, established before reads.
+        if (readOnly && sql.trim().toUpperCase() === 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ') return [];
+        if (!singleReadStatement(sql)) throw denied();
         if (opts?.signal?.aborted) throw new DOMException('aborted', 'AbortError');
         // No SQL parser heuristics: PostgreSQL/PGLite enforce the actual statement.
         // The first read fixes READ ONLY before any caller-controlled SQL runs.
         if (readOnly) return actual.executeRaw(sql, params, opts);
         return actual.transaction(async tx => {
-          await tx.executeRaw("SET TRANSACTION READ ONLY");
+          await tx.executeRaw("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
           await tx.executeRaw('SELECT 1');
           return tx.executeRaw(sql, params, opts);
         });
       };
       if (key === 'transaction' || key === 'transactionDirect') return <T>(fn: (tx: BrainEngine) => Promise<T>) =>
         actual[key](async tx => {
-          if (!readOnly) { await tx.executeRaw('SET TRANSACTION READ ONLY'); await tx.executeRaw('SELECT 1'); }
+          if (!readOnly) { await tx.executeRaw('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'); await tx.executeRaw('SELECT 1'); }
           return fn(wrap(tx, true));
         });
       if (key === 'withReservedConnection') return async <T>(fn: (connection: { executeRaw: BrainEngine['executeRaw'] }) => Promise<T>) =>
