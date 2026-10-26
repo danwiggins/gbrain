@@ -6,9 +6,9 @@ import { slugUnderBoundPrefixes, validatePageSlug } from '../ops/context.ts';
 import { GBrainOAuthProvider } from '../oauth-provider.ts';
 import { sqlQueryForEngine } from '../sql-query.ts';
 import { lockPageKeys } from '../page-state/guards.ts';
-import { assertPageRevision } from '../page-state/types.ts';
+import { assertPageRevision, PageRevisionConflictError } from '../page-state/types.ts';
 import { deploymentRuntime } from '../persistence/deployment-runtime.ts';
-import { digest, requireUuid, sha256 } from '../persistence/digest.ts';
+import { digest, jsonBytes, requireUuid, sha256 } from '../persistence/digest.ts';
 import { dispatchToolCall } from '../../mcp/dispatch.ts';
 import { BudgetExhausted } from '../budget/budget-tracker.ts';
 import { deny, lockService, serviceVerifier, type VerifiedService } from './authority.ts';
@@ -16,7 +16,7 @@ import type { Lease } from './contracts.ts';
 import type { ExtractionApproval, ExtractionPlan, ExtractionProducer, ExtractionProvider, ExtractionSnapshot,
   ExtractionStart, ExtractionStatus, FrozenDiscoveryOutcome } from './extraction-contract.ts';
 import { buildExtractionPlan, EXTRACTION_CHILD_QUEUE, EXTRACTION_QUEUE, ExtractionIntegrityError,
-  extractionScalar, freezeDiscoveryOutcome, insertExtractionArtifact, PLAN_FILE, readExtractionArtifact, SNAPSHOT_FILE } from './extraction-plan.ts';
+  extractionScalar, freezeDiscoveryOutcome, insertExtractionArtifact, MAX_ARTIFACT_BYTES, PLAN_FILE, readExtractionArtifact, SNAPSHOT_FILE } from './extraction-plan.ts';
 
 interface ExtractionAuthority {
   version: 1; kind: 'autopilot_extraction'; clientId: string; sourceId: string; sourceIncarnation: string;
@@ -78,7 +78,10 @@ function view(row: Row, plan?: ExtractionPlan, lease?: Lease): ExtractionStatus 
   result.planDigest = digest(plan);
   result.reservations = plan.reservations;
   const o = plan.outcome;
-  if (!o.ok) { result.disposition = 'provider-failure'; result.failureReason = o.reason; }
+  if (!o.ok) {
+    result.disposition = ['source_changed', 'artifact_capacity'].includes(o.reason) ? 'discovery-refused' : 'provider-failure';
+    result.failureReason = o.reason;
+  }
   else if (o.completion === 'skipped') { result.disposition = 'skipped'; result.skipReason = o.skipReason; result.factCount = 0; }
   else { result.disposition = o.facts.length ? 'facts-prepared' : 'provider-empty'; result.factCount = o.facts.length; }
   return result;
@@ -326,18 +329,38 @@ export function createExtractionProducer(engine: BrainEngine, options: {
         if (plan) return { done: view(row, plan), snap };
         await currentLease(tx, row, lease);
         if (row.result?.providerClaim === digest(lease)) return { done: view(row), snap };
+        let sourceChanged = false;
+        try { await sourceUnchanged(tx, snap); }
+        catch (error) {
+          if (!(error instanceof PageRevisionConflictError)) throw error;
+          sourceChanged = true;
+        }
         await tx.executeRaw('UPDATE minion_jobs SET result=$2::text::jsonb,updated_at=clock_timestamp() WHERE id=$1',
           [row.id, JSON.stringify({ providerClaim: digest(lease) })]);
-        return { snap };
+        return { snap, sourceChanged };
       });
       if (original.done) return original.done;
-      const visible = await nativeRead(bearer, a, original.snap.slug);
-      if (visible.revision !== original.snap.revision || sha256(String(visible.compiled_truth)) !== original.snap.promptSha256) {
-        throw new OperationError('revision_conflict', 'The original extraction input changed or is no longer visible.');
+      let sourceChanged = original.sourceChanged;
+      let visible: Record<string, unknown> | undefined;
+      if (!sourceChanged) {
+        try { visible = await nativeRead(bearer, a, original.snap.slug); }
+        catch (error) {
+          // Distinguish an input removed/changed during the read from lost read
+          // authorization. This recheck itself still requires live authority.
+          sourceChanged = await checked(v, a, lease.jobId, async (tx, row, snap) => {
+            await currentLease(tx, row, lease);
+            try { await sourceUnchanged(tx, snap); return false; }
+            catch (changed) { if (changed instanceof PageRevisionConflictError) return true; throw changed; }
+          });
+          if (!sourceChanged) throw error;
+        }
       }
       let outcome: FrozenDiscoveryOutcome;
       try {
-        if (original.snap.providerMode !== providerMode) outcome = { ok: false, reason: 'recipe_changed' };
+        if (sourceChanged || visible!.revision !== original.snap.revision || sha256(String(visible!.compiled_truth)) !== original.snap.promptSha256) {
+          outcome = { ok: false, reason: 'source_changed' };
+        }
+        else if (original.snap.providerMode !== providerMode) outcome = { ok: false, reason: 'recipe_changed' };
         else if (signal?.aborted) outcome = { ok: false, reason: 'aborted' };
         else outcome = freezeDiscoveryOutcome(await provider(structuredClone(original.snap), signal), original.snap);
       } catch (error) {
@@ -347,11 +370,21 @@ export function createExtractionProducer(engine: BrainEngine, options: {
           : error instanceof Error && error.name === 'TimeoutError' ? 'deadline'
           : signal?.aborted || error instanceof Error && error.name === 'AbortError' ? 'aborted' : 'provider_error' };
       }
-      const plan = buildExtractionPlan(original.snap, outcome);
+      let plan = buildExtractionPlan(original.snap, outcome);
+      // A deterministic encoded-capacity refusal is retained once, rather than
+      // losing the provider result and paying for it again on each lease cycle.
+      if (jsonBytes(plan) > MAX_ARTIFACT_BYTES) plan = buildExtractionPlan(original.snap, { ok: false, reason: 'artifact_capacity' });
       return checked(v, a, lease.jobId, async (tx, row, snap) => {
         const prior = await planFor(tx, row, snap);
         if (prior) return view(row, prior);
-        await currentLease(tx, row, lease); await sourceUnchanged(tx, snap);
+        await currentLease(tx, row, lease);
+        try { await sourceUnchanged(tx, snap); }
+        catch (error) {
+          // Only an actual original-revision mismatch is terminal here. Live
+          // authorization and database failures propagate without a false ack.
+          if (!(error instanceof PageRevisionConflictError)) throw error;
+          plan = buildExtractionPlan(snap, { ok: false, reason: 'source_changed' });
+        }
         if (row.result?.providerClaim !== digest(lease)) throw new ExtractionIntegrityError();
         const planDigest = await insertExtractionArtifact(tx, Number(row.id), PLAN_FILE, plan);
         for (const reservation of plan.reservations) {
@@ -363,7 +396,7 @@ export function createExtractionProducer(engine: BrainEngine, options: {
             VALUES('extraction-child',$1,'paused',$2,$3::text::jsonb,$4::text::jsonb,$5)`,
             [EXTRACTION_CHILD_QUEUE, row.id, JSON.stringify(reservation), JSON.stringify(childAuthority), `${EXTRACTION_CHILD_QUEUE}:${v.clientId}:${reservation.requestId}`]);
         }
-        const state = !outcome.ok ? 'failed' : plan.reservations.length ? 'waiting-children' : 'completed';
+        const state = !plan.outcome.ok ? 'failed' : plan.reservations.length ? 'waiting-children' : 'completed';
         const [frozen] = await tx.executeRaw<Row>(`UPDATE minion_jobs SET status=$2,result=$3::text::jsonb,
           lock_token=NULL,lock_until=NULL,attempts_made=attempts_made+1,
           finished_at=CASE WHEN $2 IN ('failed','completed') THEN clock_timestamp() ELSE NULL END,updated_at=clock_timestamp() WHERE id=$1 RETURNING *`,

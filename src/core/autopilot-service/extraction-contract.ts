@@ -66,7 +66,7 @@ export type FrozenExtractedFact = Omit<ExtractedFact, 'embedding' | 'valid_from'
 export type FrozenDiscoveryOutcome =
   | { ok: true; completion: 'provider'; facts: FrozenExtractedFact[]; responses: FactsResponseMetadata[] }
   | { ok: true; completion: 'skipped'; skipReason: 'dream_generated' | 'empty_input' | 'sanitized_empty'; facts: [] }
-  | { ok: false; reason: ExtractFailureReason | 'budget_exhausted' | 'deadline' | 'aborted' | 'recipe_changed' };
+  | { ok: false; reason: ExtractFailureReason | 'budget_exhausted' | 'deadline' | 'aborted' | 'recipe_changed' | 'source_changed' | 'artifact_capacity' };
 export interface ExtractionPlan {
   version: 1;
   snapshotDigest: string;
@@ -80,7 +80,7 @@ export interface ExtractionStatus {
   state: string;
   snapshotDigest: string;
   planDigest?: string;
-  disposition?: 'facts-prepared' | 'provider-empty' | 'skipped' | 'provider-failure' | 'integrity-failure';
+  disposition?: 'facts-prepared' | 'provider-empty' | 'skipped' | 'provider-failure' | 'discovery-refused' | 'integrity-failure';
   skipReason?: string;
   failureReason?: string;
   factCount?: number;

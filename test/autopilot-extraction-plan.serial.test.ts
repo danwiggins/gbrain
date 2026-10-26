@@ -182,16 +182,53 @@ test.each(['provider_error', 'budget', 'malformed'] as const)('classified %s can
   expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
 });
 
-test('later source edit after provider work rejects original CAS before freeze or zero-fact acknowledgment', async () => {
+test('later source edit retains a terminal original-CAS refusal without zero-fact acknowledgment or provider replay', async () => {
   const s = make(async () => {
+    calls++;
     const snapshot = await engine.readPageSnapshot('input/visible', { sourceId: 'default' });
     await engine.putPage('input/visible', { ...snapshot!.page, compiled_truth: 'Later native edit.' }, { sourceId: 'default', expectedRevision: snapshot!.revision });
     return { ok: true, completion: 'provider', facts: [] };
   });
-  await s.start(bearer, request()); const lease = (await s.claim(bearer))!.lease!;
-  await expect(s.discover(bearer, lease)).rejects.toMatchObject({ code: 'revision_conflict' });
-  expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE filename=$1', [PLAN_FILE])).toHaveLength(0);
+  const input = request(); const job = await s.start(bearer, input); const lease = (await s.claim(bearer))!.lease!;
+  const original = await engine.executeRaw('SELECT * FROM minion_attachments WHERE filename=$1', [SNAPSHOT_FILE]);
+  const refused = await s.discover(bearer, lease);
+  expect(refused).toMatchObject({ state: 'failed', disposition: 'discovery-refused', failureReason: 'source_changed', snapshotDigest: job.snapshotDigest });
+  expect(await s.discover(bearer, lease)).toEqual(refused);
+  expect(await make().status(bearer, input.requestId)).toEqual(refused);
+  expect(await s.claim(bearer)).toBeNull(); expect(calls).toBe(1);
+  expect(await engine.executeRaw('SELECT * FROM minion_attachments WHERE filename=$1', [SNAPSHOT_FILE])).toEqual(original);
   expect(await engine.executeRaw('SELECT id FROM minion_jobs WHERE queue=$1', [EXTRACTION_CHILD_QUEUE])).toHaveLength(0);
+});
+
+test('source edit before discovery is terminal without provider execution or snapshot refresh', async () => {
+  const input = request(); const job = await service.start(bearer, input); const lease = (await service.claim(bearer))!.lease!;
+  const current = await engine.readPageSnapshot(input.slug, { sourceId: 'default' });
+  await engine.putPage(input.slug, { ...current!.page, compiled_truth: 'Changed before discovery.' }, { sourceId: 'default', expectedRevision: current!.revision });
+  const refused = await service.discover(bearer, lease);
+  expect(refused).toMatchObject({ state: 'failed', failureReason: 'source_changed', snapshotDigest: job.snapshotDigest });
+  expect(await service.discover(bearer, lease)).toEqual(refused);
+  expect(await service.claim(bearer)).toBeNull(); expect(calls).toBe(0);
+});
+
+test('oversized provider plan retains a bounded terminal refusal once with no provider repeat or canonical effects', async () => {
+  const large = make(async snap => {
+    const outcome = await facts(snap);
+    if (!outcome.ok || outcome.completion !== 'provider') throw new Error('Expected synthetic facts');
+    return { ...outcome, facts: Array.from({ length: snap.recipe.maxFacts }, () => ({ ...outcome.facts[0],
+      fact: '\u6e2c'.repeat(16000), context: '\u6e2c'.repeat(65536), embedding: new Float32Array(8192).fill(0.123456789) })) };
+  }, { ...approval, recipe: { ...approval.recipe, maxFacts: 25 } });
+  const input = request(); const job = await large.start(bearer, input); const lease = (await large.claim(bearer))!.lease!;
+  const before = await engine.readPageSnapshot(input.slug, { sourceId: 'default' });
+  const refused = await large.discover(bearer, lease);
+  expect(refused).toMatchObject({ state: 'failed', disposition: 'discovery-refused', failureReason: 'artifact_capacity', snapshotDigest: job.snapshotDigest });
+  expect(await large.discover(bearer, lease)).toEqual(refused);
+  expect(await large.claim(bearer)).toBeNull(); expect(calls).toBe(1);
+  const [artifact] = await engine.executeRaw<{ content: Uint8Array; size_bytes: number }>('SELECT content,size_bytes FROM minion_attachments WHERE filename=$1', [PLAN_FILE]);
+  expect(Number(artifact.size_bytes)).toBeLessThan(1024);
+  expect(JSON.parse(Buffer.from(artifact.content).toString()).outcome).toEqual({ ok: false, reason: 'artifact_capacity' });
+  expect((await engine.readPageSnapshot(input.slug, { sourceId: 'default' }))!.revision).toBe(before!.revision);
+  expect(await engine.executeRaw('SELECT id FROM minion_jobs WHERE queue=$1', [EXTRACTION_CHILD_QUEUE])).toHaveLength(0);
+  expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
 });
 
 test('native token revocation during provider work blocks plan freeze and children', async () => {

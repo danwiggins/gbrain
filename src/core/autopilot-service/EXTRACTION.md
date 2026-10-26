@@ -33,6 +33,11 @@ reasons. A true provider-empty result and an intentional skip can finish only
 after the original source revision check. Failed or malformed provider output,
 budget exhaustion and abort are distinct retained failures. Failure plans are
 not successful empty results and create no publication children. This checkpoint
+retains deterministic original-source changes and encoded plan-capacity refusals
+as bounded terminal discovery-refused plans. They never refresh the original
+snapshot or rerun the provider on a later lease. Authorization loss and database
+failures propagate separately without recording a successful completion.
+This checkpoint
 does not implement the baseline daemon's retry/backoff/recovery scheduling.
 The native detailed extractor adds a closed failureKind for budget/deadline
 diagnostics while retaining its historical provider_error reason/error for
