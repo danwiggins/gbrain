@@ -51,12 +51,17 @@ describe('endPoolBounded one-shot process aliveness', () => {
       const moduleUrl = pathToFileURL(resolve(import.meta.dir, '../src/core/db.ts')).href;
       const script = `
         import { endPoolBounded } from ${JSON.stringify(moduleUrl)};
+        async function main() {
         const mode = ${JSON.stringify(mode)};
         const started = Date.now();
         await endPoolBounded({ end: () => mode === 'hang'
           ? new Promise(() => {})
           : mode === 'reject' ? Promise.reject(new Error('synthetic pool rejection')) : Promise.resolve() });
         console.log(JSON.stringify({ marker: 'POOL_END_COMPLETE', mode, elapsed_ms: Date.now() - started }));
+        }
+        // Match the native CLI entrypoint: main().then/catch, not top-level
+        // await (Bun itself can keep a top-level module await alive).
+        main().catch(error => { console.error(error); process.exitCode = 1; });
       `;
       const child = spawnSync(process.execPath, ['--eval', script], {
         cwd: import.meta.dir,
