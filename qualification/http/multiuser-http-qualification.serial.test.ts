@@ -12,20 +12,12 @@ import { PostgresEngine } from '../../src/core/postgres-engine.ts';
 import { keylessBrainEnv } from '../../test/helpers/provider-env.ts';
 
 import { qualificationRuntime as runtime } from './native-runtime.ts';
+import { qualificationDatabase } from './native-database.ts';
 import { seedSyntheticOriginOwnedLink, qualifyAuthenticatedHttpLinks, auditRetainedHttpLinks } from './link-cases.ts';
 
 const BASE = 'http://127.0.0.1:19871';
 const BOOTSTRAP = 'synthetic-qualification-admin-only-0123456789abcdef';
-const BACKEND = process.env.GBRAIN_TEST_HTTP_BACKEND ?? 'pglite';
-const DATABASE = process.env.GBRAIN_TEST_HTTP_DATABASE_URL;
-if (!['pglite', 'postgres', 'pooler'].includes(BACKEND)) throw new Error('Explicit HTTP qualification backend is invalid');
-if (BACKEND === 'pglite' && DATABASE !== undefined) throw new Error('PGLite mode cannot receive a PostgreSQL URL');
-if (BACKEND !== 'pglite') {
-  const host = BACKEND === 'pooler' ? 'qualification-pooler' : 'qualification-postgres';
-  if (DATABASE !== `postgresql://postgres:qualification-only@${host}:5432/gbrain_qualification_test`) {
-    throw new Error('HTTP PostgreSQL qualification accepts only the disposable private runner database');
-  }
-}
+const { backend: BACKEND, url: DATABASE } = qualificationDatabase;
 const headers = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
 function rpcBody(text: string): any {
   const value = text.trim();

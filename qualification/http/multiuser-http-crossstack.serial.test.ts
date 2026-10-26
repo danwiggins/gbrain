@@ -1,4 +1,4 @@
-/** Real Python wrapper -> verified synthetic TLS -> native OAuth/MCP -> PGLite. */
+/** Real Python wrapper -> verified synthetic TLS -> native OAuth/MCP -> selected private backend. */
 import { test, expect } from 'bun:test';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -6,12 +6,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
+import { PostgresEngine } from '../../src/core/postgres-engine.ts';
 import { VERSION } from '../../src/version.ts';
 import { keylessBrainEnv } from '../../test/helpers/provider-env.ts';
 
 import { qualificationRuntime as runtime } from './native-runtime.ts';
+import { qualificationDatabase } from './native-database.ts';
 
 const PORT = 19872;
+const { backend: BACKEND, url: DATABASE } = qualificationDatabase;
 const BOOTSTRAP = 'synthetic-crossstack-admin-only-0123456789abcdef';
 
 async function stopServer(server: ChildProcess): Promise<void> {
@@ -27,7 +30,8 @@ test('actual Python conditional writer, OAuth transport, TLS and native durable 
   }
   const home = mkdtempSync(join(tmpdir(), 'gbrain-actual-crossstack-'));
   const env = keylessBrainEnv(process.env, home, {
-    DATABASE_URL: undefined, GBRAIN_DATABASE_URL: undefined,
+    DATABASE_URL: DATABASE, GBRAIN_DATABASE_URL: DATABASE,
+    GBRAIN_DISABLE_DIRECT_POOL: BACKEND === 'pglite' ? undefined : '1', GBRAIN_DIRECT_DATABASE_URL: undefined,
     GBRAIN_MCP_FORCE_SURFACE: undefined, GBRAIN_REMOTE_CLIENT_SECRET: undefined,
     GBRAIN_ADMIN_BOOTSTRAP_TOKEN: BOOTSTRAP,
   });
@@ -42,7 +46,10 @@ test('actual Python conditional writer, OAuth transport, TLS and native durable 
     return child.stdout;
   };
   try {
-    cli(['init', '--pglite', '--no-embedding', '--non-interactive']);
+    cli(['init', ...(BACKEND === 'pglite' ? ['--pglite'] : ['--url', DATABASE!]), '--no-embedding', '--non-interactive']);
+    const configured = JSON.parse(readFileSync(join(home, '.gbrain', 'config.json'), 'utf8'));
+    expect(configured.engine).toBe(qualificationDatabase.engine);
+    if (BACKEND !== 'pglite') expect(configured.database_url).toBe(DATABASE);
     const activation = JSON.parse(cli(['sources', 'writer', 'activate', '--confirm-quiesced', '--json']));
     expect(activation.enabled).toBe(true);
     for (const name of ['service-a', 'service-b']) {
@@ -68,6 +75,8 @@ test('actual Python conditional writer, OAuth transport, TLS and native durable 
       await Bun.sleep(250);
     }
     if (!ready) throw new Error(`Native server not ready: ${log}`);
+    const health: any = await (await fetch(`http://127.0.0.1:${PORT}/health`)).json();
+    expect(health.engine).toBe(qualificationDatabase.engine);
     const python = spawnSync('python3', ['/wrapper/ops/qualification/native_http_client.py'], {
       cwd: '/wrapper', env, input: JSON.stringify({ backend_port: PORT, clients,
         runtime_version: VERSION, admin_bootstrap: BOOTSTRAP }), encoding: 'utf8', timeout: 120_000,
@@ -81,7 +90,7 @@ test('actual Python conditional writer, OAuth transport, TLS and native durable 
     expect(result.revoked_identity_denied).toBe(true);
     await stopServer(server); server = undefined;
     const config = JSON.parse(readFileSync(join(home, '.gbrain', 'config.json'), 'utf8'));
-    const engine = new PGLiteEngine();
+    const engine = BACKEND === 'pglite' ? new PGLiteEngine() : new PostgresEngine();
     await engine.connect(config);
     try {
       const ids = Object.values(result.request_ids);
@@ -94,8 +103,8 @@ test('actual Python conditional writer, OAuth transport, TLS and native durable 
       }
       expect((await engine.getPage('crossstack/shared', { sourceId: 'default' }))!.compiled_truth).toBe('Second body from distinct actual wrapper writer');
       expect((await engine.getVersions('crossstack/shared', { sourceId: 'default' })).some(version => version.compiled_truth === 'First body from actual wrapper writer')).toBe(true);
-      console.log('CROSSSTACK_QUALIFICATION', JSON.stringify({ ...result, runtime, receipts_retained_after_revocation: rows.length,
-        storage: 'PGLite and POSIX SQLite/cache on memory-backed namespace tmp; no power-loss claim' }));
+      console.log('CROSSSTACK_QUALIFICATION', JSON.stringify({ ...result, backend: BACKEND, runtime, receipts_retained_after_revocation: rows.length,
+        storage: 'Selected native backend and POSIX SQLite/cache use qualification storage; no power-loss claim' }));
     } finally { await engine.disconnect(); }
   } finally {
     if (server) await stopServer(server);
