@@ -1,3 +1,4 @@
+import { refreshManagedFilesystemRoots } from './filesystem-guard.ts';
 import type { BrainEngine } from '../engine.ts';
 import { OperationError } from '../ops/contract.ts';
 import { MANAGED_WRITER_GUARD_SQL } from './writer-guard-schema.ts';
@@ -5,6 +6,12 @@ import { MANAGED_WRITER_GUARD_SQL } from './writer-guard-schema.ts';
 // This capability is source-owned. No config, grant, environment or request field
 // selects the underlying engine. Only reviewed persistence entrypoints unwrap it.
 const runtimeEngines = new WeakMap<BrainEngine, BrainEngine>();
+const runtimeTargets = new WeakSet<object>();
+export function requiresDeploymentWriter(engine: object): boolean {
+  if (runtimeEngines.has(engine as BrainEngine)) return true;
+  for (let target: object | null = engine; target; target = Object.getPrototypeOf(target)) if (runtimeTargets.has(target)) return true;
+  return false;
+}
 export function persistenceEngine(engine: BrainEngine): BrainEngine { return runtimeEngines.get(engine) ?? engine; }
 export function isDeploymentRuntime(engine: BrainEngine): boolean { return runtimeEngines.has(engine); }
 const DEPLOYMENT_READ_METHODS = new Set(["batchLoadEmotionalInputs", "countChunklessPagesWithContent", "countStaleChunks", "countStalePagesForExtraction", "countStaleTakes", "countUnconsolidatedFacts", "discoverOntologyDimensions", "findAnomalies", "findByTitleFuzzy", "findCandidateDuplicates", "findDuplicatePage", "findOntologyConflicts", "findOrphanPages", "findTrajectory", "getAdjacencyBoosts", "getAllConfig", "getAllSlugs", "getBacklinkCounts", "getBacklinks", "getCalibrationCurve", "getCalleesOf", "getCallersOf", "getChunks", "getChunksWithEmbeddings", "getConfig", "getContentFlagsByPageIds", "getContradictionCacheEntry", "getDreamVerdict", "getEdgesByChunk", "getEffectiveDates", "getEmbeddingsByChunkIds", "getFactsHealth", "getFile", "getHealth", "getIngestLog", "getLastSeen", "getLinks", "getOnThisDay", "getOntology", "getPage", "getPageTimestamps", "getRawData", "getRecentSalience", "getSalienceScores", "getScorecard", "getSince", "getStats", "getTags", "getTakeEmbeddings", "getTimeline", "getTimelineForDate", "getUnverifiedExtractionPageIds", "getVersions", "listActiveTakesForPages", "listAllPageRefs", "listAllSources", "listChunklessPagesWithContent", "listConfigKeys", "listCorpusSample", "listEnrichCandidates", "listEvalCandidates", "listEvalCaptureFailures", "listFactsByEntity", "listFactsBySession", "listFactsSince", "listFilesForPage", "listLinkSources", "listPages", "listPrefixSampledPages", "listStaleChunks", "listStalePagesForExtraction", "listStaleTakes", "listSupersessions", "listTakes", "loadContradictionsTrend", "readPageSnapshot", "relationalFanout", "resolveAliases", "resolveSlugWithAlias", "resolveSlugWithAliasDetailed", "resolveSlugs", "searchKeyword", "searchKeywordChunks", "searchTakes", "searchTakesVector", "searchTitles", "searchVector", "sumStaleChunkChars", "traverseGraph", "traversePaths", "traversePathsDetailed"]);
@@ -73,6 +80,7 @@ async function installGuard(engine: BrainEngine): Promise<void> {
   const functionEnd = requiredGuard.indexOf('DO $body$');
   await engine.executeRaw(requiredGuard.slice(0, functionEnd));
   await engine.executeRaw(requiredGuard.slice(functionEnd));
+  await refreshManagedFilesystemRoots(engine);
 }
 
 /** Compiled ordinary-runtime membrane, applied by every application factory. */
@@ -123,7 +131,7 @@ export function deploymentRuntime(engine: BrainEngine): BrainEngine {
       if (typeof Reflect.get(actual, key, actual) === 'function') return async () => { throw denied(); };
       return undefined;
     }, set() { return false; }, defineProperty() { return false; }, getPrototypeOf() { return null; }});
-    clones.set(target, proxy); runtimeEngines.set(proxy, target); return proxy;
+    runtimeTargets.add(target); clones.set(target, proxy); runtimeEngines.set(proxy, target); return proxy;
   }
   return wrap(engine);
 }

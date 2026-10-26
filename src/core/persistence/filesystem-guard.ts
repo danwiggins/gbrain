@@ -1,3 +1,4 @@
+import { requiresDeploymentWriter } from './deployment-runtime.ts';
 import { localHostId } from './identity.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
@@ -24,11 +25,14 @@ function encloses(root: string, path: string): boolean {
 export async function refreshManagedFilesystemRoots(engine: SqlEngine, databasePath = datastorePaths.get(engine)): Promise<void> {
   const [brain] = await engine.executeRaw<{ brain_id: string; enabled: boolean }>('SELECT brain_id,enabled FROM persistence_brain WHERE singleton=1');
   if (!brain) return;
-  const roots = brain.enabled ? await engine.executeRaw<ManagedRootRecord>(`SELECT h.local_path,s.source_id,s.source_incarnation,s.worktree_id,s.topology_generation
+  const required = brain.enabled || requiresDeploymentWriter(engine);
+  const roots = required ? await engine.executeRaw<ManagedRootRecord>(`SELECT h.local_path,s.source_id,s.source_incarnation,s.worktree_id,s.topology_generation
       FROM persistence_host_bindings h JOIN persistence_source_bindings s ON s.worktree_id=h.worktree_id WHERE h.host_id=$1::uuid
-      UNION SELECT local_path,id,incarnation,NULL,NULL FROM sources WHERE local_path IS NOT NULL`, [localHostId()]) : [];
-  if (brain.enabled && databasePath) roots.push({ local_path: databasePath });
-  if (brain.enabled) recordManagedRoots(brain.brain_id, roots);
+      UNION SELECT local_path,id,incarnation,NULL,NULL FROM sources WHERE local_path IS NOT NULL
+      UNION SELECT c.value,s.id,s.incarnation,NULL,NULL FROM sources s JOIN config c ON c.key='sync.repo_path'
+        WHERE s.id='default' AND s.local_path IS NULL AND c.value<>''`, [localHostId()]) : [];
+  if (required && databasePath) roots.push({ local_path: databasePath });
+  if (required) recordManagedRoots(brain.brain_id, roots);
   managedRoots.set(brain.brain_id, new Set(roots.map(row => resolve(row.local_path))));
 }
 export function hasFilesystemPublication(path: string): boolean {
