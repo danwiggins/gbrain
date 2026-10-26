@@ -195,8 +195,9 @@ export async function assertRealtimeOriginOwnership(tx: BrainEngine, snapshot: E
       || original.origin.policy.eligibilityInput !== undefined && (a.originFailureId === undefined || a.originAttempt !== 1)) throw new ExtractionIntegrityError();
     if (original.sourceIncarnation === snapshot.sourceIncarnation && original.origin.failure.id === snapshot.origin.failure.id) owners.push(Number(row.id));
     } catch (error) {
-      // SQL/auth faults remain their original errors. A damaged *own* snapshot
-      // also stays a plain integrity fault, never a permit for paid custody.
+      // SQL/auth/argument faults retain their original error classes. checked()
+      // already proves the own snapshot; row ID is a residual guard if its
+      // attachment changes between that proof and this read, not branch coverage.
       if (!(error instanceof ExtractionIntegrityError) || Number(row.id) === ownJobId) throw error;
       throw new RealtimeOwnershipRefusal('owner_unverifiable');
     }

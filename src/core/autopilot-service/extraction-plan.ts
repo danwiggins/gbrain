@@ -116,7 +116,9 @@ export async function insertExtractionArtifact(tx: BrainEngine, jobId: number, f
 }
 export async function readExtractionArtifact<T>(tx: BrainEngine, jobId: number, filename: string, expectedDigest: string,
   encodedLimit = MAX_ARTIFACT_BYTES): Promise<T> {
-  if (!Number.isSafeInteger(encodedLimit) || encodedLimit < 1 || encodedLimit > MAX_ARTIFACT_BYTES) throw new ExtractionIntegrityError();
+  if (!Number.isSafeInteger(encodedLimit) || encodedLimit < 1 || encodedLimit > MAX_ARTIFACT_BYTES) {
+    throw new TypeError('Invalid extraction artifact encoded limit.');
+  }
   const rows = await tx.executeRaw<{ content: Uint8Array; sha256: string; size_bytes: number; storage_uri: string | null; content_type: string }>(
     `SELECT CASE WHEN octet_length(content)<=$3 THEN content ELSE NULL END AS content,
       sha256,size_bytes,storage_uri,content_type FROM minion_attachments WHERE job_id=$1 AND filename=$2 LIMIT 2`,

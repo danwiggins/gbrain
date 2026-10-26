@@ -206,7 +206,9 @@ production coexistence/scale gate, not waived by this documentation. No candidat
 predicate is narrowed to hide legacy rows. Before a
 provider call, excess history yields recovery_origin_capacity and unverifiable
 foreign ownership yields recovery_origin_integrity without latching an intact
-current job. These bounds prevent unbounded work under client/page/event locks.
+current job. These bounds constrain returned snapshot-validation work under
+client/page/event locks. Typed producers write small fixed candidate metadata;
+direct database modification can inflate candidate JSONB before these checks.
 They are NOT scale qualification: legitimate larger retained histories remain
 parked. A bounded exact-event trusted index plus legacy reconciliation is a
 required production-scale gate, not permission to silently park them forever.
@@ -216,6 +218,11 @@ Both recovery_origin_capacity and recovery_origin_integrity require explicit
 operator reconciliation and bounded caller backoff. Repeated lease expiry and
 claim must not become a hot retry loop over unchanged blocked history; the real
 worker's durable parking/fairness/disposition remains an activation requirement.
+An expired lowest-ID blocked job can repeatedly win the single claim candidate
+when polling only after its lease expires, consuming claim slots before healthy
+pages for the same client/source. This is not unconditional starvation: once that
+job has a live lease, another claim excludes it and can reach healthy waiting
+work. Non-head-of-line scheduling/parking is not qualified here.
 Claim selection is protocol-specific, so a legitimate waiting/expired generic v1
 job cannot head-block v2 or vice versa. Current authority is still rechecked on
 the selected locked job; arbitrary damaged or revoked jobs are not skipped as
@@ -237,7 +244,9 @@ it does not re-read or re-verify damaged private attachment bytes. It is custody
 not an accepted receipt or recoverability guarantee. Revocation/expiry/source/
 lease loss and database failures never use this path as an authorization bypass.
 Damage to this job's own retained snapshot is not classified as foreign ownership
-and does not authorize a quarantine write through this path.
+and does not authorize a quarantine write through this path. The checked
+transaction proves its own snapshot before entering the ownership loop; the
+loop's own-row ID guard is residual defense against a later attachment change.
 An origin/ownership integrity fault takes status precedence if source CAS also
 changed after a paid provider attempt. Quarantine preserves that attempt's outcome,
 not a publishable plan or permission to refresh the original source revision.

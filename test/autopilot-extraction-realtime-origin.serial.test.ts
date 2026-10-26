@@ -24,7 +24,7 @@ let engine: BrainEngine; let oauth: GBrainOAuthProvider; let approval: Extractio
 let bearer: string; let slug: string; let requestId: string; let calls: number;
 let directory: string; let config: { engine: 'pglite'; database_path: string }; let open = false;
 const input = () => ({ requestId, slug, task: REALTIME_RECOVERY_TASK });
-const make = (provider?: ExtractionProvider) => createRealtimeRecoveryProducer(engine, { enabled: true, approvals: [approval], provider });
+const make = (provider?: ExtractionProvider, leaseMs?: number) => createRealtimeRecoveryProducer(engine, { enabled: true, approvals: [approval], provider, leaseMs });
 const empty: ExtractionProvider = async () => { calls++; return { ok: true, completion: 'provider', facts: [] }; };
 const one: ExtractionProvider = async snap => { calls++; return { ok: true, completion: 'provider', facts: [{
   fact: 'A synthetic origin-bound fact.', kind: 'fact', confidence: 0.37, notability: 'high', entity_slug: null,
@@ -330,6 +330,17 @@ test('bounded artifact read excludes oversized actual BYTEA despite forged small
   } finally { engine.executeRaw = execute; }
 });
 
+test('invalid encoded read budget is a caller TypeError before SQL, not retained integrity authority', async () => {
+  const execute = engine.executeRaw; let queries = 0;
+  engine.executeRaw = new Proxy(execute, { apply() { queries++; throw new Error('Unexpected SQL for invalid caller budget'); } });
+  try {
+    for (const limit of [0, -1, 4194305, NaN, Infinity]) {
+      await expect(readExtractionArtifact(engine, 1, SNAPSHOT_FILE, '0'.repeat(64), limit)).rejects.toBeInstanceOf(TypeError);
+    }
+    expect(queries).toBe(0);
+  } finally { engine.executeRaw = execute; }
+});
+
 test.each(['damaged-history', 'duplicate-owner', 'capacity'] as const)('post-provider %s preserves private outcome custody and blocks all publication', async mode => {
   let historyId: number | undefined;
   if (mode === 'damaged-history') {
@@ -349,7 +360,7 @@ test.each(['damaged-history', 'duplicate-owner', 'capacity'] as const)('post-pro
       for (let i = 0; i < 64; i++) await generic.start(bearer, { ...input(), requestId: randomUUID() });
     } else await historicalCopy(startedId);
     return outcome;
-  });
+  }, mode === 'capacity' ? 120000 : undefined);
   const started = await service.start(bearer, input()); startedId = started.id;
   const lease = (await service.claim(bearer))!.lease!;
   await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'extraction_integrity' });
@@ -373,6 +384,34 @@ test('pre-provider damaged foreign history refuses without latching intact curre
   expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=$2', [started.id, QUARANTINE_FILE])).toHaveLength(0);
 });
 
+test('expired blocked oldest wins again but its live lease permits healthy other-page claims', async () => {
+  const generic = createExtractionProducer(engine, { enabled: true, approvals: [approval], provider: empty });
+  const history = await generic.start(bearer, input()); await generic.discover(bearer, (await generic.claim(bearer))!.lease!);
+  requestId = randomUUID(); calls = 0; await nativeFailure();
+  const service = make(empty); const blocked = await service.start(bearer, input()); const blockedLease = (await service.claim(bearer))!.lease!;
+  await engine.executeRaw('DELETE FROM minion_attachments WHERE job_id=$1 AND filename=$2', [history.id, SNAPSHOT_FILE]);
+  await expect(service.discover(bearer, blockedLease)).rejects.toMatchObject({ code: 'recovery_origin_integrity' });
+  const addHealthy = async () => {
+    const nextSlug = `input/${randomUUID()}`;
+    await engine.putPage(nextSlug, { type: 'note', title: 'Synthetic healthy input', compiled_truth:
+      'A different sufficiently long synthetic page with an independent decision and supporting evidence for extraction.' }, { sourceId: 'default' });
+    await nativeFailure(nextSlug);
+    return service.start(bearer, { ...input(), requestId: randomUUID(), slug: nextSlug });
+  };
+  const healthy = await addHealthy(); const healthyLease = (await service.claim(bearer))!.lease!;
+  expect(healthyLease.jobId).toBe(healthy.id); // blocked active/unexpired is excluded
+  const later = await addHealthy();
+  await engine.executeRaw("UPDATE minion_jobs SET lock_until=clock_timestamp()-interval '1 second' WHERE id=$1", [blocked.id]);
+  const selectedAgain = (await service.claim(bearer))!.lease!;
+  expect(selectedAgain.jobId).toBe(blocked.id); // expired oldest consumes this slot
+  await expect(service.discover(bearer, selectedAgain)).rejects.toMatchObject({ code: 'recovery_origin_integrity' });
+  const laterLease = (await service.claim(bearer))!.lease!;
+  expect(laterLease.jobId).toBe(later.id); // its renewed live lease permits progress
+  expect(await service.discover(bearer, healthyLease)).toMatchObject({ id: healthy.id, state: 'completed' });
+  expect(await service.discover(bearer, laterLease)).toMatchObject({ id: later.id, state: 'completed' });
+  expect(calls).toBe(2); expect((await service.status(bearer, requestId))!.state).toBe('active');
+});
+
 test('post-provider ownership SQL failure is not classified as custody permission', async () => {
   await nativeFailure(); const transaction = engine.transaction.bind(engine); let providerFinished = false;
   const unavailable = new Error('SYNTHETIC_OWNER_READ_DATABASE_FAILURE');
@@ -393,7 +432,7 @@ test('post-provider ownership SQL failure is not classified as custody permissio
   } finally { engine.transaction = transaction; }
 });
 
-test('post-provider own snapshot damage cannot use foreign-integrity quarantine authority', async () => {
+test('checked own-snapshot proof rejects post-provider damage before entering the ownership loop', async () => {
   await nativeFailure(); let ownId: number;
   const service = make(async snap => {
     const outcome = await one(snap);
