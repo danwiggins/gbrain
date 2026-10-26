@@ -26,19 +26,31 @@ interface Row {
 }
 const boundedJson = <T>(value: T): T => {
   const seen = new Set<object>();
-  const check = (item: unknown): void => {
+  const check = (item: unknown, depth = 0): void => {
     if (item === null || typeof item === 'string' || typeof item === 'boolean') return;
     if (typeof item === 'number' && Number.isFinite(item)) return;
-    if (!item || typeof item !== 'object' || seen.has(item)
+    if (!item || typeof item !== 'object' || seen.has(item) || depth > 64
       || !Array.isArray(item) && Object.getPrototypeOf(item) !== Object.prototype && Object.getPrototypeOf(item) !== null) {
       throw new OperationError('invalid_params', 'Control input must contain only ordinary finite JSON values.');
     }
-    if (Array.isArray(item) ? Object.keys(item).length !== item.length
-      : Reflect.ownKeys(item).length !== Object.keys(item).length) {
-      throw new OperationError('invalid_params', 'Control input must not contain sparse or hidden JSON fields.');
-    }
     seen.add(item);
-    for (const v of Object.values(item)) check(v);
+    const keys = Reflect.ownKeys(item);
+    const inspect = (key: string | symbol) => {
+      const descriptor = Object.getOwnPropertyDescriptor(item, key)!;
+      if (typeof key !== 'string' || !descriptor.enumerable || !('value' in descriptor)) {
+        throw new OperationError('invalid_params', 'Control input must not contain hidden or accessor JSON fields.');
+      }
+      check(descriptor.value, depth + 1);
+    };
+    if (Array.isArray(item)) {
+      if (item.length > 65536 || keys.length !== item.length + 1) {
+        throw new OperationError('invalid_params', 'Control arrays must contain only bounded consecutive indices.');
+      }
+      for (let index = 0; index < item.length; index++) {
+        if (!Object.hasOwn(item, index)) throw new OperationError('invalid_params', 'Sparse control arrays are not JSON inputs.');
+        inspect(String(index));
+      }
+    } else for (const key of keys) inspect(key);
     seen.delete(item);
   };
   check(value);

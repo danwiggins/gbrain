@@ -177,6 +177,21 @@ test('publication roster and ordinary JSON are validated without silent input no
   expect(await engine.executeRaw('SELECT id FROM minion_jobs')).toHaveLength(0);
 });
 
+test('sparse arrays, custom keys, symbols and accessors reject without evaluating getters', async () => {
+  const compensated = new Array(2) as string[] & { extra?: string };
+  compensated[0] = 'one'; compensated.extra = 'not-the-missing-index';
+  const custom = ['one'] as string[] & { extra?: string }; custom.extra = 'hidden-from-JSON';
+  const symbolic = ['one']; Object.defineProperty(symbolic, Symbol('hidden'), { value: 'not JSON' });
+  let invoked = false;
+  const accessor = ['one']; Object.defineProperty(accessor, '0', { get() { invoked = true; return 'rewritten'; }, enumerable: true });
+  const objectAccessor = {}; Object.defineProperty(objectAccessor, 'hidden', { get() { invoked = true; return 'rewritten'; }, enumerable: true });
+  for (const value of [compensated, custom, symbolic, accessor, objectAccessor]) {
+    await expect(service.schedule(bearer, { ...probe(), input: { value } })).rejects.toMatchObject({ code: 'invalid_params' });
+  }
+  expect(invoked).toBe(false);
+  expect(await engine.executeRaw('SELECT id FROM minion_jobs')).toHaveLength(0);
+});
+
 test.each(['incarnation', 'archive'] as const)('status refuses changed %s without queue mutations', async kind => {
   const input = probe();
   await service.schedule(bearer, input);
