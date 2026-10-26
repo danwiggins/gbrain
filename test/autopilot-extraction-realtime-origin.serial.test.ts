@@ -169,7 +169,7 @@ test('generic v1 byte/child identities stay original and cannot be adopted as re
   expect(digest(buildExtractionPlan(snap, plan.outcome))).toBe(ready.planDigest);
   const bodyDigest = digest({ version: 1, snapshotDigest: digest(snap), outcome: plan.outcome });
   const hex = sha256(`autopilot-extraction-child-v1:${requestId}:${bodyDigest}:0`).slice(0, 32).split('');
-  hex[12] = '8'; hex[16] = ((parseInt(hex[16], 16) & 3) | 8).toString(16); const raw = hex.join('');
+  hex[12] = '8'; hex[16] = ((parseInt(hex.join('').charAt(16), 16) & 3) | 8).toString(16); const raw = hex.join('');
   expect(ready.reservations![0].requestId).toBe(`${raw.slice(0, 8)}-${raw.slice(8, 12)}-${raw.slice(12, 16)}-${raw.slice(16, 20)}-${raw.slice(20)}`);
   await expect(make(one).start(bearer, input())).rejects.toMatchObject({ code: 'permission_denied' });
   expect(await artifact(started.id, SNAPSHOT_FILE)).toEqual(snap);
