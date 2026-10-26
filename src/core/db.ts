@@ -37,8 +37,11 @@ export async function endPoolBounded(
 ): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const guard = new Promise<void>((resolve) => {
+    // This deadline owns the awaited shutdown's liveness. A one-shot
+    // main().then(...) caller can otherwise exit successfully after the last
+    // socket closes but before pool.end() settles, dropping its result/output.
+    // Keep the bounded guard referenced; finally clears it on a healthy drain.
     timer = setTimeout(resolve, POOL_END_TIMEOUT_SECONDS * 1000 + 500);
-    timer.unref?.();
   });
   try {
     await Promise.race([
