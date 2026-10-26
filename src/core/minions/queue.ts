@@ -4,6 +4,7 @@ import { OperationError } from '../ops/contract.ts';
 import { assertGenericJobDomain, genericJobDomainSql } from './generic-domain.ts';
 import { originalGenericAuthority, type GenericAuthorityRow } from './generic-authority.ts';
 import { lockGenericJobGraph } from './generic-graph.ts';
+import { recheckGenericCancelSeeds, selectGenericCancelSeeds } from './generic-cancel.ts';
 import { assertReplaySource, captureReplaySource, lockReplayAuthority, REPLAY_SOURCE_TUPLE, type GenericReplaySource } from './generic-replay.ts';
 /**
  * MinionQueue — Postgres-native job queue inspired by BullMQ.
@@ -1110,7 +1111,12 @@ export class MinionQueue {
     const rootStatuses = opts?.rootStatuses ?? null;
     const ownerClientId = opts?.ownerClientId ?? null;
     return this.engine.transaction(async (tx) => {
-      await lockGenericJobGraph(tx, ids, 'owner-cancel');
+      // Foreign/missing seeds never enter discovery or expose graph domain.
+      const seeds = await selectGenericCancelSeeds(tx, ids, rootStatuses, ownerClientId);
+      if (!seeds.length) return [];
+      await lockGenericJobGraph(tx, seeds.map(row => row.id), 'owner-cancel');
+      const authorizedIds = await recheckGenericCancelSeeds(tx, seeds, rootStatuses);
+      if (!authorizedIds.length) return [];
       const rows = await tx.executeRaw<Record<string, unknown>>(
         `WITH RECURSIVE descendants AS (
           SELECT id, 0 AS d FROM minion_jobs
@@ -1139,7 +1145,7 @@ export class MinionQueue {
            AND status IN ('waiting','active','delayed','waiting-children','paused')
            AND ${genericJobDomainSql()}
          RETURNING *`,
-        [ids, opts?.reason ?? null, rootStatuses, ownerClientId]
+        [authorizedIds, opts?.reason ?? null, rootStatuses, ownerClientId]
       );
       if (rows.length === 0) return [];
 
