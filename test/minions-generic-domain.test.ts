@@ -1,21 +1,36 @@
 import { describe, expect, test } from 'bun:test';
-import { assertGenericJobDomain, genericJobDomainSql } from '../src/core/minions/generic-domain.ts';
+import { assertGenericJobDomain, assertGenericJobKey, genericJobDomainSql } from '../src/core/minions/generic-domain.ts';
+import { EXTRACTION_OWNER_QUEUE, EXTRACTION_OWNER_KIND, EXTRACTION_OWNER_EVENT_KEY_PREFIX, EXTRACTION_OWNER_DOMAIN_KEY_PREFIX } from '../src/core/autopilot-service/extraction-contract.ts';
 import { MinionQueue } from '../src/core/minions/queue.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
 import { parseSubmissionAuthority } from '../src/core/minions/submission-authority.ts';
 
 describe('generic queue domain is separate from execution authority', () => {
   test('either reserved dimension refuses, including inconsistent legacy rows', () => {
-    for (const queue of ['autopilot-service-v1', 'autopilot-extraction-v1', 'autopilot-extraction-children-v1']) {
+    for (const queue of ['autopilot-service-v1', 'autopilot-extraction-v1', 'autopilot-extraction-children-v1', EXTRACTION_OWNER_QUEUE]) {
       for (const submission_authority of [null, { version: 1, kind: 'application' }, { version: 1, kind: 'unknown' }]) {
         expect(() => assertGenericJobDomain({ queue, submission_authority })).toThrow();
       }
     }
-    for (const kind of ['autopilot_service', 'autopilot_extraction', 'autopilot_extraction_child']) {
+    for (const kind of ['autopilot_service', 'autopilot_extraction', 'autopilot_extraction_child', EXTRACTION_OWNER_KIND]) {
       for (const authority of [{ version: 1, kind }, JSON.stringify({ version: 1, kind })]) {
         expect(() => assertGenericJobDomain({ queue: 'default', submission_authority: authority })).toThrow();
       }
       expect(parseSubmissionAuthority({ version: 1, kind })).toBeNull();
+    }
+  });
+
+  test('private global key prefixes refuse before generic admission uses a database', async () => {
+    const noSql = new Proxy({} as BrainEngine, { get() { throw new Error('No SQL or transaction may precede the private key fence'); } });
+    for (const prefix of [EXTRACTION_OWNER_EVENT_KEY_PREFIX, EXTRACTION_OWNER_DOMAIN_KEY_PREFIX]) {
+      for (const key of [prefix, `${prefix}fixture`]) {
+        expect(() => assertGenericJobKey(key)).toThrow();
+        await expect(new MinionQueue(noSql).add('fixture', {}, { idempotency_key: key }))
+          .rejects.toMatchObject({ code: 'permission_denied' });
+      }
+    }
+    for (const key of [undefined, '', 'generic:fixture', `${EXTRACTION_OWNER_QUEUE}:eventual`]) {
+      expect(() => assertGenericJobKey(key)).not.toThrow();
     }
   });
 
@@ -30,6 +45,8 @@ describe('generic queue domain is separate from execution authority', () => {
   test('SQL aliases are internal and cannot introduce caller SQL', () => {
     expect(genericJobDomainSql('job')).toContain("job.submission_authority->>'kind'");
     expect(genericJobDomainSql()).toContain('minion_jobs.queue');
+    expect(genericJobDomainSql()).toContain(`'${EXTRACTION_OWNER_QUEUE}'`);
+    expect(genericJobDomainSql()).toContain(`'${EXTRACTION_OWNER_KIND}'`);
     for (const alias of ['x; DROP TABLE minion_jobs', 'x.y', '', 'x--']) {
       expect(() => genericJobDomainSql(alias)).toThrow();
     }

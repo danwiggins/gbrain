@@ -1,10 +1,18 @@
 /** Generic MinionQueue must never act as a private authenticated producer. */
 import { QUEUE as SERVICE_QUEUE } from '../autopilot-service/authority.ts';
-import { EXTRACTION_CHILD_QUEUE, EXTRACTION_QUEUE } from '../autopilot-service/extraction-contract.ts';
+import { EXTRACTION_CHILD_QUEUE, EXTRACTION_QUEUE, EXTRACTION_OWNER_QUEUE, EXTRACTION_OWNER_KIND, EXTRACTION_OWNER_EVENT_KEY_PREFIX, EXTRACTION_OWNER_DOMAIN_KEY_PREFIX } from '../autopilot-service/extraction-contract.ts';
 import { OperationError } from '../ops/contract.ts';
 
-const PRIVATE_KINDS = ['autopilot_service', 'autopilot_extraction', 'autopilot_extraction_child'] as const;
-const PRIVATE_QUEUES = [SERVICE_QUEUE, EXTRACTION_QUEUE, EXTRACTION_CHILD_QUEUE] as const;
+const PRIVATE_KINDS = ['autopilot_service', 'autopilot_extraction', 'autopilot_extraction_child', EXTRACTION_OWNER_KIND] as const;
+const PRIVATE_QUEUES = [SERVICE_QUEUE, EXTRACTION_QUEUE, EXTRACTION_CHILD_QUEUE, EXTRACTION_OWNER_QUEUE] as const;
+
+/** These keys share the global unique index. Refuse even an absent key so a
+ * generic caller cannot preoccupy a private event or domain identity. */
+export function assertGenericJobKey(key: string | undefined): void {
+  if (key?.startsWith(EXTRACTION_OWNER_EVENT_KEY_PREFIX) || key?.startsWith(EXTRACTION_OWNER_DOMAIN_KEY_PREFIX)) {
+    throw new OperationError('permission_denied', 'Private service identities require their authenticated producer.');
+  }
+}
 
 export function assertGenericJobDomain(job: { queue: unknown; submission_authority: unknown }): void {
   let authority = job.submission_authority;

@@ -1,7 +1,7 @@
 import { assertAutomaticRetention, currentRetentionDecision, denyManualPurge } from '../retention-policy.ts';
 import { EXTRACTION_CHILD_QUEUE, EXTRACTION_QUEUE, RESERVED_EXTRACTION_PREFIX } from '../autopilot-service/extraction-contract.ts';
 import { OperationError } from '../ops/contract.ts';
-import { assertGenericJobDomain, genericJobDomainSql } from './generic-domain.ts';
+import { assertGenericJobDomain, assertGenericJobKey, genericJobDomainSql } from './generic-domain.ts';
 import { originalGenericAuthority, type GenericAuthorityRow } from './generic-authority.ts';
 import { lockGenericJobGraph } from './generic-graph.ts';
 import { recheckGenericCancelSeeds, selectGenericCancelSeeds } from './generic-cancel.ts';
@@ -243,6 +243,7 @@ export class MinionQueue {
     if (currentSubmissionAuthority() && currentSubmissionAuthority()!.kind !== 'application') throw new Error('Remote jobs cannot submit descendant jobs');
     const parentJobId = opts?.parent_job_id;
     const idempotencyKey = opts?.idempotency_key;
+    assertGenericJobKey(idempotencyKey);
     const replaySource = trusted?.replaySource ? structuredClone(trusted.replaySource) : undefined;
     assertGenericJobDomain({ queue: opts?.queue ?? 'default', submission_authority: trusted?.submissionAuthority ?? APPLICATION_AUTHORITY });
     const authority = parseSubmissionAuthority(trusted?.submissionAuthority ?? APPLICATION_AUTHORITY);
@@ -1327,9 +1328,9 @@ export class MinionQueue {
       const rows = await this.engine.executeRaw<{ count: string }>(
         `SELECT count(*)::text as count FROM minion_jobs
          WHERE status = ANY($1) AND updated_at < $2
-         AND queue <> ALL($3::text[])
+         AND ${genericJobDomainSql()}
          AND NOT EXISTS (SELECT 1 FROM minion_attachments a WHERE a.job_id=minion_jobs.id)`,
-        [statuses, olderThan.toISOString(), [EXTRACTION_QUEUE, EXTRACTION_CHILD_QUEUE]]
+        [statuses, olderThan.toISOString()]
       );
       return parseInt(rows[0]?.count ?? '0', 10);
     }
@@ -1338,12 +1339,12 @@ export class MinionQueue {
       `WITH pruned AS (
          DELETE FROM minion_jobs
          WHERE status = ANY($1) AND updated_at < $2
-         AND queue <> ALL($3::text[])
+         AND ${genericJobDomainSql()}
          AND NOT EXISTS (SELECT 1 FROM minion_attachments a WHERE a.job_id=minion_jobs.id)
          RETURNING id
        )
        SELECT count(*)::text as count FROM pruned`,
-      [statuses, olderThan.toISOString(), [EXTRACTION_QUEUE, EXTRACTION_CHILD_QUEUE]]
+      [statuses, olderThan.toISOString()]
     );
     return parseInt(rows[0]?.count ?? '0', 10);
   }
