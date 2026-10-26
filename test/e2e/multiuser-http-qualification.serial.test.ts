@@ -231,7 +231,7 @@ test('native client_credentials HTTP contract, authorization, attribution and re
     const engine = new PGLiteEngine();
     await engine.connect(config);
     try {
-      const rows = await engine.executeRaw<any>('SELECT request_id,principal_kind,principal_id,state,source_id,operation,slug,outcome->>'revision' AS revision FROM persistence_requests WHERE request_id=ANY($1::uuid[])', [[create.request_id, update.request_id]]);
+      const rows = await engine.executeRaw<any>("SELECT request_id,principal_kind,principal_id,state,source_id,operation,slug,outcome->>'revision' AS revision FROM persistence_requests WHERE request_id=ANY($1::uuid[])", [[create.request_id, update.request_id]]);
       expect(rows).toHaveLength(3);
       expect(rows.find(row => row.request_id === create.request_id && row.principal_id === clients[0].id)).toMatchObject({ principal_kind: 'oauth_client', principal_id: clients[0].id, state: 'committed', source_id: 'default', operation: 'put_page', slug: create.slug, revision: first.revision });
       expect(rows.find(row => row.request_id === update.request_id)).toMatchObject({ principal_kind: 'oauth_client', principal_id: clients[1].id, state: 'committed', source_id: 'default', operation: 'put_page', slug: create.slug, revision: second.revision });
