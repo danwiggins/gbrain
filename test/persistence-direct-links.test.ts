@@ -307,15 +307,16 @@ test('self-links and concurrent reciprocal links retain exact outgoing identitie
   expect(await runtime.getLinks('pair/a', { sourceId: 'default' })).toHaveLength(1);
 }, 15_000);
 
-test('normalized endpoint aliases retain original caller intent and never refresh a stale revision', async () => {
+test('canonical endpoints and normalized defaults retain original intent without refreshing stale revisions', async () => {
   const ctx = context(runtime, 'default');
   const current = (await runtime.readPageSnapshot('pair/a', { sourceId: 'default' }))!;
-  const original = { from: 'PAIR/A', to: 'PAIR/B', context: 'Case-normalized reference', link_source: 'case-probe', expected_revision: current.revision, request_id: randomUUID() };
+  const original = { from: 'pair/a', to: 'pair/b', context: 'Canonical reference', expected_revision: current.revision, request_id: randomUUID() };
   const committed = await operationsByName.add_link!.handler(ctx, original) as Record<string, any>;
   expect(committed.from).toBe('pair/a'); expect(committed.to).toBe('pair/b');
+  await expect(operationsByName.add_link!.handler(ctx, { ...original, from: 'PAIR/A', to: 'PAIR/B', request_id: randomUUID() })).rejects.toMatchObject({ code: 'invalid_params' });
   expect((await operationsByName.add_link!.handler(ctx, original) as Record<string, any>).revision).toBe(committed.revision);
-  await expect(operationsByName.add_link!.handler(ctx, { ...original, from: 'pair/a', to: 'pair/b' })).rejects.toMatchObject({ code: 'idempotency_conflict' });
-  await expect(operationsByName.add_link!.handler(ctx, { ...original, context: 'Stale case-normalized intent', request_id: randomUUID() })).rejects.toMatchObject({ code: 'revision_conflict' });
+  await expect(operationsByName.add_link!.handler(ctx, { ...original, link_source: 'manual', link_type: '' })).rejects.toMatchObject({ code: 'idempotency_conflict' });
+  await expect(operationsByName.add_link!.handler(ctx, { ...original, context: 'Stale normalized defaults', request_id: randomUUID() })).rejects.toMatchObject({ code: 'revision_conflict' });
 });
 
 test('custom provenance cannot erase a foreign origin-owned edge', async () => {
