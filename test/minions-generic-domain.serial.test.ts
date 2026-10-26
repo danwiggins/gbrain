@@ -220,11 +220,15 @@ test('legacy completion still rolls up tokens, emits child_done and resolves its
   expect(await engine.executeRaw('SELECT submission_authority FROM minion_jobs WHERE id=$1', [oldSibling])).toEqual([{ submission_authority: null }]);
 });
 
-test.each(['fail_parent', 'remove_dep', 'ignore', 'continue'])('legacy failure retains %s parent policy and child_done bookkeeping', async policy => {
+test.each(['fail_parent', 'remove_dep', 'ignore', 'continue'] as const)('legacy failure retains %s parent policy and child_done bookkeeping', async policy => {
   const parent = await seed('default', 'application');
-  const child = await seed('default', 'application', parent);
-  await engine.executeRaw("UPDATE minion_jobs SET status='waiting-children',lock_token=NULL,lock_until=NULL WHERE id=$1", [parent]);
-  await engine.executeRaw('UPDATE minion_jobs SET on_child_fail=$1 WHERE id=$2', [policy, child]);
+  const admitted = await queue.add('fixture-policy-child', {}, { parent_job_id: parent, on_child_fail: policy });
+  const child = admitted.id;
+  const claimed = await queue.claim('fixture-lock', 60_000, 'default', ['fixture-policy-child']);
+  expect(claimed?.id).toBe(child);
+  expect(claimed?.attempts_started).toBe(1);
+  expect(claimed?.claim_generation).toBe(1);
+  await engine.executeRaw("UPDATE minion_jobs SET lock_token=NULL,lock_until=NULL WHERE id=$1", [parent]);
   expect((await queue.failJob(child, 'fixture-lock', 'fixture failure', 'failed'))?.status).toBe('failed');
   expect(await engine.executeRaw('SELECT status FROM minion_jobs WHERE id=$1', [parent])).toEqual([{ status: policy === 'fail_parent' ? 'failed' : 'waiting' }]);
   const [message] = await engine.executeRaw<{ payload: Record<string, unknown> }>('SELECT payload FROM minion_inbox WHERE job_id=$1', [parent]);
@@ -237,7 +241,10 @@ test('owner child admission preserves terminal unreviewed history while keeping 
   await engine.executeRaw("UPDATE minion_jobs SET status='completed',submission_authority=NULL WHERE id=$1", [parent]);
   const child = await queue.add('fixture-child', {}, { parent_job_id: parent });
   expect(child.submission_authority).toMatchObject({ version: 1, kind: 'application' });
-  await engine.executeRaw("UPDATE minion_jobs SET status='active',lock_token='fixture-lock' WHERE id=$1", [child.id]);
+  const claimed = await queue.claim('fixture-lock', 60_000, 'default', ['fixture-child']);
+  expect(claimed?.id).toBe(child.id);
+  expect(claimed?.attempts_started).toBe(1);
+  expect(claimed?.claim_generation).toBe(1);
   expect((await queue.completeJob(child.id, 'fixture-lock'))?.status).toBe('completed');
   expect(await engine.executeRaw('SELECT status,submission_authority FROM minion_jobs WHERE id=$1', [parent])).toEqual([{ status: 'completed', submission_authority: null }]);
 });
