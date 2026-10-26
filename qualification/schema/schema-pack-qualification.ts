@@ -58,6 +58,12 @@ export async function qualifySelectedPack(argv: string[]): Promise<void> {
     native.cli(['schema', 'validate', raw.name]);
     native.cli(['schema', 'use', raw.name]);
     const activeOutput = native.cli(['schema', 'active']);
+    // Preserve evidence of a successful-but-empty native command without
+    // printing arbitrary operator output, credentials, or pack descriptions.
+    console.log('SCHEMA_QUALIFICATION_ACTIVE', JSON.stringify({
+      stdout_chars: activeOutput.length,
+      lines: activeOutput.split(/\r?\n/).filter(line => /^(Active pack:|Source:|Pack identity:|Page types:|Link verbs:)/.test(line)).slice(0, 5).map(line => line.slice(0, 512)),
+    }));
     assert(activeOutput.includes(`Active pack: ${raw.name} v${raw.version}`), 'Native schema use did not select the fixture; no fallback is permitted');
     assert(activeOutput.includes('Source: home-config'), 'Fixture must resolve through native file-plane operator activation');
     const active = JSON.parse(native.cli(['schema', 'show', '--json']));
