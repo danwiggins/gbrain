@@ -7,18 +7,12 @@ import { assertDeploymentOperation } from './persistence/deployment-policy.ts';
 import { verbOperations, MEMORY_VERBS_VERSION } from './verbs.ts';
 export { MEMORY_VERBS_VERSION };
 
-// --- Foundation (pure move, v0.46.x): the contract types + error envelope live
-// in ops/contract.ts; the validators, slug fences, and source-scope resolvers
-// live in ops/context.ts. Re-exported so every existing importer of
-// operations.ts is unchanged.
+// Contract types and errors live in ops/contract.ts; scope and fence helpers
+// live in ops/context.ts. Re-exports preserve the existing operations.ts surface.
 
 import type { Operation } from './ops/contract.ts';
 
-// Re-exports: the full previously-exported foundation surface of this module.
-// The formerly file-private helpers (enforceSubagentSlugFence, slugUnderSubagentFence,
-// slugOutsideCallerFence, enforceClientSlugFence, BOUND_CLIENT_META_OPS,
-// stampEvidenceSafe, maybeCaptureSearch) are deliberately NOT re-exported —
-// they were never part of this module's surface; import them from ops/context.ts.
+// Re-export the foundation surface; internal helpers stay in ops/context.ts.
 export { OperationError, verbError } from './ops/contract.ts';
 export type {
   ErrorCode,
