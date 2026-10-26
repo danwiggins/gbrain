@@ -25,6 +25,7 @@
 
 import type { SchemaPackManifest } from './manifest-v1.ts';
 
+import { createHash } from 'node:crypto';
 export const ALIAS_CLOSURE_MAX_DEPTH = 4 as const;
 
 export class AliasCycleError extends Error {
@@ -172,9 +173,7 @@ export async function computeAliasClosureHash(
     resolved[t] = expandClosure(t, graph);
   }
   const canonical = JSON.stringify(resolved);
-  const hashBuffer = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonical));
-  return Array.from(new Uint8Array(hashBuffer))
-    .slice(0, 8)
-    .map(b => b.toString(16).padStart(2, '0'))
-    .join('');
+  // Hash these canonical bytes before yielding: the compiled native
+  // CLI must finish pack loading after its last database socket has closed.
+  return createHash('sha256').update(canonical, 'utf8').digest('hex').slice(0, 16);
 }
