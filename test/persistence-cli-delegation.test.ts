@@ -146,18 +146,19 @@ describe('CLI-only persistence delegation before engine connection', () => {
     await withOwner(async (dir, calls) => {
       for (const [operation, params] of [
         ['add_link', { from: 'test/from', to: 'test/to', expected_revision: BRAIN, request_id: ID }],
-        ['remove_link', { from: 'test/from', to: 'test/to', link_source: 'manual', link_type: '', expected_revision: BRAIN, request_id: ID }],
-        ['forget_fact', { id: 42, request_id: ID }],
+        ['remove_link', { from: 'test/from', to: 'test/to', link_source: 'manual', link_type: '', expected_revision: BRAIN, request_id: '20000000-0000-4000-8000-000000000002' }],
+        ['forget_fact', { id: 42, request_id: '20000000-0000-4000-8000-000000000003' }],
       ] as const) {
         const child = Bun.spawn([process.execPath, join(import.meta.dir, '../src/cli.ts'), 'call', operation, JSON.stringify(params)], {
           cwd: dir, env: { ...process.env, GBRAIN_NO_BANNER: '1', GBRAIN_BACKUP_CHECK: '0' }, stdout: 'pipe', stderr: 'pipe',
         });
         const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
         expect({ code, stderr }).toMatchObject({ code: 0 });
-        expect(JSON.parse(stdout).write_request).toMatchObject({ request_id: ID, state: 'committed' });
+        expect(JSON.parse(stdout).write_request).toMatchObject({ request_id: params.request_id, state: 'committed' });
         expect(calls.at(-1)).toMatchObject({ operation, params });
       }
       expect(calls).toHaveLength(3);
+      expect(new Set(calls.map(call => call.params.request_id)).size).toBe(3);
     });
   });
 
