@@ -61,14 +61,14 @@ export class NativeFixture {
     this.server.stderr?.on('data', chunk => { this.logs = (this.logs + chunk.toString()).slice(-8000); });
     for (let index = 0; index < 120; index++) {
       if (this.server.exitCode !== null) throw new Error(`Native HTTP server exited: ${this.logs}`);
-      try {
-        const response = await fetch(`${BASE}/health`, { signal: AbortSignal.timeout(2000) });
-        if (response.ok) {
-          const health: any = await response.json();
-          assert.equal(health.engine, backendConfig().backend === 'pglite' ? 'pglite' : 'postgres');
-          return;
-        }
-      } catch { /* Readiness retries do not submit mutations. */ }
+      let response: Response | undefined;
+      try { response = await fetch(`${BASE}/health`, { signal: AbortSignal.timeout(2000) }); }
+      catch { /* Readiness retries do not submit mutations. */ }
+      if (response?.ok) {
+        const health: any = await response.json();
+        assert.equal(health.engine, backendConfig().backend === 'pglite' ? 'pglite' : 'postgres', 'Native HTTP backend differs from the selected fixture');
+        return;
+      }
       await Bun.sleep(250);
     }
     throw new Error(`Native HTTP readiness failed: ${this.logs}`);
