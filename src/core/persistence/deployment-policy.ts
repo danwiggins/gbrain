@@ -44,6 +44,7 @@ export function assertDeploymentOperation(operation: { name: string; scope?: str
   if (operation.name === 'request_tools' && params.surface !== undefined) {
     throw new OperationError('permission_denied', 'Dynamic mutation-surface enrollment is disabled by deployment policy.');
   }
+  if (['get_write_request', 'list_write_requests', 'cancel_write_request'].includes(operation.name)) return;
   if (operation.name === 'think' && !params.save && !params.take) return;
   if (operation.name === 'request_tools' && params.surface === undefined) return;
   if (operation.mutating === true && !PAGE_MUTATIONS.has(operation.name)) {

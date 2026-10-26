@@ -1,3 +1,4 @@
+import { persistenceEngine } from '../persistence/deployment-runtime.ts';
 /** Own-write receipt controls. UUID knowledge alone never grants access. */
 import { OperationError, type Operation, type OperationContext } from './contract.ts';
 import { enforceBoundClientOpAllowList, enforceClientSlugFence, enforceSubagentSlugFence, normalizeSlugPrefix, parseSourceIdParam } from './context.ts';
@@ -159,6 +160,7 @@ export const persistenceOperations: Operation[] = [
     scope: 'write', mutating: true, area: 'pages',
     cliHints: { name: 'cancel-write-request', positional: ['request_id'] },
     handler: async (ctx, params) => {
+      ctx = { ...ctx, engine: persistenceEngine(ctx.engine) };
       const id = requiredRequestId(params.request_id);
       const { principal } = await receiptAccess(ctx, 'cancel_write_request');
       const { getWriteRequest } = await import('../persistence/journal.ts');

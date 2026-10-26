@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
+import { isolatedPersistencePostgres } from './helpers/persistence-postgres.ts';
 import { createEngine } from '../src/core/engine-factory.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
 import { operationsByName } from '../src/core/operations.ts';
@@ -10,19 +11,31 @@ import { sqlQueryForEngine } from '../src/core/sql-query.ts';
 import { performManagedSync } from '../src/core/persistence/sync-run.ts';
 
 let engine: BrainEngine;
+const engines: BrainEngine[] = [];
+let closePostgres: (() => Promise<void>) | undefined;
 const ctx = () => ({ engine, sourceId: 'default', remote: false, dryRun: false,
-  config: { engine: 'pglite' as const }, logger: { info() {}, warn() {}, error() {} } });
+  config: { engine: engine.kind }, logger: { info() {}, warn() {}, error() {} } });
 beforeAll(async () => {
   engine = await createEngine({ engine: 'pglite' });
-  await engine.connect({ engine: 'pglite' }); await engine.initSchema();
+  await engine.connect({ engine: 'pglite' }); await engine.initSchema(); engines.push(engine);
+  if (process.env.DATABASE_URL) {
+    const fixture = await isolatedPersistencePostgres(process.env.DATABASE_URL);
+    closePostgres = fixture.close; await fixture.engine.disconnect();
+    const pg = await createEngine({ engine: 'postgres' });
+    const config = { database_url: fixture.databaseUrl, poolSize: 4 };
+    await pg.connect(config); engines.push(pg);
+  } else if (process.env.GBRAIN_REQUIRE_RUNTIME_POSTGRES === '1') {
+    throw new Error('Runtime Postgres qualification requires the isolated DATABASE_URL fixture.');
+  }
 }, 120_000);
-afterAll(async () => { if (engine) { await disposePersistenceConsumer(engine); await engine.disconnect(); } });
+afterAll(async () => { for (const item of engines) { await disposePersistenceConsumer(item); await item.disconnect(); } await closePostgres?.(); });
 const qualified = (slug: string, content: string, expected_revision?: string) => operationsByName.put_page!.handler(ctx(), {
   slug, content: `---\ntitle: Runtime example\ntype: note\n---\n${content}`, request_id: randomUUID(),
   ...(expected_revision ? { expected_revision } : {}),
 });
 
 test('actual factory permits attributed create and caller-revision replacement with activation false', async () => {
+  for (engine of engines) {
   expect((await engine.executeRaw<{ enabled: boolean }>('SELECT enabled FROM persistence_brain'))[0].enabled).toBe(false);
   const first = await qualified('runtime/example', 'first') as Record<string, unknown>;
   expect(first.state).toBe('committed');
@@ -32,9 +45,11 @@ test('actual factory permits attributed create and caller-revision replacement w
   const rows = await engine.executeRaw<{ principal_kind: string; state: string }>(
     "SELECT principal_kind,state FROM persistence_requests WHERE slug='runtime/example'");
   expect(rows).toHaveLength(2); expect(rows.every(row => row.principal_kind === 'local_cli' && row.state === 'committed')).toBe(true);
+  }
 });
 
 test('unqualified ordinary methods, raw SQL, transaction clones and reserved handles cannot mutate or self-grant', async () => {
+  for (engine of engines) {
   for (const attempt of [
     () => engine.putPage('runtime/unqualified', { title: 'Unsafe', type: 'note', compiled_truth: 'no' }),
     () => engine.putRawData('runtime/example', 'unqualified', {}),
@@ -60,9 +75,11 @@ test('unqualified ordinary methods, raw SQL, transaction clones and reserved han
   expect(Object.getPrototypeOf(engine)).toBeNull();
   expect((await engine.getPage('runtime/example', { sourceId: 'default' }))?.compiled_truth.trim()).toBe('second');
   expect(await engine.getPage('runtime/unqualified', { sourceId: 'default' })).toBeNull();
+  }
 });
 
 test('runtime policy cannot be relaxed by config and SQL triggers protect trusted-engine accidents independent of enabled', async () => {
+  for (engine of engines) {
   await expect(engine.setConfig('persistence.enabled', 'false')).rejects.toMatchObject({ code: 'writer_coordinator_required' });
   await expect(engine.unsetConfig('version')).rejects.toMatchObject({ code: 'writer_coordinator_required' });
   await expect(assertUnmanagedCanonicalWriter(engine, 'ordinary background import')).rejects.toMatchObject({ code: 'writer_coordinator_required' });
@@ -74,9 +91,11 @@ test('runtime policy cannot be relaxed by config and SQL triggers protect truste
     "INSERT INTO page_versions(page_id,compiled_truth) SELECT id,'unsafe' FROM pages LIMIT 1",
     "INSERT INTO links(from_page_id,to_page_id) SELECT id,id FROM pages LIMIT 1",
   ]) await expect(operator.executeRaw(sql)).rejects.toThrow('writer_coordinator_required');
+  }
 });
 
 test('all registry callers deny unsupported semantic writers before provider or job work', async () => {
+  for (engine of engines) {
   for (const name of ['extract_entities','extract_facts','ontology_propose','log_ingest','add_link','remove_link',
     'loops_close','loops_mute','loops_unmute','submit_job','submit_agent','file_upload','put_raw_data']) {
     const op = operationsByName[name]; expect(op, name).toBeDefined();
@@ -84,9 +103,11 @@ test('all registry callers deny unsupported semantic writers before provider or 
   }
   await expect(performManagedSync(engine, {} as never)).rejects.toBeDefined();
   expect(await engine.executeRaw("SELECT count(*)::integer AS n FROM persistence_requests WHERE state='queued'")).toEqual([{ n: 0 }]);
+  }
 });
 
 test('read callbacks remain usable across multiple raw reads and nested transactions', async () => {
+  for (engine of engines) {
   for (const method of ['transaction', 'transactionDirect'] as const) {
     await engine[method](async tx => {
       expect(await tx.executeRaw('SELECT 11 AS value')).toEqual([{ value: 11 }]);
@@ -101,10 +122,13 @@ test('read callbacks remain usable across multiple raw reads and nested transact
     expect(await connection.executeRaw('SELECT 14 AS value')).toEqual([{ value: 14 }]);
     expect(await connection.executeRaw('SELECT 15 AS value')).toEqual([{ value: 15 }]);
   });
+  }
 });
 
 test('read-scoped conditional mutations are rejected before provider work', async () => {
+  for (engine of engines) {
   await expect(operationsByName.think!.handler(ctx(), { save: true })).rejects.toMatchObject({ code: 'permission_denied' });
   await expect(operationsByName.think!.handler(ctx(), { take: true })).rejects.toMatchObject({ code: 'permission_denied' });
   await expect(operationsByName.request_tools!.handler(ctx(), { surface: 'full' })).rejects.toMatchObject({ code: 'permission_denied' });
+  }
 });
