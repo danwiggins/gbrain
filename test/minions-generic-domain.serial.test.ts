@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { MinionQueue } from '../src/core/minions/queue.ts';
@@ -137,7 +138,7 @@ test.each(['authority', 'queue'])('the leaf UPDATE rechecks original %s after lo
 
 async function graphSnapshot() {
   return Promise.all(['minion_jobs', 'minion_inbox', 'minion_attachments'].map(table =>
-    engine.executeRaw(`SELECT to_jsonb(row) AS row FROM ${table} row ORDER BY id`)));
+    engine.executeRaw(`SELECT to_jsonb(m) AS row FROM ${table} m ORDER BY id`)));
 }
 const graphActions = [
   { name: 'complete', apply: (parent: number, child: number) => queue.completeJob(child, 'fixture-lock', { fixture: true }) },
@@ -155,7 +156,7 @@ test('mixed private graphs refuse every terminal transition without parent, inbo
     const child = await seed('default', 'application', parent);
     const sibling = await seed(privateQueue, kind, parent);
     await engine.executeRaw("UPDATE minion_jobs SET status='waiting-children',lock_token=NULL,lock_until=NULL WHERE id=$1", [parent]);
-    await engine.executeRaw("INSERT INTO minion_attachments(job_id,filename,content_type,content,size_bytes,sha256) VALUES($1,'fixture-private','text/plain',decode('6162','hex'),2,repeat('a',64))", [sibling]);
+    await engine.executeRaw("INSERT INTO minion_attachments(job_id,filename,content_type,content,size_bytes,sha256) VALUES($1,'fixture-private','text/plain',decode('6162','hex'),2,$2)", [sibling, createHash('sha256').update('ab').digest('hex')]);
     const before = await graphSnapshot();
     for (const action of graphActions) {
       await expect(action.apply(parent, child)).rejects.toMatchObject({ code: 'permission_denied' });
