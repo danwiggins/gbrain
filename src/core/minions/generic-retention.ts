@@ -1,0 +1,153 @@
+/** Conservative, bounded generic history expiry. No private lifecycle is granted. */
+import type { BrainEngine } from '../engine.ts';
+import { OperationError } from '../ops/contract.ts';
+import { assertGenericJobDomain } from './generic-domain.ts';
+import { originalGenericAuthority, type GenericAuthorityRow } from './generic-authority.ts';
+import { assertAutomaticRetention } from '../retention-policy.ts';
+
+export const GENERIC_RETENTION_BATCH_SIZE = 256;
+type Reason = 'privateDomain' | 'unreviewedAuthority' | 'changedEligibility' | 'connectedJobs' | 'attachments' | 'dependentHistory';
+export interface GenericPruneOptions { olderThan: Date; status: string[]; dryRun?: boolean; afterId?: number }
+export interface GenericPruneReport {
+  status: 'completed' | 'incomplete' | 'dry-run' | 'retention-held';
+  scanned: number; eligible: number; deleted: number; excluded: Record<Reason, number>;
+  remaining: boolean; nextCursorId: number;
+  scope: { afterId: number; throughId: number; cutoff: string; batchSize: number };
+}
+const TERMINAL = new Set(['completed', 'failed', 'dead', 'cancelled']);
+const META = `id,queue,status,submission_authority,jsonb_typeof(submission_authority) AS authority_type,
+  jsonb_build_object('queue',queue,'authority',submission_authority,'status',status,'updated_at',updated_at)::text AS original_tuple`;
+type Candidate = GenericAuthorityRow & { id: number; status: string; original_tuple: string };
+type Ref = { table: string; column: string; action: 'n' | 'c'; reason: 'connectedJobs' | 'attachments' | 'dependentHistory' };
+// Source-owned lifecycle census. Enumeration below validates it, never widens it.
+export const GENERIC_RETENTION_REFERENCES: readonly Ref[] = [
+  { table: 'minion_jobs', column: 'parent_job_id', action: 'n', reason: 'connectedJobs' },
+  { table: 'minion_jobs', column: 'budget_owner_job_id', action: 'n', reason: 'connectedJobs' },
+  { table: 'minion_jobs', column: 'private_queue_owner_job_id', action: 'n', reason: 'connectedJobs' },
+  { table: 'minion_inbox', column: 'job_id', action: 'c', reason: 'dependentHistory' },
+  { table: 'minion_attachments', column: 'job_id', action: 'c', reason: 'attachments' },
+  { table: 'subagent_messages', column: 'job_id', action: 'c', reason: 'dependentHistory' },
+  { table: 'subagent_tool_executions', column: 'job_id', action: 'c', reason: 'dependentHistory' },
+  { table: 'subagent_rate_leases', column: 'owner_job_id', action: 'c', reason: 'dependentHistory' },
+  { table: 'mcp_spend_reservations', column: 'job_id', action: 'n', reason: 'dependentHistory' },
+  { table: 'minion_lease_pressure_log', column: 'job_id', action: 'n', reason: 'dependentHistory' },
+  { table: 'minion_budget_log', column: 'job_id', action: 'n', reason: 'dependentHistory' },
+  { table: 'minion_self_fix_log', column: 'parent_id', action: 'n', reason: 'dependentHistory' },
+  { table: 'minion_self_fix_log', column: 'child_id', action: 'n', reason: 'dependentHistory' },
+  { table: 'migration_impact_log', column: 'job_id', action: 'n', reason: 'dependentHistory' },
+];
+export const GENERIC_RETENTION_CATALOG_SQL = `SELECT n.nspname AS source_schema,t.relname AS source_table,a.attname AS source_column,
+  c.confdeltype::text AS delete_action,cardinality(c.conkey)::text AS source_columns,cardinality(c.confkey)::text AS target_columns,
+  target.attname AS target_column,tn.nspname AS target_schema
+  FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class t ON t.oid=c.conrelid
+  JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
+  JOIN pg_catalog.pg_class tt ON tt.oid=c.confrelid JOIN pg_catalog.pg_namespace tn ON tn.oid=tt.relnamespace
+  LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=c.conkey[1]
+  LEFT JOIN pg_catalog.pg_attribute target ON target.attrelid=c.confrelid AND target.attnum=c.confkey[1]
+  WHERE c.contype='f' AND c.confrelid='minion_jobs'::regclass ORDER BY n.nspname,t.relname,a.attname`;
+
+function refuse(): never { throw new OperationError('permission_denied', 'Generic job retention schema or eligibility is unqualified; the batch is retained.'); }
+function id(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > 2_147_483_647) refuse();
+  return value;
+}
+export function verifyGenericRetentionCatalog(rows: Record<string, unknown>[]): void {
+  if (!Array.isArray(rows) || rows.length !== GENERIC_RETENTION_REFERENCES.length) refuse();
+  const expected = new Map(GENERIC_RETENTION_REFERENCES.map(ref => [`${ref.table}.${ref.column}`, ref]));
+  for (const row of rows) {
+    if (!row || row.source_schema !== 'public' || row.target_schema !== 'public' || row.source_columns !== '1'
+        || row.target_columns !== '1' || row.target_column !== 'id') refuse();
+    const key = `${row.source_table}.${row.source_column}`, ref = expected.get(key);
+    if (!ref || row.delete_action !== ref.action) refuse();
+    expected.delete(key);
+  }
+  if (expected.size) refuse();
+}
+function classify(row: Candidate): Reason | null {
+  id(row.id);
+  try { assertGenericJobDomain(row); } catch { return 'privateDomain'; }
+  try { originalGenericAuthority(row); } catch { return 'unreviewedAuthority'; }
+  if (!TERMINAL.has(row.status) || typeof row.original_tuple !== 'string' || !row.original_tuple) refuse();
+  return null;
+}
+export function emptyGenericPruneReport(opts: GenericPruneOptions, held = false): GenericPruneReport {
+  const afterId = opts.afterId ?? 0;
+  if (!Number.isSafeInteger(afterId) || afterId < 0 || afterId > 2_147_483_647
+      || !Number.isFinite(opts.olderThan.getTime()) || !Array.isArray(opts.status)
+      || opts.status.some(status => !TERMINAL.has(status))) throw new OperationError('invalid_params', 'Invalid generic retention scope.');
+  return { status: held ? 'retention-held' : opts.dryRun ? 'dry-run' : 'completed', scanned: 0, eligible: 0, deleted: 0,
+    excluded: { privateDomain: 0, unreviewedAuthority: 0, changedEligibility: 0, connectedJobs: 0, attachments: 0, dependentHistory: 0 },
+    remaining: false, nextCursorId: afterId,
+    scope: { afterId, throughId: afterId, cutoff: opts.olderThan.toISOString(), batchSize: GENERIC_RETENTION_BATCH_SIZE } };
+}
+
+/** No concurrent schema migration is permitted by this qualified contract.
+ * One batch plus a one-row lookahead is bounded; caller owns durable continuation. */
+export async function pruneGenericBatch(engine: BrainEngine, opts: GenericPruneOptions): Promise<GenericPruneReport> {
+  const report = emptyGenericPruneReport(opts);
+  const checkPolicy = () => assertAutomaticRetention('receipt-history', (Date.now() - opts.olderThan.getTime()) / 3_600_000);
+  if (!opts.dryRun) checkPolicy();
+  return engine.transaction(async tx => {
+    verifyGenericRetentionCatalog(await tx.executeRaw<Record<string, unknown>>(GENERIC_RETENTION_CATALOG_SQL));
+    const rows = await tx.executeRaw<Candidate>(`SELECT ${META} FROM minion_jobs
+      WHERE id>$1 AND status=ANY($2::text[]) AND updated_at<$3::text::timestamptz ORDER BY id LIMIT ${GENERIC_RETENTION_BATCH_SIZE}`,
+    [report.scope.afterId, opts.status, report.scope.cutoff]);
+    if (!Array.isArray(rows) || rows.length > GENERIC_RETENTION_BATCH_SIZE) refuse();
+    const originals = new Map<number, Candidate>();
+    let previous = report.scope.afterId;
+    for (const row of rows) {
+      if (!row || typeof row !== 'object' || Array.isArray(row)) refuse();
+      if (id(row.id) <= previous) refuse();
+      previous = row.id; report.scanned++;
+      const reason = classify(row);
+      if (reason) report.excluded[reason]++; else originals.set(row.id, row);
+    }
+    report.nextCursorId = report.scope.throughId = previous;
+    const locked = originals.size ? await tx.executeRaw<Candidate>(`SELECT ${META} FROM minion_jobs
+      WHERE id=ANY($1::int[]) AND status=ANY($2::text[]) AND updated_at<$3::text::timestamptz ORDER BY id FOR UPDATE`,
+    [[...originals.keys()], opts.status, report.scope.cutoff]) : [];
+    const current = new Map<number, Candidate>();
+    for (const row of locked) {
+      if (!row || typeof row !== 'object' || Array.isArray(row)) refuse();
+      const prior = originals.get(id(row.id));
+      if (!prior || current.has(row.id)) refuse();
+      current.set(row.id, row);
+      const reason = classify(row);
+      if (reason) { report.excluded[reason]++; continue; }
+      if (row.original_tuple !== prior.original_tuple) { report.excluded.changedEligibility++; continue; }
+      // No further job locks. Incoming FK inserts need a conflicting key-share
+      // lock on this held target before they can commit a new reference.
+      const flags = GENERIC_RETENTION_REFERENCES.map(ref => {
+        const incoming = `EXISTS(SELECT 1 FROM public."${ref.table}" r WHERE r."${ref.column}"=j.id)`;
+        return { ref, sql: ref.reason === 'connectedJobs' ? `(j."${ref.column}" IS NOT NULL OR ${incoming})` : incoming };
+      });
+      const expression = (reason: Ref['reason']) => flags.filter(flag => flag.ref.reason === reason).map(flag => flag.sql).join(' OR ');
+      const [relations] = await tx.executeRaw<Record<Ref['reason'], unknown>>(`SELECT (${expression('connectedJobs')}) AS "connectedJobs",
+        (${expression('attachments')}) AS attachments,(${expression('dependentHistory')}) AS "dependentHistory"
+        FROM minion_jobs j WHERE id=$1`, [row.id]);
+      const reasons = ['connectedJobs', 'attachments', 'dependentHistory'] as const;
+      if (!relations || !reasons.every(reason => typeof relations[reason] === 'boolean')
+          || Object.keys(relations).some(reason => !reasons.includes(reason as Ref['reason']))) refuse();
+      const excluded = (['connectedJobs', 'attachments', 'dependentHistory'] as const).find(reason => relations[reason] === true);
+      if (excluded) { report.excluded[excluded]++; continue; }
+      report.eligible++;
+      if (!opts.dryRun) {
+        checkPolicy();
+        const deleted = await tx.executeRaw<{ id: number }>(`DELETE FROM minion_jobs WHERE id=$1 AND queue=$2
+          AND submission_authority=$3::jsonb AND status=ANY($4::text[]) AND updated_at<$5::text::timestamptz RETURNING id`,
+        [row.id, row.queue, row.submission_authority, opts.status, report.scope.cutoff]);
+        if (!Array.isArray(deleted) || deleted.length !== 1 || id(deleted[0].id) !== row.id) refuse();
+        report.deleted++;
+      }
+    }
+    report.excluded.changedEligibility += originals.size - current.size;
+    const remaining = await tx.executeRaw<{ id: number }>(`SELECT id FROM minion_jobs
+      WHERE id>$1 AND status=ANY($2::text[]) AND updated_at<$3::text::timestamptz ORDER BY id LIMIT 1`,
+    [previous, opts.status, report.scope.cutoff]);
+    if (!Array.isArray(remaining) || remaining.length > 1 || remaining.some(row => id(row.id) <= previous)) refuse();
+    report.remaining = remaining.length === 1;
+    if (report.remaining || Object.values(report.excluded).some(count => count > 0)) report.status = 'incomplete';
+    if (report.scanned !== report.eligible + Object.values(report.excluded).reduce((a, b) => a + b, 0)) refuse();
+    return report;
+  });
+}
