@@ -17,6 +17,8 @@ import { normalizeDirectLinkIntent, prepareDirectLinkMutation } from '../src/cor
 import { admitWrite, claimNextWrite, compactWriteReceipts, completeWrite, markRecovering, getWriteRequest, getWriteRequestById } from '../src/core/persistence/journal.ts';
 import { finishUnpublishedFailure, publishMutation } from '../src/core/persistence/coordinator.ts';
 import { withCoordinatedWrite } from '../src/core/persistence/context.ts';
+import { jsonBytes } from '../src/core/persistence/digest.ts';
+import { PageRevisionConflictError } from '../src/core/page-state/types.ts';
 import { readRevisionConflictEvidence, copyRevisionConflictEvidence } from '../src/core/persistence/revision-evidence.ts';
 import { extractToolErrorDetail, RemoteMcpError } from '../src/core/mcp-client.ts';
 import { currentRetentionDecision } from '../src/core/retention-policy.ts';
@@ -59,7 +61,7 @@ async function native(operation: PersistenceIpcOperation, params: Record<string,
 async function page(slug: string) {
   return native('put_page', { slug, content: `---\ntype: note\ntitle: Conflict evidence\n---\nOriginal ${slug}`, request_id: randomUUID() });
 }
-async function queued(operation: 'add_link' | 'remove_link', label: string) {
+async function queued(operation: 'add_link' | 'remove_link', label: string, limitedBudget = false) {
   const from = `evidence/${label}/from`, to = `evidence/${label}/to`;
   const created = await page(from); await page(to);
   if (operation === 'remove_link') await native('add_link', { from, to, context: 'Existing edge', link_source: 'manual', link_type: '',
@@ -77,7 +79,8 @@ async function queued(operation: 'add_link' | 'remove_link', label: string) {
     authority.directLinkTarget = await normalizeDirectLinkIntent(context(), operation, intent, snapshot, authority);
     authority.databaseOnlyReason = 'relational_state';
     const accepted = await admitWrite(operator, { operation, principal: authority.principal, authority, sourceId: 'default',
-      sourceIncarnation: snapshot.sourceIncarnation, slug: from, pageId: snapshot.page.id, requestId, callerIntent, intent, terminalReservation: 32768 });
+      sourceIncarnation: snapshot.sourceIncarnation, slug: from, pageId: snapshot.page.id, requestId, callerIntent, intent, terminalReservation: limitedBudget
+        ? jsonBytes(authority) + 1024 + jsonBytes({}) + Buffer.byteLength(new PageRevisionConflictError(snapshot.revision, randomUUID()).message) : 32768 });
     const row = await claimNextWrite(operator, localHostId());
     expect(row?.id).toBe(accepted.id);
     if (!row) throw new Error('Actual durable claim missing');
@@ -118,7 +121,10 @@ for (const operation of ['add_link', 'remove_link'] as const) for (const stage o
     await operator.executeRaw("UPDATE persistence_requests SET completed_at=now()-interval '400 days' WHERE id=$1", [row.id]);
     await compactWriteReceipts(operator, 0);
     const retained = (await getWriteRequest(operator, row.authority.principal, row.request_id))!;
-    expect(retained.compacted).toBe(currentRetentionDecision('receipt-history').status !== 'retention-held');
+    const retention = currentRetentionDecision('receipt-history');
+    if (retention.status === 'retention-held') { expect(retained.compacted).toBe(false); expect(retained.intent).not.toBeNull(); }
+    else { expect(retained.compacted).toBe(true); expect(retained.intent).toBeNull(); }
+    console.log('REVISION_EVIDENCE_RETENTION', JSON.stringify({ operation, stage, policy: retention.status, compacted: retained.compacted }));
     expect(retained.outcome).toEqual({ revision_conflict: pair });
     const compactReplay: unknown = await native(operation, original).catch(error => error);
     if (!(compactReplay instanceof OperationError)) throw compactReplay;
@@ -175,4 +181,18 @@ test('repeated recovery marking preserves the first failure tuple and never back
     // Complete the same first failure so this source's FIFO is not left blocked.
     await operator.transaction(tx => completeWrite(tx, row, 'conflict', includeOriginalPair ? { revision_conflict: firstPair } : {}, firstFailure));
   }
+}), 120_000);
+
+test('conflict evidence remains charged to the original terminal reservation', () => isolated(async () => {
+  const { row } = await queued('add_link', 'bounded-terminal-evidence', true);
+  await advance(row.slug, 'Actual racing revision for a deliberately insufficient fixture reservation');
+  const failure: unknown = await prepareDirectLinkMutation(operator, row).catch(error => error);
+  expect(failure).toBeInstanceOf(OperationError);
+  await expect(finishUnpublishedFailure(operator, row, failure)).rejects.toMatchObject({ code: 'queue_capacity' });
+  const retained = (await getWriteRequestById(operator, row.id))!;
+  expect(retained.state).toBe('running'); expect(retained.outcome).toBeNull();
+  expect(await operator.getLinks(row.slug, { sourceId: 'default' })).toHaveLength(0);
+  // Only the fixture's rejected oversized completion is rolled back. Finish a
+  // small diagnostic to release the test source FIFO without enlarging quota.
+  await finishUnpublishedFailure(operator, row, new OperationError('invalid_params', 'x'));
 }), 120_000);
