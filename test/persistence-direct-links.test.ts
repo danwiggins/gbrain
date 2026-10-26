@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { createEngine } from '../src/core/engine-factory.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
-import type { OperationContext } from '../src/core/ops/contract.ts';
+import { OperationError, type OperationContext } from '../src/core/ops/contract.ts';
+import { dispatchToolCall } from '../src/mcp/dispatch.ts';
 import { operationsByName } from '../src/core/operations.ts';
 import { submitPageMutation } from '../src/core/persistence/page-mutations.ts';
 import { sha256 } from '../src/core/persistence/digest.ts';
@@ -357,3 +358,31 @@ test('disk-backed PGLite reopen preserves the original link receipt and rejects 
     rmSync(dir, { recursive: true, force: true });
   }
 }, 120_000);
+
+test('stale-direct-link conflicts preserve engine revisions through typed MCP errors', async () => {
+  const from = await put(runtime, 'default', 'conflict/from', 'Outgoing conflict fixture');
+  const target = await put(runtime, 'default', 'conflict/to', 'Target conflict fixture');
+  const ctx = context(runtime, 'default');
+  const accepted = await operationsByName.add_link!.handler(ctx, { from: 'conflict/from', to: 'conflict/to',
+    context: 'Keep this edge', expected_revision: from.revision, request_id: randomUUID() }) as Record<string, any>;
+  const ids: string[] = [];
+  for (const operation of ['add_link', 'remove_link']) {
+    const request_id = randomUUID(); ids.push(request_id);
+    const stale = { from: 'conflict/from', to: 'conflict/to', context: 'Stale intent', link_source: 'manual', link_type: '',
+      expected_revision: from.revision, request_id };
+    const error = await operationsByName[operation]!.handler(ctx, stale).catch(error => error);
+    expect(error).toBeInstanceOf(OperationError);
+    expect(error).toMatchObject({ code: 'revision_conflict', expectedRevision: from.revision, currentRevision: accepted.revision });
+    expect(error.toJSON()).toMatchObject({ error: 'revision_conflict', expected_revision: from.revision, current_revision: accepted.revision });
+    const wire = await dispatchToolCall(runtime, operation, stale, { remote: false, transport: 'http', sourceId: 'default',
+      config: { engine: 'pglite' }, logger: ctx.logger });
+    expect(wire.isError).toBe(true);
+    const body = JSON.parse(wire.content[0].text);
+    expect(body).toMatchObject({ error: 'revision_conflict', expected_revision: from.revision, current_revision: accepted.revision });
+    expect(body.write_request).toBeUndefined();
+  }
+  expect(await runtime.executeRaw('SELECT id FROM persistence_requests WHERE request_id=ANY($1::uuid[])', [ids])).toHaveLength(0);
+  expect((await runtime.getLinks('conflict/from', { sourceId: 'default' }))[0].context).toBe('Keep this edge');
+  expect((await runtime.readPageSnapshot('conflict/from', { sourceId: 'default' }))!.revision).toBe(accepted.revision);
+  expect((await runtime.readPageSnapshot('conflict/to', { sourceId: 'default' }))!.revision).toBe(target.revision);
+});
