@@ -9,7 +9,7 @@ import type { BrainEngine } from '../src/core/engine.ts';
 import { GBrainOAuthProvider } from '../src/core/oauth-provider.ts';
 import { sqlQueryForEngine } from '../src/core/sql-query.ts';
 import { createExtractionProducer, createRealtimeRecoveryProducer } from '../src/core/autopilot-service/extraction-producer.ts';
-import type { ExtractionApproval, ExtractionProvider, ExtractionSnapshot } from '../src/core/autopilot-service/extraction-contract.ts';
+import { EXTRACTION_QUEUE, type ExtractionApproval, type ExtractionProvider, type ExtractionSnapshot } from '../src/core/autopilot-service/extraction-contract.ts';
 import { assertRealtimeOriginOwnership, captureRealtimeRecoveryOrigin, recoveryInputDigest, REALTIME_RECOVERY_TASK, validateRealtimeRecoveryOrigin } from '../src/core/autopilot-service/extraction-realtime-origin.ts';
 import { createExtractionOwnerInitializer, EXTRACTION_OWNER_PROTOCOL, type OwnerDomainConfig } from '../src/core/autopilot-service/extraction-origin-owner.ts';
 import { ownerEventKey, ownerPresenceFile } from '../src/core/autopilot-service/extraction-owner-index.ts';
@@ -262,7 +262,7 @@ test('legacy validator retains candidate refusal while indexed producer ignores 
   const service = make(empty); const started = await service.start(bearer, input());
   await expect(assertRealtimeOriginOwnership(engine, await artifact(started.id, SNAPSHOT_FILE), started.id)).rejects.toMatchObject({ code: 'recovery_origin_capacity' });
   expect(calls).toBe(0);
-  expect(await engine.executeRaw("SELECT id FROM minion_jobs WHERE data->>'slug'=$1", [slug])).toHaveLength(66);
+  expect(await engine.executeRaw("SELECT id FROM minion_jobs WHERE data->>'slug'=$1 AND queue=$2", [slug, EXTRACTION_QUEUE])).toHaveLength(66);
   expect(await service.discover(bearer, (await service.claim(bearer))!.lease!)).toMatchObject({ state: 'completed' });
   expect(calls).toBe(1);
 });
@@ -277,7 +277,7 @@ test.each([63, 64])('legacy validator keeps its %s-history boundary without boun
   else await assertRealtimeOriginOwnership(engine, snapshot, started.id);
   expect(calls).toBe(0);
   expect(await service.discover(bearer, (await service.claim(bearer))!.lease!)).toMatchObject({ id: started.id, state: 'completed', disposition: 'provider-empty' });
-  expect(await engine.executeRaw("SELECT id FROM minion_jobs WHERE data->>'slug'=$1", [slug])).toHaveLength(count + 1);
+  expect(await engine.executeRaw("SELECT id FROM minion_jobs WHERE data->>'slug'=$1 AND queue=$2", [slug, EXTRACTION_QUEUE])).toHaveLength(count + 1);
   expect(calls).toBe(1);
 });
 
@@ -555,7 +555,7 @@ test.each(['originFailureId', 'originDigest'] as const)('corrupt owner %s refuse
     [started.id, [field], JSON.stringify(field === 'originFailureId' ? 999999999 : '0'.repeat(64))]);
   await expect(service.start(bearer, { ...input(), requestId: randomUUID() })).rejects.toMatchObject({ code: 'recovery_origin_integrity' });
   expect(calls).toBe(0);
-  expect(await engine.executeRaw("SELECT id FROM minion_jobs WHERE data->>'slug'=$1", [slug])).toHaveLength(1);
+  expect(await engine.executeRaw("SELECT id FROM minion_jobs WHERE data->>'slug'=$1 AND queue=$2", [slug, EXTRACTION_QUEUE])).toHaveLength(1);
 });
 
 test.each(['deleted', 'tampered'] as const)('post-provider native marker %s retains sanitized private quarantine and no accepted effects', async mode => {
