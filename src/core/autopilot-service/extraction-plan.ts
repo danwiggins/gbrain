@@ -1,12 +1,11 @@
 import type { BrainEngine } from '../engine.ts';
 import type { ExtractFactsOutcome } from '../facts/extract.ts';
+import { factsExtractionPayload } from '../facts/extract.ts';
 import { OperationError } from '../ops/contract.ts';
 import { digest, sha256, stableJson } from '../persistence/digest.ts';
 import type { ExtractionPlan, ExtractionSnapshot, FrozenDiscoveryOutcome, FrozenExtractedFact } from './extraction-contract.ts';
-
-export const EXTRACTION_QUEUE = 'autopilot-extraction-v1';
-export const EXTRACTION_CHILD_QUEUE = 'autopilot-extraction-children-v1';
-export const RESERVED_EXTRACTION_PREFIX = '.gbrain-autopilot-extraction-v1.';
+import { RESERVED_EXTRACTION_PREFIX } from './extraction-contract.ts';
+export { EXTRACTION_QUEUE, EXTRACTION_CHILD_QUEUE, RESERVED_EXTRACTION_PREFIX } from './extraction-contract.ts';
 export const SNAPSHOT_FILE = `${RESERVED_EXTRACTION_PREFIX}snapshot.json`;
 export const PLAN_FILE = `${RESERVED_EXTRACTION_PREFIX}plan.json`;
 const MAX_ARTIFACT_BYTES = 4 * 1024 * 1024;
@@ -64,7 +63,19 @@ export function freezeDiscoveryOutcome(raw: ExtractFactsOutcome, snapshot: Extra
     };
     return result;
   });
-  return { ok: true, completion: 'provider', facts };
+  const responses = raw.responses ?? [];
+  if (responses.length > 3 || snapshot.providerRequest.disposition !== 'provider') return invalid();
+  const request = snapshot.providerRequest;
+  const allowedFingerprints = new Set([request.maxTokens, request.truncationRetryMaxTokens].flatMap(tokens =>
+    [digest(factsExtractionPayload(request, tokens)), digest(factsExtractionPayload(request, tokens, true))]));
+  const frozenResponses = responses.map(r => {
+    if (!['end', 'tool_calls', 'length', 'refusal', 'content_filter', 'other'].includes(r.stopReason)
+      || !allowedFingerprints.has(r.requestFingerprint) || ![request.maxTokens, request.truncationRetryMaxTokens].includes(r.maxTokens)) return invalid();
+    return { model: nullable(r.model, 255), responseModel: nullable(r.responseModel, 255), providerId: nullable(r.providerId, 255),
+      stopReason: r.stopReason, maxTokens: r.maxTokens, requestFingerprint: r.requestFingerprint };
+  });
+  if (frozenResponses.length && frozenResponses.at(-1)!.stopReason !== 'end') return invalid();
+  return { ok: true, completion: 'provider', facts, responses: frozenResponses };
 }
 
 /** Custom UUIDv8 identity from the immutable original parent and plan body. */

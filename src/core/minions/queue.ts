@@ -1,5 +1,5 @@
 import { assertAutomaticRetention, currentRetentionDecision, denyManualPurge } from '../retention-policy.ts';
-import { EXTRACTION_CHILD_QUEUE, EXTRACTION_QUEUE, RESERVED_EXTRACTION_PREFIX } from '../autopilot-service/extraction-plan.ts';
+import { EXTRACTION_CHILD_QUEUE, EXTRACTION_QUEUE, RESERVED_EXTRACTION_PREFIX } from '../autopilot-service/extraction-contract.ts';
 import { OperationError } from '../ops/contract.ts';
 /**
  * MinionQueue — Postgres-native job queue inspired by BullMQ.

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { BrainEngine } from '../engine.ts';
-import { extractFactsFromTurnWithOutcome } from '../facts/extract.ts';
+import { describeFactsExtractionRequest, extractFactsFromTurnWithOutcome, factsExtractionRoutingDescriptor } from '../facts/extract.ts';
 import { OperationError, type AuthInfo } from '../ops/contract.ts';
 import { slugUnderBoundPrefixes, validatePageSlug } from '../ops/context.ts';
 import { GBrainOAuthProvider } from '../oauth-provider.ts';
@@ -97,6 +97,7 @@ export function createExtractionProducer(engine: BrainEngine, options: {
     transaction: fn => engine.transaction(tx => fn(sqlQueryForEngine(tx))) });
   const readEngine = deploymentRuntime(engine);
   const enabled = options.enabled === true;
+  const providerMode = options.provider ? 'owner-injected-v1' as const : 'native-extractor-v1' as const;
   const leaseMs = options.leaseMs ?? 30000;
   if (!Number.isSafeInteger(leaseMs) || leaseMs < 1000 || leaseMs > 300000) return invalid();
   const authenticated = async (bearer: string, role: 'scheduler' | 'worker' | 'read') => {
@@ -179,6 +180,12 @@ export function createExtractionProducer(engine: BrainEngine, options: {
     return page;
   };
   const provider: ExtractionProvider = options.provider ?? (async (snap, signal) => {
+    const described = describeFactsExtractionRequest({ turnText: snap.prompt, isDreamGenerated: snap.dreamGenerated,
+      source: snap.recipe.provenance, maxFactsPerTurn: snap.recipe.maxFacts,
+      notabilityAdmission: { allowed: snap.recipe.notability, invalid: 'drop' } }, snap.recipe);
+    const routing = described.disposition === 'provider' ? factsExtractionRoutingDescriptor() : null;
+    if (snap.providerMode !== providerMode || digest(described) !== digest(snap.providerRequest)
+      || digest(routing) !== digest(snap.providerRouting)) throw new OperationError('recipe_changed', 'The original extractor request or non-secret routing identity changed.');
     const config = new Map<string, string | null>([
       ['facts.extraction_max_tokens', String(snap.recipe.maxTokens)], ['facts.extraction_prompt_appendix', snap.recipe.promptAppendix],
       ['facts.extraction_junk_filter', String(snap.recipe.junkFilter)],
@@ -251,7 +258,13 @@ export function createExtractionProducer(engine: BrainEngine, options: {
           sourceId: v.sourceId, sourceIncarnation: incarnation, task: input.task, slug: input.slug,
           pageId: Number(page.id), revision: String(page.revision), prompt, promptSha256: sha256(prompt),
           dreamGenerated: (page.frontmatter as Record<string, unknown> | null)?.dream_generated === true,
-          projection: page, recipe: a.recipe, capturedAt: new Date().toISOString() };
+          projection: page, recipe: a.recipe, capturedAt: new Date().toISOString(), providerMode,
+          providerRequest: describeFactsExtractionRequest({ turnText: prompt,
+            isDreamGenerated: (page.frontmatter as Record<string, unknown> | null)?.dream_generated === true,
+            source: a.recipe.provenance, maxFactsPerTurn: a.recipe.maxFacts,
+            notabilityAdmission: { allowed: a.recipe.notability, invalid: 'drop' } }, a.recipe),
+          providerRouting: null };
+        if (snapshot.providerRequest.disposition === 'provider') snapshot.providerRouting = factsExtractionRoutingDescriptor();
         await sourceUnchanged(tx, snapshot);
         const authority: ExtractionAuthority = { version: 1, kind: 'autopilot_extraction', clientId: v.clientId,
           sourceId: v.sourceId, sourceIncarnation: incarnation, requestId: input.requestId, requestDigest: digest(input),
@@ -314,6 +327,7 @@ export function createExtractionProducer(engine: BrainEngine, options: {
         else outcome = freezeDiscoveryOutcome(await provider(structuredClone(original.snap), signal), original.snap);
       } catch (error) {
         outcome = { ok: false, reason: error instanceof BudgetExhausted ? 'budget_exhausted'
+          : error instanceof OperationError && error.code === 'recipe_changed' ? 'recipe_changed'
           : error instanceof OperationError && error.code === 'invalid_params' ? 'malformed_output'
           : error instanceof Error && error.name === 'TimeoutError' ? 'deadline'
           : signal?.aborted || error instanceof Error && error.name === 'AbortError' ? 'aborted' : 'provider_error' };

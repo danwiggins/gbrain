@@ -11,6 +11,14 @@ the actual authenticated remote get_page handler through a read membrane,
 including source, operation grant and private/protected-content filtering.
 An exact protected input prefix is required. The private snapshot retains that
 projection, prompt, source incarnation, page identity and revision, and recipe.
+The shared extractor builder freezes its exact system/user/schema payload and
+retry policy before gateway transformation, plus non-secret requested routing
+and embedding identity. The default producer rechecks that descriptor before
+execution. Successful plans separately retain bounded answering-model/provider
+identifiers for each completed attempt. These are not claims about transformed
+provider wire bytes, endpoint identity, credentials or unseen gateway internals.
+The actual native get_page contract may record its fixed operational retrieval
+timestamp; producer status never invokes that handler and remains read-only.
 Existing-key replay loads its original bytes before considering a new read.
 Concurrent identical starts reuse that first original snapshot after the client
 lock. A durable per-claim marker admits one provider run; duplicate calls report

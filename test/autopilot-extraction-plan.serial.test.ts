@@ -14,6 +14,7 @@ import { EXTRACTION_CHILD_QUEUE, PLAN_FILE, SNAPSHOT_FILE } from '../src/core/au
 import { MinionQueue } from '../src/core/minions/queue.ts';
 import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
 import { BudgetExhausted } from '../src/core/budget/budget-tracker.ts';
+import { configureGateway, resetGateway, __setChatTransportForTests } from '../src/core/ai/gateway.ts';
 
 let engine: BrainEngine;
 let oauth: GBrainOAuthProvider;
@@ -50,6 +51,8 @@ beforeEach(async () => {
   calls = 0; seen = undefined; service = make();
 }, 60000);
 afterEach(async () => {
+  __setChatTransportForTests(null);
+  resetGateway();
   if (open) { await disposePersistenceConsumer(engine); await engine.disconnect(); }
   await rm(directory, { recursive: true, force: true });
 }, 60000);
@@ -93,12 +96,12 @@ test('exact request, lease and recipe fields reject unsupported data before prep
 });
 
 test('concurrent identical starts share the first immutable snapshot without replacement or conflict', async () => {
-  const input = request(); const original = engine.readPageSnapshot.bind(engine);
+  const input = request(); const original = engine.readPageSnapshot;
   let reads = 0; let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
-  engine.readPageSnapshot = async (...args) => {
-    const snapshot = await original(...args);
-    if (++reads <= 2) { if (reads === 2) release(); await gate; }
+  engine.readPageSnapshot = async function(...args) {
+    const snapshot = await original.apply(this, args);
+    if (this === engine && ++reads <= 2) { if (reads === 2) release(); await gate; }
     return snapshot;
   };
   try {
@@ -194,6 +197,36 @@ test('native token revocation during provider work blocks plan freeze and childr
   await expect(s.discover(bearer, lease)).rejects.toMatchObject({ code: 'permission_denied' });
   expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE filename=$1', [PLAN_FILE])).toHaveLength(0);
   expect(await engine.executeRaw('SELECT id FROM minion_jobs WHERE queue=$1', [EXTRACTION_CHILD_QUEUE])).toHaveLength(0);
+});
+
+test('native default provider refuses changed original request/routing before any provider execution', async () => {
+  let gatewayCalls = 0;
+  __setChatTransportForTests(async () => { gatewayCalls++; return { text: '{"facts":[]}', blocks: [], stopReason: 'end',
+    usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 }, model: 'test:answer', providerId: 'test' }; });
+  const native = createExtractionProducer(engine, { enabled: true, approvals: [approval] });
+  await native.start(bearer, request()); const lease = (await native.claim(bearer))!.lease!;
+  configureGateway({ embedding_model: 'test:changed-embedding', embedding_dimensions: 3, env: {} });
+  expect(await native.discover(bearer, lease)).toMatchObject({ state: 'failed', disposition: 'provider-failure', failureReason: 'recipe_changed' });
+  expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
+  expect(calls).toBe(0); expect(gatewayCalls).toBe(0);
+});
+
+test('native default parser/provider path freezes the shared request and actual responder identity under OAuth', async () => {
+  configureGateway({ embedding_model: 'openai:text-embedding-3-small', embedding_dimensions: 1536, env: {} });
+  let gatewayCalls = 0;
+  __setChatTransportForTests(async () => { gatewayCalls++; return {
+    text: JSON.stringify({ facts: [{ fact: 'A native parsed synthetic claim', kind: 'fact', confidence: 0.31, notability: 'high', entity: null }] }),
+    blocks: [], stopReason: 'end', usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 },
+    model: 'test:answered', responseModel: 'test:response-revision', providerId: 'test' }; });
+  const native = createExtractionProducer(engine, { enabled: true, approvals: [approval] });
+  await native.start(bearer, request()); const lease = (await native.claim(bearer))!.lease!;
+  expect(await native.discover(bearer, lease)).toMatchObject({ state: 'waiting-children', factCount: 1, disposition: 'facts-prepared' });
+  const [stored] = await engine.executeRaw<{ content: Uint8Array }>('SELECT content FROM minion_attachments WHERE filename=$1', [PLAN_FILE]);
+  const plan = JSON.parse(Buffer.from(stored.content).toString());
+  expect(plan.outcome.facts[0]).toMatchObject({ confidence: 0.31, notability: 'high', visibility: 'private' });
+  expect(plan.outcome.responses).toMatchObject([{ model: 'test:answered', responseModel: 'test:response-revision', providerId: 'test', stopReason: 'end' }]);
+  expect(gatewayCalls).toBe(1); expect(calls).toBe(0);
+  expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
 });
 
 test.each(['snapshot', 'plan', 'child'] as const)('missing or damaged %s latches integrity without provider rerun or publication', async what => {

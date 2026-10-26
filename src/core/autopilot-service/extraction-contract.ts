@@ -1,5 +1,9 @@
-import type { ExtractedFact, ExtractFactsOutcome, ExtractFailureReason, FactNotability } from '../facts/extract.ts';
+import type { ExtractedFact, ExtractFactsOutcome, ExtractFailureReason, FactNotability, FactsRequestDescriptor,
+  FactsRoutingDescriptor, FactsResponseMetadata } from '../facts/extract.ts';
 import type { Lease } from './contracts.ts';
+export const EXTRACTION_QUEUE = 'autopilot-extraction-v1';
+export const EXTRACTION_CHILD_QUEUE = 'autopilot-extraction-children-v1';
+export const RESERVED_EXTRACTION_PREFIX = '.gbrain-autopilot-extraction-v1.';
 
 /** Protected deployment configuration, never caller-supplied discovery authority. */
 export interface ExtractionRecipe {
@@ -41,6 +45,9 @@ export interface ExtractionSnapshot {
   promptSha256: string;
   dreamGenerated: boolean;
   projection: Record<string, unknown>;
+  providerRequest: FactsRequestDescriptor;
+  providerRouting: FactsRoutingDescriptor | null;
+  providerMode: 'native-extractor-v1' | 'owner-injected-v1';
   recipe: ExtractionRecipe;
   capturedAt: string;
 }
@@ -57,9 +64,9 @@ export type FrozenExtractedFact = Omit<ExtractedFact, 'embedding' | 'valid_from'
   expired_at?: string | null;
 };
 export type FrozenDiscoveryOutcome =
-  | { ok: true; completion: 'provider'; facts: FrozenExtractedFact[] }
+  | { ok: true; completion: 'provider'; facts: FrozenExtractedFact[]; responses: FactsResponseMetadata[] }
   | { ok: true; completion: 'skipped'; skipReason: 'dream_generated' | 'empty_input' | 'sanitized_empty'; facts: [] }
-  | { ok: false; reason: ExtractFailureReason | 'budget_exhausted' | 'deadline' | 'aborted' };
+  | { ok: false; reason: ExtractFailureReason | 'budget_exhausted' | 'deadline' | 'aborted' | 'recipe_changed' };
 export interface ExtractionPlan {
   version: 1;
   snapshotDigest: string;

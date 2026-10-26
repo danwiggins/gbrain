@@ -21,7 +21,8 @@
  * gateway-down errors are absorbed into NULL-embedding rows.
  */
 
-import { chat, embedOne, isAvailable } from '../ai/gateway.ts';
+import { chat, embedOne, isAvailable, getChatFallbackChain, getEmbeddingModel, getEmbeddingDimensions } from '../ai/gateway.ts';
+import { digest } from '../persistence/digest.ts';
 import { classifyGlobalLlmError } from '../ai/errors.ts';
 import { stripReasoningBlocks } from '../llm-json.ts';
 import type { ChatResult } from '../ai/gateway.ts';
@@ -371,6 +372,66 @@ const FACTS_EXTRACTION_SCHEMA: Record<string, unknown> = {
   additionalProperties: false,
 };
 const FACTS_RESPONSE_SCHEMA = { name: 'facts_extraction', schema: FACTS_EXTRACTION_SCHEMA };
+const MALFORMED_REMINDER = '\nThe previous attempt returned invalid JSON or an invalid facts schema. Return exactly one valid JSON object and no prose.';
+export type FactsSkipReason = 'dream_generated' | 'empty_input' | 'sanitized_empty';
+export interface FactsRequestPolicy {
+  model: string; maxTokens: number; promptAppendix: string | null; junkFilter: boolean;
+}
+export type FactsRequestDescriptor =
+  | { version: 1; disposition: 'skipped'; reason: FactsSkipReason }
+  | { version: 1; disposition: 'provider'; model: string; system: string; userContent: string; cap: number;
+      maxTokens: number; truncationRetryMaxTokens: number; malformedReminder: string; junkFilter: boolean;
+      responseSchema: { name: string; schema: Record<string, unknown> };
+      sanitation: { source: string; flags: string; replacement: string }[];
+      junkPatterns: { source: string; flags: string }[] };
+function preparedTurn(input: Pick<ExtractInput, 'turnText' | 'isDreamGenerated'>): { reason: FactsSkipReason } | { cleaned: string } {
+  if (input.isDreamGenerated) return { reason: 'dream_generated' };
+  if (!input.turnText) return { reason: 'empty_input' };
+  let cleaned = input.turnText.slice(0, MAX_TURN_TEXT_CHARS);
+  for (const p of INJECTION_PATTERNS) cleaned = cleaned.replace(p.rx, p.replacement);
+  cleaned = cleaned.trim();
+  return cleaned ? { cleaned } : { reason: 'sanitized_empty' };
+}
+function requestFromTurn(input: ExtractInput, policy: FactsRequestPolicy, turn: ReturnType<typeof preparedTurn>): FactsRequestDescriptor {
+  if ('reason' in turn) return { version: 1, disposition: 'skipped', reason: turn.reason };
+  const cap = Math.max(1, Math.min(input.maxFactsPerTurn ?? 10, 25));
+  const admitsLow = !input.notabilityAdmission || input.notabilityAdmission.allowed.includes('low');
+  const appendix = policy.promptAppendix?.trim();
+  return { version: 1, disposition: 'provider', model: policy.model, maxTokens: policy.maxTokens,
+    truncationRetryMaxTokens: policy.maxTokens * 2, cap, junkFilter: policy.junkFilter,
+    system: appendix ? `${buildExtractorSystem(admitsLow)}\n\n${appendix}` : buildExtractorSystem(admitsLow),
+    userContent: `<turn>\n${turn.cleaned}\n</turn>\n\nExtract up to ${cap} facts.${
+      input.entityHints && input.entityHints.length ? ` Known entity slugs the user already mentioned: ${input.entityHints.slice(0, ENTITY_HINTS_CAP).join(', ')}.` : ''}`,
+    malformedReminder: MALFORMED_REMINDER, responseSchema: structuredClone(FACTS_RESPONSE_SCHEMA),
+    sanitation: INJECTION_PATTERNS.map(p => ({ source: p.rx.source, flags: p.rx.flags, replacement: p.replacement })),
+    junkPatterns: JUNK_FACT_PATTERNS.map(p => ({ source: p.source, flags: p.flags })),
+  };
+}
+/** Same pure builder consumed by the actual extractor and private durable snapshot. */
+export function describeFactsExtractionRequest(input: ExtractInput, policy: FactsRequestPolicy): FactsRequestDescriptor {
+  return requestFromTurn(input, policy, preparedTurn(input));
+}
+function nonSecretModel(value: string): string | null {
+  return typeof value === 'string' && /^[A-Za-z0-9_.:/-]{1,255}$/.test(value) && !value.includes('://') ? value : null;
+}
+export type FactsRoutingDescriptor = { configured: false } | {
+  configured: true; chatFallbackChain: (string | null)[]; embeddingModel: string | null; embeddingDimensions: number;
+};
+/** Explicit non-secret identity fields only; never serialize gateway config/env/URLs. */
+export function factsExtractionRoutingDescriptor(): FactsRoutingDescriptor {
+  try { return { configured: true, chatFallbackChain: getChatFallbackChain().map(nonSecretModel),
+    embeddingModel: nonSecretModel(getEmbeddingModel()), embeddingDimensions: getEmbeddingDimensions() }; }
+  catch { return { configured: false }; }
+}
+export interface FactsResponseMetadata {
+  model: string | null; responseModel: string | null; providerId: string | null; stopReason: ChatResult['stopReason'];
+  maxTokens: number; requestFingerprint: string;
+}
+/** Exact extractor-level payload, before any gateway/provider transformation. */
+export function factsExtractionPayload(request: Extract<FactsRequestDescriptor, { disposition: 'provider' }>, maxTokens = request.maxTokens, malformedRetry = false) {
+  return { model: request.model, system: request.system + (malformedRetry ? request.malformedReminder : ''),
+    messages: [{ role: 'user' as const, content: request.userContent }], maxTokens, responseSchema: request.responseSchema };
+}
 
 export type ExtractFailureReason =
   | 'chat_unavailable'
@@ -382,7 +443,7 @@ export type ExtractFailureReason =
   | 'truncated_output';
 
 export type ExtractFactsOutcome =
-  | { ok: true; completion: 'provider'; facts: ExtractedFact[] }
+  | { ok: true; completion: 'provider'; facts: ExtractedFact[]; responses?: FactsResponseMetadata[] }
   | { ok: true; completion: 'skipped'; skipReason: 'dream_generated' | 'empty_input' | 'sanitized_empty'; facts: [] }
   | {
       ok: false;
@@ -460,20 +521,13 @@ export class FactsExtractionError extends Error {
 export async function extractFactsFromTurnWithOutcome(
   input: ExtractInput,
 ): Promise<ExtractFactsOutcome> {
-  if (input.isDreamGenerated) return { ok: true, completion: 'skipped', skipReason: 'dream_generated', facts: [] };
-  if (!input.turnText) return { ok: true, completion: 'skipped', skipReason: 'empty_input', facts: [] };
-
-  // Anti-loop + sanitization.
-  let cleaned = input.turnText.slice(0, MAX_TURN_TEXT_CHARS);
-  for (const p of INJECTION_PATTERNS) cleaned = cleaned.replace(p.rx, p.replacement);
-  cleaned = cleaned.trim();
-  if (!cleaned) return { ok: true, completion: 'skipped', skipReason: 'sanitized_empty', facts: [] };
+  const turn = preparedTurn(input);
+  if ('reason' in turn) return { ok: true, completion: 'skipped', skipReason: turn.reason, facts: [] };
 
   // Resolve the model FIRST, then gate on the model extraction will ACTUALLY
   // call. The bare isAvailable('chat') probes the GLOBAL chat model, which can
   // disagree with the extraction model in both directions (a servable
   // facts.extraction_model behind an unservable global, and vice versa).
-  const cap = Math.max(1, Math.min(input.maxFactsPerTurn ?? 10, 25));
   // When the caller (the backstop availability gate) already resolved the
   // model, honor it — resolving again costs up to 3 engine.getConfig
   // round-trips per gated page write.
@@ -488,8 +542,6 @@ export async function extractFactsFromTurnWithOutcome(
   // Honest-notability split: no admission (batch path) or an admission that
   // allows 'low' gets the label-honestly prompt; a high-only admission keeps
   // the skip-entirely instruction (see buildExtractorSystem).
-  const admitsLow = !input.notabilityAdmission
-    || input.notabilityAdmission.allowed.includes('low');
   // #3852: the operator appendix composes with WHICHEVER variant the
   // admission selected, and rides every retry (truncation + malformed-output)
   // because those reuse `extractorSystem`. Read AFTER the availability gate —
@@ -499,14 +551,16 @@ export async function extractFactsFromTurnWithOutcome(
     getFactsExtractionPromptAppendix(input.engine),
     isJunkFilterEnabled(input.engine),
   ]);
-  const extractorSystem = promptAppendix
-    ? `${buildExtractorSystem(admitsLow)}\n\n${promptAppendix}`
-    : buildExtractorSystem(admitsLow);
-  const userContent = `<turn>\n${cleaned}\n</turn>\n\nExtract up to ${cap} facts.${
-    input.entityHints && input.entityHints.length
-      ? ` Known entity slugs the user already mentioned: ${input.entityHints.slice(0, ENTITY_HINTS_CAP).join(', ')}.`
-      : ''
-  }`;
+  const request = requestFromTurn(input, { model, maxTokens, promptAppendix, junkFilter: junkFilterOn }, turn);
+  if (request.disposition !== 'provider') throw new Error('Prepared extraction turn unexpectedly changed.');
+  const { cap } = request;
+  const responses: FactsResponseMetadata[] = [];
+  const recordResponse = (response: ChatResult, tokens: number, malformedRetry = false) => {
+    responses.push({ model: nonSecretModel(response.model), providerId: nonSecretModel(response.providerId),
+      responseModel: response.responseModel === undefined ? null : nonSecretModel(response.responseModel),
+      stopReason: response.stopReason, maxTokens: tokens,
+      requestFingerprint: digest(factsExtractionPayload(request, tokens, malformedRetry)) });
+  };
   let result: ChatResult;
   // The cap the last call was actually sent at. When the truncation retry
   // escalates to maxTokens*2, the malformed-output retry below must re-send
@@ -514,13 +568,10 @@ export async function extractFactsFromTurnWithOutcome(
   let effectiveMaxTokens = maxTokens;
   try {
     result = await chat({
-      model,
-      system: extractorSystem,
-      messages: [{ role: 'user', content: userContent }],
-      maxTokens,
+      ...factsExtractionPayload(request),
       abortSignal: input.abortSignal,
-      responseSchema: FACTS_RESPONSE_SCHEMA,
     });
+    recordResponse(result, maxTokens);
     // #2113: never checked pre-fix — a truncated response (stopReason
     // 'length', e.g. reasoning tokens eating the cap on mandatory-reasoning
     // models) produced unparseable JSON and silently extracted zero facts.
@@ -530,15 +581,12 @@ export async function extractFactsFromTurnWithOutcome(
         `[facts-extract] WARN: extractor output truncated at maxTokens=${maxTokens} ` +
         `(model=${model}); retrying once at ${maxTokens * 2}\n`,
       );
-      effectiveMaxTokens = maxTokens * 2;
+      effectiveMaxTokens = request.truncationRetryMaxTokens;
       result = await chat({
-        model,
-        system: extractorSystem,
-        messages: [{ role: 'user', content: userContent }],
-        maxTokens: effectiveMaxTokens,
+        ...factsExtractionPayload(request, effectiveMaxTokens),
         abortSignal: input.abortSignal,
-        responseSchema: FACTS_RESPONSE_SCHEMA,
       });
+      recordResponse(result, effectiveMaxTokens);
       if (result.stopReason === 'length') {
         process.stderr.write(
           `[facts-extract] WARN: extractor output STILL truncated at maxTokens=${maxTokens * 2} ` +
@@ -572,14 +620,10 @@ export async function extractFactsFromTurnWithOutcome(
     );
     try {
       result = await chat({
-        model,
-        system: `${extractorSystem}\nThe previous attempt returned invalid JSON or an invalid facts schema. ` +
-          'Return exactly one valid JSON object and no prose.',
-        messages: [{ role: 'user', content: userContent }],
-        maxTokens: effectiveMaxTokens,
+        ...factsExtractionPayload(request, effectiveMaxTokens, true),
         abortSignal: input.abortSignal,
-        responseSchema: FACTS_RESPONSE_SCHEMA,
       });
+      recordResponse(result, effectiveMaxTokens, true);
     } catch (err) {
       if (isAbort(err)) throw err;
       return { ok: false, reason: 'provider_error', model, error: err };
@@ -695,7 +739,7 @@ export async function extractFactsFromTurnWithOutcome(
     );
   }
 
-  return { ok: true, completion: 'provider', facts };
+  return { ok: true, completion: 'provider', facts, responses };
 }
 
 // Once-per-(reason, process) memo for the best-effort wrapper below — its
