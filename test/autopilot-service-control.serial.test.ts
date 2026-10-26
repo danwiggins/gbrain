@@ -166,6 +166,6 @@ test('ordinary factory control SQL and canonical writes remain denied', async ()
   await ordinary.connect({ engine: 'pglite' });
   try {
     await expect(ordinary.executeRaw("INSERT INTO minion_jobs(name,submission_authority) VALUES('nope','{}')")).rejects.toBeDefined();
-    await expect(ordinary.putPage('nope', { type: 'note', title: 'Nope', compiled_truth: 'No bypass' }, { sourceId: 'default' })).rejects.toMatchObject({ code: 'permission_denied' });
+    await expect(ordinary.putPage('nope', { type: 'note', title: 'Nope', compiled_truth: 'No bypass' }, { sourceId: 'default' })).rejects.toMatchObject({ code: 'writer_coordinator_required' });
   } finally { await ordinary.disconnect(); }
 });
