@@ -154,6 +154,12 @@ test('native client_credentials HTTP contract, authorization, attribution and re
       expect(denied.isError).toBe(true);
       expect(decoded(denied).error).toBe('permission_denied');
     }
+    const localOnlyOps = operations.filter(op => op.localOnly);
+    for (const op of localOnlyOps) {
+      const hidden = await call(operator, op.name);
+      expect(hidden.isError).toBe(true);
+      expect(decoded(hidden).error).toBe('unknown_operation');
+    }
     const service = await mint(clients[3]);
     const serviceWho = decoded(await call(service, 'whoami'));
     expect(serviceWho.allowed_operations.sort()).toEqual(['get_write_request', 'list_write_requests', 'put_page', 'whoami']);
@@ -171,6 +177,9 @@ test('native client_credentials HTTP contract, authorization, attribution and re
     const first = decoded(firstResult);
     console.log('NATIVE_CREATE', JSON.stringify({ state: first.state, revision: first.revision, request_id: first.request_id, source_id: first.source_id, persistence: first.persistence }));
     expect(first.state).toBe('committed');
+    const sharedKeyByB = await call(b, 'put_page', { ...create, slug: 'qualification/b-same-key', content: 'Independent principal same request UUID' });
+    expect(sharedKeyByB.isError).not.toBe(true);
+    expect(decoded(sharedKeyByB).state).toBe('committed');
     const update = { ...create, content: 'Second shared body', expected_revision: first.revision, request_id: randomUUID() };
     const secondResult = await call(b, 'put_page', update);
     expect(secondResult.isError).not.toBe(true);
@@ -183,6 +192,11 @@ test('native client_credentials HTTP contract, authorization, attribution and re
     expect(decoded(await call(a, 'put_page', create)).revision).toBe(first.revision);
     const reused = await call(a, 'put_page', { ...create, content: 'Changed intent' });
     expect(reused.isError).toBe(true);
+    for (const force of ['true', null, 1, {}]) {
+      const invalid = await call(a, 'put_page', { slug: 'qualification/invalid-force', content: 'Invalid force must not persist', force, request_id: randomUUID() });
+      expect(invalid.isError).toBe(true);
+      expect(decoded(invalid).error).toBe('invalid_params');
+    }
     for (const token of [a, b, operator]) {
       const forced = await call(token, 'put_page', { slug: 'qualification/forced', content: 'Must not persist', force: true, request_id: randomUUID() });
       expect(forced.isError).toBe(true);
@@ -217,12 +231,12 @@ test('native client_credentials HTTP contract, authorization, attribution and re
     const engine = new PGLiteEngine();
     await engine.connect(config);
     try {
-      const rows = await engine.executeRaw<any>('SELECT request_id,principal_kind,principal_id,state FROM persistence_requests WHERE request_id=ANY($1::uuid[])', [[create.request_id, update.request_id]]);
-      expect(rows).toHaveLength(2);
-      expect(rows.find(row => row.request_id === create.request_id)).toMatchObject({ principal_kind: 'oauth_client', principal_id: clients[0].id, state: 'committed' });
-      expect(rows.find(row => row.request_id === update.request_id)).toMatchObject({ principal_kind: 'oauth_client', principal_id: clients[1].id, state: 'committed' });
+      const rows = await engine.executeRaw<any>('SELECT request_id,principal_kind,principal_id,state,source_id,operation,slug,outcome->>'revision' AS revision FROM persistence_requests WHERE request_id=ANY($1::uuid[])', [[create.request_id, update.request_id]]);
+      expect(rows).toHaveLength(3);
+      expect(rows.find(row => row.request_id === create.request_id && row.principal_id === clients[0].id)).toMatchObject({ principal_kind: 'oauth_client', principal_id: clients[0].id, state: 'committed', source_id: 'default', operation: 'put_page', slug: create.slug, revision: first.revision });
+      expect(rows.find(row => row.request_id === update.request_id)).toMatchObject({ principal_kind: 'oauth_client', principal_id: clients[1].id, state: 'committed', source_id: 'default', operation: 'put_page', slug: create.slug, revision: second.revision });
       expect((await engine.getPage(create.slug, { sourceId: 'default' }))!.compiled_truth).toBe('Second shared body');
-      console.log('HTTP_QUALIFICATION', JSON.stringify({ admin_scope_operations_denied: adminOps.map(op => op.name).sort(), read_token_write_operations_denied: writeOps.map(op => op.name).sort(), native_oauth: true, helper_injection: false, retained_receipts_after_revocation: rows.length, production_gates_passed: [] }));
+      console.log('HTTP_QUALIFICATION', JSON.stringify({ admin_scope_operations_denied: adminOps.map(op => op.name).sort(), read_token_write_operations_denied: writeOps.map(op => op.name).sort(), local_only_operations_denied: localOnlyOps.map(op => op.name).sort(), native_oauth: true, helper_injection: false, retained_receipts_after_revocation: rows.length, production_gates_passed: [] }));
     } finally { await engine.disconnect(); }
   } finally {
     if (server) { const stopped = once(server, 'exit'); server.kill('SIGTERM'); await stopped; }
