@@ -4,7 +4,7 @@ import type { OperationContext } from '../ops/contract.ts';
 import { OperationError } from '../ops/contract.ts';
 import { requireWritablePage, validatePageSlug } from '../ops/context.ts';
 import type { PageSnapshot } from '../page-state/types.ts';
-import { assertPageRevision } from '../page-state/types.ts';
+import { assertPageRevision, PageRevisionConflictError } from '../page-state/types.ts';
 import { parseMutationPrecondition, engineMutationPrecondition } from './preconditions.ts';
 import type { PreparedMutation } from './coordinator.ts';
 import type { SqlEngine, WriteAuthority, WriteRequest } from './model.ts';
@@ -19,6 +19,28 @@ const EDGE_BYTES = 8192;
 interface EdgeState { context: string; link_type: string; link_source: string; origin_field: string | null; link_kind: string | null; }
 interface EdgeRow extends EdgeState { origin_page_id: number | null; resolution_type: string | null; }
 export function isDirectLinkMutation(operation: string): boolean { return operation === 'add_link' || operation === 'remove_link'; }
+
+/** Pre-admission engine conflicts must retain their typed public operation envelope. */
+class DirectLinkRevisionConflict extends OperationError {
+  readonly expectedRevision: string | null;
+  readonly currentRevision: string | null;
+  constructor(conflict: PageRevisionConflictError) {
+    super(conflict.code, conflict.message, 'Read the current outgoing page and reconcile the link intent before submitting a new request_id.');
+    this.expectedRevision = conflict.expectedRevision;
+    this.currentRevision = conflict.currentRevision;
+    this.detail = JSON.stringify({ expected_revision: this.expectedRevision, current_revision: this.currentRevision });
+  }
+  override toJSON() {
+    return { ...super.toJSON(), expected_revision: this.expectedRevision, current_revision: this.currentRevision };
+  }
+}
+function assertDirectLinkRevision(snapshot: PageSnapshot, p: Record<string, unknown>): void {
+  try { assertPageRevision(snapshot, engineMutationPrecondition(parseMutationPrecondition(p))); }
+  catch (error) {
+    if (error instanceof PageRevisionConflictError) throw new DirectLinkRevisionConflict(error);
+    throw error;
+  }
+}
 
 /** Shape only: a replay must not depend on today's vocabulary or live edge. */
 export function validateDirectLinkParams(operation: string, p: Record<string, unknown>, requireRequestId = true): void {
@@ -69,7 +91,7 @@ export async function normalizeDirectLinkIntent(ctx: OperationContext, operation
   p.from = String(p.from).toLowerCase(); p.to = String(p.to).toLowerCase();
   p.link_type = p.link_type ?? ''; p.link_source = p.link_source ?? 'manual'; p.context = sanitizeForJsonb(String(p.context ?? ''));
   if (!snapshot || p.from !== snapshot.page.slug || snapshot.page.deleted_at) throw new OperationError('page_not_found', 'The outgoing link page is not active.');
-  assertPageRevision(snapshot, engineMutationPrecondition(parseMutationPrecondition(p)));
+  assertDirectLinkRevision(snapshot, p);
   await requireWritablePage(ctx, String(p.to), operation, 'to');
   await authorizePageVisibility(ctx.engine, authority, String(p.to));
   const target = await ctx.engine.readPageSnapshot(String(p.to), { sourceId: authority.sourceId });
@@ -92,7 +114,7 @@ export async function prepareDirectLinkMutation(engine: BrainEngine, row: WriteR
   validateDirectLinkParams(row.operation, p, false);
   const snapshot = await engine.readPageSnapshot(row.slug, { sourceId: row.source_id });
   if (!snapshot || snapshot.page.id !== row.page_id || snapshot.page.deleted_at) throw new OperationError('page_identity_changed', 'The outgoing page was removed or recreated.');
-  assertPageRevision(snapshot, engineMutationPrecondition(parseMutationPrecondition(p)));
+  assertDirectLinkRevision(snapshot, p);
   const target = row.authority.directLinkTarget;
   if (!target || target.sourceId !== row.source_id || target.sourceIncarnation !== row.source_incarnation || target.slug !== p.to || target.pageId !== p.target_page_id || row.slug !== p.from) throw new OperationError('storage_error', 'The direct-link endpoint identity is invalid.');
   const before = p.link_before as EdgeState | null;
