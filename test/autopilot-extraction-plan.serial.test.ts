@@ -393,7 +393,13 @@ test.each(['expired', 'revoked', 'foreign', 'archived', 'incarnation'] as const)
     reader = (await oauth.exchangeClientCredentials(foreign.clientId, foreign.clientSecret!, 'read')).access_token;
   }
   if (mode === 'archived') await engine.executeRaw("UPDATE sources SET archived=true WHERE id='default'");
-  if (mode === 'incarnation') await engine.executeRaw("UPDATE sources SET incarnation=$1 WHERE id='default'", [randomUUID()]);
+  if (mode === 'incarnation') await engine.transaction(async tx => {
+    // Synthetic replacement must first remove native FK dependents; the old
+    // extraction job/artifact remains intact and still names the original UUID.
+    await tx.executeRaw("DELETE FROM page_write_guards WHERE source_incarnation=(SELECT incarnation FROM sources WHERE id='default')");
+    await tx.executeRaw("DELETE FROM page_projection_jobs WHERE source_incarnation=(SELECT incarnation FROM sources WHERE id='default')");
+    await tx.executeRaw("UPDATE sources SET incarnation=$1::uuid WHERE id='default'", [randomUUID()]);
+  });
   const before = await engine.executeRaw('SELECT * FROM minion_jobs');
   await expect(service.status(reader, input.requestId)).rejects.toMatchObject({ code: 'permission_denied' });
   expect(await engine.executeRaw('SELECT * FROM minion_jobs')).toEqual(before);
