@@ -111,7 +111,7 @@ export function createExtractionProducer(engine: BrainEngine, options: {
     const [grant] = await tx.executeRaw<{ scope: string | null; allowed_operations: string[] | null }>(
       'SELECT scope,allowed_operations FROM oauth_clients WHERE client_id=$1', [v.clientId]);
     const [token] = await tx.executeRaw<{ scopes: string[] | null }>('SELECT scopes FROM oauth_tokens WHERE token_hash=$1', [v.tokenHash]);
-    if (!(grant.scope ?? '').split(/\s+/).includes('read') || !token?.scopes?.includes('read')
+    if (!grant || typeof grant.scope !== 'string' || !grant.scope.split(/\s+/).includes('read') || !token?.scopes?.includes('read')
       || grant.allowed_operations !== null && !grant.allowed_operations.includes('get_page')) deny('The current service grant excludes the input read.');
     return incarnation;
   };

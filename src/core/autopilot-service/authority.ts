@@ -57,12 +57,12 @@ export async function lockService(tx: BrainEngine, verified: VerifiedService, ta
   const [source] = await tx.executeRaw<{ incarnation: string; archived: boolean }>(
     `SELECT incarnation,archived FROM sources WHERE id=$1${readOnly ? '' : ' FOR SHARE'}`, [verified.sourceId]);
   if (!source || source.archived) deny('The service source is not active.');
-  const [grant] = await tx.executeRaw<{ deleted_at: unknown; scope: string; source_id: string;
+  const [grant] = await tx.executeRaw<{ deleted_at: unknown; scope: string | null; source_id: string;
     allowed_operations: string[] | null; bound_slug_prefixes: string[] | null }>(
     `SELECT deleted_at,scope,source_id,allowed_operations,bound_slug_prefixes FROM oauth_clients WHERE client_id=$1${readOnly ? '' : ' FOR UPDATE'}`, [verified.clientId]);
   // Narrow null-scope guard matches root-owned control hardening20e08d.
   if (!grant || grant.deleted_at != null || grant.source_id !== verified.sourceId
-    || !(grant.scope ?? '').split(/\s+/).includes('write')) deny('The current service grant excludes this source.');
+    || typeof grant.scope !== 'string' || !grant.scope.split(/\s+/).includes('write')) deny('The current service grant excludes this source.');
   // The token row is checked in the same control transaction as the change.
   // A write's authorization linearizes at this live-token lock: revocation
   // that won first is observed, while later DELETE waits for this transaction.
