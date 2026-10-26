@@ -1,6 +1,7 @@
 import type { ExtractedFact, ExtractFactsOutcome, ExtractFailureReason, FactNotability, FactsRequestDescriptor,
   FactsRoutingDescriptor, FactsResponseMetadata } from '../facts/extract.ts';
 import type { Lease } from './contracts.ts';
+import type { RealtimeRecoveryOrigin } from './extraction-realtime-origin.ts';
 export const EXTRACTION_QUEUE = 'autopilot-extraction-v1';
 export const EXTRACTION_CHILD_QUEUE = 'autopilot-extraction-children-v1';
 export const RESERVED_EXTRACTION_PREFIX = '.gbrain-autopilot-extraction-v1.';
@@ -31,8 +32,7 @@ export interface ExtractionStart {
   slug: string;
 }
 /** Only the authenticated get_page projection enters a provider prompt. */
-export interface ExtractionSnapshot {
-  version: 1;
+interface ExtractionSnapshotData {
   requestId: string;
   clientId: string;
   sourceId: string;
@@ -51,6 +51,10 @@ export interface ExtractionSnapshot {
   recipe: ExtractionRecipe;
   capturedAt: string;
 }
+export type ExtractionSnapshot = ExtractionSnapshotData & (
+  | { version: 1; origin?: never }
+  | { version: 2; origin: RealtimeRecoveryOrigin }
+);
 export interface ExtractionReservation {
   requestId: string;
   ordinal: number;
@@ -65,10 +69,10 @@ export type FrozenExtractedFact = Omit<ExtractedFact, 'embedding' | 'valid_from'
 };
 export type FrozenDiscoveryOutcome =
   | { ok: true; completion: 'provider'; facts: FrozenExtractedFact[]; responses: FactsResponseMetadata[] }
-  | { ok: true; completion: 'skipped'; skipReason: 'dream_generated' | 'empty_input' | 'sanitized_empty'; facts: [] }
-  | { ok: false; reason: ExtractFailureReason | 'budget_exhausted' | 'deadline' | 'aborted' | 'recipe_changed' | 'source_changed' | 'artifact_capacity' };
+  | { ok: true; completion: 'skipped'; skipReason: 'dream_generated' | 'empty_input' | 'sanitized_empty' | `eligibility_failed:${string}`; facts: [] }
+  | { ok: false; reason: ExtractFailureReason | 'budget_exhausted' | 'deadline' | 'aborted' | 'recipe_changed' | 'source_changed' | 'artifact_capacity' | 'origin_resolved' };
 export interface ExtractionPlan {
-  version: 1;
+  version: 1 | 2;
   snapshotDigest: string;
   outcome: FrozenDiscoveryOutcome;
   reservations: ExtractionReservation[];
@@ -85,6 +89,7 @@ export interface ExtractionStatus {
   failureReason?: string;
   factCount?: number;
   reservations?: readonly ExtractionReservation[];
+  publicationBlocked?: 'extraction_disabled';
   lease?: Lease;
 }
 /** Fixed owner-injected test/provider seam; it receives no engine or credentials. */

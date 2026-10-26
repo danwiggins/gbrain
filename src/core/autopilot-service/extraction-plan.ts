@@ -86,17 +86,17 @@ export function freezeDiscoveryOutcome(raw: ExtractFactsOutcome, snapshot: Extra
 }
 
 /** Custom UUIDv8 identity from the immutable original parent and plan body. */
-function childId(parent: string, planBodyDigest: string, ordinal: number): string {
-  const hex = sha256(`autopilot-extraction-child-v1:${parent}:${planBodyDigest}:${ordinal}`).slice(0, 32).split('');
+function childId(parent: string, planBodyDigest: string, ordinal: number, version: 1 | 2): string {
+  const hex = sha256(`autopilot-extraction-child-v${version}:${parent}:${planBodyDigest}:${ordinal}`).slice(0, 32).split('');
   hex[12] = '8'; hex[16] = ((parseInt(hex[16], 16) & 3) | 8).toString(16);
   const s = hex.join('');
   return `${s.slice(0, 8)}-${s.slice(8, 12)}-${s.slice(12, 16)}-${s.slice(16, 20)}-${s.slice(20)}`;
 }
 export function buildExtractionPlan(snapshot: ExtractionSnapshot, outcome: FrozenDiscoveryOutcome): ExtractionPlan {
-  const body = { version: 1 as const, snapshotDigest: digest(snapshot), outcome };
+  const body = { version: snapshot.version, snapshotDigest: digest(snapshot), outcome };
   const bodyDigest = digest(body);
   return { ...body, reservations: outcome.ok && outcome.completion === 'provider' ? outcome.facts.map((fact, ordinal) => ({
-    ordinal, requestId: childId(snapshot.requestId, bodyDigest, ordinal), factDigest: digest(fact),
+    ordinal, requestId: childId(snapshot.requestId, bodyDigest, ordinal, snapshot.version), factDigest: digest(fact),
   })) : [] };
 }
 

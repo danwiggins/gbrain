@@ -105,3 +105,54 @@ such task is nonterminal. Coexistence, bounded backlog, cancellation/fairness,
 PostgreSQL/pooler lock-wait behavior, every phase's semantic parity and production
 owner wiring remain activation blockers. Protected approvals are immutable
 constructor snapshots; changing them requires controlled reconstruction.
+
+## True recovery-v2 origin checkpoint
+
+The separate code-owned createRealtimeRecoveryProducer factory is default-off
+and fixes task realtime-absorb-recovery-v2 and source mcp:put_page. It requires
+both native get_page and extract_facts when the OAuth operation ceiling is set.
+It does not register an ordinary operation. It selects an actual latest
+unresolved facts:absorb native ingest_log row for the authenticated source and
+slug, within the original snapshot transaction before provider work. Approval
+alone supplies no origin. Missing/other/resolved native events refuse creation.
+
+The version2 snapshot retains the selected native failure ID, microsecond UTC
+timestamp, hashes of its exact bounded native row and summary, initial source
+incarnation/page/revision/prompt hash and request identity. It records selection
+time and the exact failed-event cutoff. It does not copy the failure body into
+the snapshot or public status. Existing native failure rows have no principal,
+write UUID or failure-time page revision: this proves native recovery selection
+and current authorized input, not unavailable historical write attribution.
+Canonical SQL UTC formatting avoids driver timezone/millisecond ambiguity.
+
+The baseline policy is source=mcp:put_page, source_session=null and context=null.
+DB-only dates use import-time defaults; entity-page facts preserve a fact date
+or use import time. The policy is frozen before provider; a later concrete
+publisher must freeze the actual import default once in immutable intent.
+Failure created_at is never used as a fact event date. Native eligibility
+(including dream, short-body and subagent exclusions) is reused unchanged from
+the production pin. Ineligible outcomes are explicit skips, not provider runs.
+
+The current facts.extraction_enabled flag is checked before start/provider.
+Disabled start has no task; disabled existing work remains pending without a
+provider call and can resume the same original lease/input after reenable.
+Already-billed private results remain frozen if disabled midflight; status and
+resume expose publicationBlocked=extraction_disabled. That flag is an explicit
+current publication condition, not permission to execute a canonical effect.
+Future admission and apply must independently recheck the current kill switch.
+
+Missing/changed captured native events latch integrity; a prior recovery of the
+captured event creates a bounded origin_resolved refusal. Newer failures never
+replace the frozen cutoff. This checkpoint writes NO recovery tombstone.
+A later acknowledgment/backlog protocol MUST cover only the captured failure
+ID/cutoff and actual owning canonical fact receipts. A timestamp-only tombstone
+at completion time could falsely acknowledge newer failures and is prohibited
+for this new protocol. Native tests retain a later failure across completion.
+
+Version2 snapshot/plan bodies and child UUID domain are explicit. Existing v1
+snapshot/plan bytes and UUID domain are unchanged and cannot be adopted by the
+v2 factory. Private queue/kind ownership and reserved BYTEA storage namespace
+remain the same; no DDL, journal admission, canonical fact apply, background
+scheduler or production phase is enabled here. Actual realtime baseline
+restoration still requires native receipt-gated publication/tombstones and
+separate scheduling, recovery, retention and backend qualification.
