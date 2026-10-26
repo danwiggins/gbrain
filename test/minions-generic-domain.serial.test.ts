@@ -449,7 +449,7 @@ test.each(['list', 'get'] as const)('attachment %s refuses lookup-to-authority c
   const observed = new Proxy(engine, {
     get(target, property) {
       if (property === 'executeRaw') return async (sql: string, params?: unknown[]) => {
-        if (!changed && sql.includes('FROM minion_attachments')) {
+        if (!changed && sql.includes('minion_attachments')) {
           changed = true;
           await engine.executeRaw('UPDATE minion_jobs SET submission_authority=$1::jsonb WHERE id=$2', [replacement, job.id]);
         }

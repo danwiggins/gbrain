@@ -2545,15 +2545,16 @@ export class MinionQueue {
     const snapshot = await this.assertGenericAttachmentJob(jobId);
     if (!snapshot) return [];
     const rows = await this.engine.executeRaw<Record<string, unknown>>(
-      `SELECT id, job_id, filename, content_type, storage_uri, size_bytes, sha256, created_at
-       FROM minion_attachments
-       WHERE job_id = $1 AND left(filename,length($2::text))<>$2
-         AND EXISTS (SELECT 1 FROM minion_jobs WHERE id=$1 AND ${genericJobDomainSql()}
-           AND queue=$3 AND submission_authority IS NOT DISTINCT FROM $4::text::jsonb)
-       ORDER BY created_at ASC, id ASC`,
+      `SELECT j.id AS authorized_job_id,a.id,a.job_id,a.filename,a.content_type,a.storage_uri,a.size_bytes,a.sha256,a.created_at
+       FROM minion_jobs j LEFT JOIN minion_attachments a
+         ON a.job_id=j.id AND left(a.filename,length($2::text))<>$2
+       WHERE j.id=$1 AND ${genericJobDomainSql('j')}
+         AND j.queue=$3 AND j.submission_authority IS NOT DISTINCT FROM $4::text::jsonb
+       ORDER BY a.created_at ASC,a.id ASC`,
       [jobId, RESERVED_EXTRACTION_PREFIX, snapshot.queue, snapshot.authorityJson]
     );
-    return rows.map(rowToAttachment);
+    if (!rows.length) throw new OperationError('permission_denied', 'Attachment target authority changed.');
+    return rows.filter(row => row.id !== null).map(rowToAttachment);
   }
 
   /**
@@ -2566,14 +2567,14 @@ export class MinionQueue {
     const snapshot = await this.assertGenericAttachmentJob(jobId);
     if (!snapshot) return null;
     const rows = await this.engine.executeRaw<Record<string, unknown>>(
-      `SELECT id, job_id, filename, content_type, storage_uri, size_bytes, sha256, created_at, content
-       FROM minion_attachments
-       WHERE job_id = $1 AND filename = $2
-         AND EXISTS (SELECT 1 FROM minion_jobs WHERE id=$1 AND ${genericJobDomainSql()}
-           AND queue=$3 AND submission_authority IS NOT DISTINCT FROM $4::text::jsonb)`,
+      `SELECT j.id AS authorized_job_id,a.id,a.job_id,a.filename,a.content_type,a.storage_uri,a.size_bytes,a.sha256,a.created_at,a.content
+       FROM minion_jobs j LEFT JOIN minion_attachments a ON a.job_id=j.id AND a.filename=$2
+       WHERE j.id=$1 AND ${genericJobDomainSql('j')}
+         AND j.queue=$3 AND j.submission_authority IS NOT DISTINCT FROM $4::text::jsonb`,
       [jobId, filename, snapshot.queue, snapshot.authorityJson]
     );
-    if (rows.length === 0) return null;
+    if (rows.length === 0) throw new OperationError('permission_denied', 'Attachment target authority changed.');
+    if (rows[0].id === null) return null;
     const row = rows[0];
     const meta = rowToAttachment(row);
     const raw = row.content;
