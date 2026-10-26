@@ -61,7 +61,8 @@ function singleReadStatement(sql: string): boolean {
 }
 
 async function installGuard(engine: BrainEngine): Promise<void> {
-  const [schema] = await engine.executeRaw<{ present: boolean }>("SELECT to_regclass('persistence_brain') IS NOT NULL AS present");
+  const [schema] = await engine.executeRaw<{ present: boolean; existing: boolean }>("SELECT to_regclass('persistence_brain') IS NOT NULL AS present,to_regclass('pages') IS NOT NULL AS existing");
+  if (!schema?.present && schema?.existing) throw new OperationError('writer_upgrade_required', 'The existing datastore predates the required persistence schema. Migrate it in the isolated operator lifecycle.');
   if (!schema?.present) return; // A fresh engine can only bootstrap its schema.
   if (Number(await engine.getConfig('version')) < 157) throw new OperationError('writer_upgrade_required',
     'The deployment runtime requires the reviewed persistence schema. Use the isolated operator migration lifecycle.');
@@ -122,4 +123,12 @@ export function deploymentRuntime(engine: BrainEngine): BrainEngine {
     clones.set(target, proxy); runtimeEngines.set(proxy, target); return proxy;
   }
   return wrap(engine);
+}
+
+/** Read-only method census; new methods default to compiled denial. */
+export function deploymentMethodDisposition(name: string): string {
+  if (DEPLOYMENT_READ_METHODS.has(name)) return 'read';
+  if (['connect','disconnect','reconnect','initSchema','registerBeforeDisconnect'].includes(name)) return 'lifecycle';
+  if (['executeRaw','executeRawDirect','transaction','transactionDirect','withReservedConnection'].includes(name)) return 'read-transaction';
+  return 'denied';
 }

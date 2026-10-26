@@ -1,0 +1,654 @@
+[
+  {
+    "method": "addCodeEdges",
+    "disposition": "denied"
+  },
+  {
+    "method": "addLink",
+    "disposition": "denied"
+  },
+  {
+    "method": "addLinksBatch",
+    "disposition": "denied"
+  },
+  {
+    "method": "addSynthesisEvidence",
+    "disposition": "denied"
+  },
+  {
+    "method": "addTag",
+    "disposition": "denied"
+  },
+  {
+    "method": "addTakesBatch",
+    "disposition": "denied"
+  },
+  {
+    "method": "addTimelineEntriesBatch",
+    "disposition": "denied"
+  },
+  {
+    "method": "addTimelineEntry",
+    "disposition": "denied"
+  },
+  {
+    "method": "batchLoadEmotionalInputs",
+    "disposition": "read"
+  },
+  {
+    "method": "connect",
+    "disposition": "lifecycle"
+  },
+  {
+    "method": "consolidateFact",
+    "disposition": "denied"
+  },
+  {
+    "method": "countChunklessPagesWithContent",
+    "disposition": "read"
+  },
+  {
+    "method": "countStaleChunks",
+    "disposition": "read"
+  },
+  {
+    "method": "countStalePagesForExtraction",
+    "disposition": "read"
+  },
+  {
+    "method": "countStaleTakes",
+    "disposition": "read"
+  },
+  {
+    "method": "countUnconsolidatedFacts",
+    "disposition": "read"
+  },
+  {
+    "method": "createVersion",
+    "disposition": "denied"
+  },
+  {
+    "method": "deleteChunks",
+    "disposition": "denied"
+  },
+  {
+    "method": "deleteCodeEdgesForChunks",
+    "disposition": "denied"
+  },
+  {
+    "method": "deleteEvalCandidatesBefore",
+    "disposition": "denied"
+  },
+  {
+    "method": "deleteFactsForPage",
+    "disposition": "denied"
+  },
+  {
+    "method": "deletePage",
+    "disposition": "denied"
+  },
+  {
+    "method": "deletePages",
+    "disposition": "denied"
+  },
+  {
+    "method": "disconnect",
+    "disposition": "lifecycle"
+  },
+  {
+    "method": "discoverOntologyDimensions",
+    "disposition": "read"
+  },
+  {
+    "method": "executeRaw",
+    "disposition": "read-transaction"
+  },
+  {
+    "method": "executeRawDirect",
+    "disposition": "read-transaction"
+  },
+  {
+    "method": "expireFact",
+    "disposition": "denied"
+  },
+  {
+    "method": "findAnomalies",
+    "disposition": "read"
+  },
+  {
+    "method": "findByTitleFuzzy",
+    "disposition": "read"
+  },
+  {
+    "method": "findCandidateDuplicates",
+    "disposition": "read"
+  },
+  {
+    "method": "findDuplicatePage",
+    "disposition": "read"
+  },
+  {
+    "method": "findOntologyConflicts",
+    "disposition": "read"
+  },
+  {
+    "method": "findOrphanPages",
+    "disposition": "read"
+  },
+  {
+    "method": "findTrajectory",
+    "disposition": "read"
+  },
+  {
+    "method": "getAdjacencyBoosts",
+    "disposition": "read"
+  },
+  {
+    "method": "getAllConfig",
+    "disposition": "read"
+  },
+  {
+    "method": "getAllSlugs",
+    "disposition": "read"
+  },
+  {
+    "method": "getBacklinkCounts",
+    "disposition": "read"
+  },
+  {
+    "method": "getBacklinks",
+    "disposition": "read"
+  },
+  {
+    "method": "getCalibrationCurve",
+    "disposition": "read"
+  },
+  {
+    "method": "getCalleesOf",
+    "disposition": "read"
+  },
+  {
+    "method": "getCallersOf",
+    "disposition": "read"
+  },
+  {
+    "method": "getChunks",
+    "disposition": "read"
+  },
+  {
+    "method": "getChunksWithEmbeddings",
+    "disposition": "read"
+  },
+  {
+    "method": "getConfig",
+    "disposition": "read"
+  },
+  {
+    "method": "getContentFlagsByPageIds",
+    "disposition": "read"
+  },
+  {
+    "method": "getContradictionCacheEntry",
+    "disposition": "read"
+  },
+  {
+    "method": "getDreamVerdict",
+    "disposition": "read"
+  },
+  {
+    "method": "getEdgesByChunk",
+    "disposition": "read"
+  },
+  {
+    "method": "getEffectiveDates",
+    "disposition": "read"
+  },
+  {
+    "method": "getEmbeddingsByChunkIds",
+    "disposition": "read"
+  },
+  {
+    "method": "getFactsHealth",
+    "disposition": "read"
+  },
+  {
+    "method": "getFile",
+    "disposition": "read"
+  },
+  {
+    "method": "getHealth",
+    "disposition": "read"
+  },
+  {
+    "method": "getIngestLog",
+    "disposition": "read"
+  },
+  {
+    "method": "getLastSeen",
+    "disposition": "read"
+  },
+  {
+    "method": "getLinks",
+    "disposition": "read"
+  },
+  {
+    "method": "getOnThisDay",
+    "disposition": "read"
+  },
+  {
+    "method": "getOntology",
+    "disposition": "read"
+  },
+  {
+    "method": "getPage",
+    "disposition": "read"
+  },
+  {
+    "method": "getPageTimestamps",
+    "disposition": "read"
+  },
+  {
+    "method": "getRawData",
+    "disposition": "read"
+  },
+  {
+    "method": "getRecentSalience",
+    "disposition": "read"
+  },
+  {
+    "method": "getSalienceScores",
+    "disposition": "read"
+  },
+  {
+    "method": "getScorecard",
+    "disposition": "read"
+  },
+  {
+    "method": "getSince",
+    "disposition": "read"
+  },
+  {
+    "method": "getStats",
+    "disposition": "read"
+  },
+  {
+    "method": "getTags",
+    "disposition": "read"
+  },
+  {
+    "method": "getTakeEmbeddings",
+    "disposition": "read"
+  },
+  {
+    "method": "getTimeline",
+    "disposition": "read"
+  },
+  {
+    "method": "getTimelineForDate",
+    "disposition": "read"
+  },
+  {
+    "method": "getUnverifiedExtractionPageIds",
+    "disposition": "read"
+  },
+  {
+    "method": "getVersions",
+    "disposition": "read"
+  },
+  {
+    "method": "initSchema",
+    "disposition": "lifecycle"
+  },
+  {
+    "method": "insertFact",
+    "disposition": "denied"
+  },
+  {
+    "method": "insertFacts",
+    "disposition": "denied"
+  },
+  {
+    "method": "invalidateContentDriftEmbeddings",
+    "disposition": "denied"
+  },
+  {
+    "method": "invalidateStaleSignatureEmbeddings",
+    "disposition": "denied"
+  },
+  {
+    "method": "listActiveTakesForPages",
+    "disposition": "read"
+  },
+  {
+    "method": "listAllPageRefs",
+    "disposition": "read"
+  },
+  {
+    "method": "listAllSources",
+    "disposition": "read"
+  },
+  {
+    "method": "listChunklessPagesWithContent",
+    "disposition": "read"
+  },
+  {
+    "method": "listConfigKeys",
+    "disposition": "read"
+  },
+  {
+    "method": "listCorpusSample",
+    "disposition": "read"
+  },
+  {
+    "method": "listEnrichCandidates",
+    "disposition": "read"
+  },
+  {
+    "method": "listEvalCandidates",
+    "disposition": "read"
+  },
+  {
+    "method": "listEvalCaptureFailures",
+    "disposition": "read"
+  },
+  {
+    "method": "listFactsByEntity",
+    "disposition": "read"
+  },
+  {
+    "method": "listFactsBySession",
+    "disposition": "read"
+  },
+  {
+    "method": "listFactsSince",
+    "disposition": "read"
+  },
+  {
+    "method": "listFilesForPage",
+    "disposition": "read"
+  },
+  {
+    "method": "listLinkSources",
+    "disposition": "read"
+  },
+  {
+    "method": "listPages",
+    "disposition": "read"
+  },
+  {
+    "method": "listPrefixSampledPages",
+    "disposition": "read"
+  },
+  {
+    "method": "listStaleChunks",
+    "disposition": "read"
+  },
+  {
+    "method": "listStalePagesForExtraction",
+    "disposition": "read"
+  },
+  {
+    "method": "listStaleTakes",
+    "disposition": "read"
+  },
+  {
+    "method": "listSupersessions",
+    "disposition": "read"
+  },
+  {
+    "method": "listTakes",
+    "disposition": "read"
+  },
+  {
+    "method": "loadContradictionsTrend",
+    "disposition": "read"
+  },
+  {
+    "method": "lockPageKeys",
+    "disposition": "denied"
+  },
+  {
+    "method": "logEvalCandidate",
+    "disposition": "denied"
+  },
+  {
+    "method": "logEvalCaptureFailure",
+    "disposition": "denied"
+  },
+  {
+    "method": "logIngest",
+    "disposition": "denied"
+  },
+  {
+    "method": "markPagesExtractedBatch",
+    "disposition": "denied"
+  },
+  {
+    "method": "mergeOntologyFact",
+    "disposition": "denied"
+  },
+  {
+    "method": "migrateFactsToCanonical",
+    "disposition": "denied"
+  },
+  {
+    "method": "purgeDeletedPages",
+    "disposition": "denied"
+  },
+  {
+    "method": "putContradictionCacheEntry",
+    "disposition": "denied"
+  },
+  {
+    "method": "putDreamVerdict",
+    "disposition": "denied"
+  },
+  {
+    "method": "putPage",
+    "disposition": "denied"
+  },
+  {
+    "method": "putRawData",
+    "disposition": "denied"
+  },
+  {
+    "method": "readPageSnapshot",
+    "disposition": "read"
+  },
+  {
+    "method": "reconnect",
+    "disposition": "lifecycle"
+  },
+  {
+    "method": "refreshPageBody",
+    "disposition": "denied"
+  },
+  {
+    "method": "registerBeforeDisconnect",
+    "disposition": "lifecycle"
+  },
+  {
+    "method": "relationalFanout",
+    "disposition": "read"
+  },
+  {
+    "method": "removeLink",
+    "disposition": "denied"
+  },
+  {
+    "method": "removeLinksByPagesAndSource",
+    "disposition": "denied"
+  },
+  {
+    "method": "removeTag",
+    "disposition": "denied"
+  },
+  {
+    "method": "resolveAliases",
+    "disposition": "read"
+  },
+  {
+    "method": "resolveSlugWithAlias",
+    "disposition": "read"
+  },
+  {
+    "method": "resolveSlugWithAliasDetailed",
+    "disposition": "read"
+  },
+  {
+    "method": "resolveSlugs",
+    "disposition": "read"
+  },
+  {
+    "method": "resolveSlugsByPaths",
+    "disposition": "denied"
+  },
+  {
+    "method": "resolveTake",
+    "disposition": "denied"
+  },
+  {
+    "method": "restorePage",
+    "disposition": "denied"
+  },
+  {
+    "method": "revertToVersion",
+    "disposition": "denied"
+  },
+  {
+    "method": "rewriteLinks",
+    "disposition": "denied"
+  },
+  {
+    "method": "runMigration",
+    "disposition": "denied"
+  },
+  {
+    "method": "searchKeyword",
+    "disposition": "read"
+  },
+  {
+    "method": "searchKeywordChunks",
+    "disposition": "read"
+  },
+  {
+    "method": "searchTakes",
+    "disposition": "read"
+  },
+  {
+    "method": "searchTakesVector",
+    "disposition": "read"
+  },
+  {
+    "method": "searchTitles",
+    "disposition": "read"
+  },
+  {
+    "method": "searchVector",
+    "disposition": "read"
+  },
+  {
+    "method": "setConfig",
+    "disposition": "denied"
+  },
+  {
+    "method": "setEmotionalWeightBatch",
+    "disposition": "denied"
+  },
+  {
+    "method": "setPageAliases",
+    "disposition": "denied"
+  },
+  {
+    "method": "setPageEmbeddingSignature",
+    "disposition": "denied"
+  },
+  {
+    "method": "softDeletePage",
+    "disposition": "denied"
+  },
+  {
+    "method": "softDeletePages",
+    "disposition": "denied"
+  },
+  {
+    "method": "sumStaleChunkChars",
+    "disposition": "read"
+  },
+  {
+    "method": "supersedeTake",
+    "disposition": "denied"
+  },
+  {
+    "method": "sweepContradictionCache",
+    "disposition": "denied"
+  },
+  {
+    "method": "sweepDreamVerdicts",
+    "disposition": "denied"
+  },
+  {
+    "method": "transaction",
+    "disposition": "read-transaction"
+  },
+  {
+    "method": "transactionDirect",
+    "disposition": "read-transaction"
+  },
+  {
+    "method": "traverseGraph",
+    "disposition": "read"
+  },
+  {
+    "method": "traversePaths",
+    "disposition": "read"
+  },
+  {
+    "method": "traversePathsDetailed",
+    "disposition": "read"
+  },
+  {
+    "method": "unsetConfig",
+    "disposition": "denied"
+  },
+  {
+    "method": "updatePageContextualRetrievalState",
+    "disposition": "denied"
+  },
+  {
+    "method": "updateSlug",
+    "disposition": "denied"
+  },
+  {
+    "method": "updateSourceConfig",
+    "disposition": "denied"
+  },
+  {
+    "method": "updateTake",
+    "disposition": "denied"
+  },
+  {
+    "method": "updateTakeEmbeddings",
+    "disposition": "denied"
+  },
+  {
+    "method": "upsertChunks",
+    "disposition": "denied"
+  },
+  {
+    "method": "upsertEventProjection",
+    "disposition": "denied"
+  },
+  {
+    "method": "upsertFile",
+    "disposition": "denied"
+  },
+  {
+    "method": "withReservedConnection",
+    "disposition": "read-transaction"
+  },
+  {
+    "method": "writeContradictionsRun",
+    "disposition": "denied"
+  }
+]
