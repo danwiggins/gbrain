@@ -1,8 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { MinionQueue } from '../src/core/minions/queue.ts';
-import { assertNoUnreviewedJobs } from '../src/core/minions/submission-authority.ts';
+import { assertNoUnreviewedJobs, prepareRemoteJob } from '../src/core/minions/submission-authority.ts';
+import type { OperationContext } from '../src/core/ops/contract.ts';
 import { currentDelegationGrant, submissionSnapshot } from '../src/core/minions/delegated-policy.ts';
 
 let engine: PGLiteEngine;
@@ -529,4 +533,41 @@ test('delegated replay retains a live grant positive and refuses revocation befo
   expect(raced.changed()).toBe(true);
   expect(await graphSnapshot()).toEqual(before);
   expect(await engine.executeRaw('SELECT deleted_at IS NOT NULL AS revoked FROM oauth_clients WHERE client_id=$1', [clientId])).toEqual([{ revoked: true }]);
+});
+
+
+test.each(['oauth_client', 'legacy_token'] as const)('remote generic replay refuses freshly revoked %s admission', async kind => {
+  const root = mkdtempSync(join(tmpdir(), 'gbrain-replay-source-'));
+  const principalId = randomUUID();
+  const [prior] = await engine.executeRaw<{ local_path: string | null }>("SELECT local_path FROM sources WHERE id='default'");
+  try {
+    await engine.executeRaw("UPDATE sources SET local_path=$1 WHERE id='default'", [root]);
+    // This context is an explicit native fixture arrangement, not proof of HTTP
+    // verification. Both admission authorization and revocation read real rows.
+    if (kind === 'oauth_client') await engine.executeRaw("INSERT INTO oauth_clients(client_id,client_name,client_secret_hash,scope,source_id) VALUES($1,'replay fixture','','admin','default')", [principalId]);
+    else await engine.executeRaw("INSERT INTO access_tokens(id,name,token_hash,permissions,scopes) VALUES($1,'replay fixture',$2,$3::jsonb,ARRAY['admin'])", [principalId, `fixture-${principalId}`, { source_id: 'default' }]);
+    const ctx: OperationContext = {
+      engine, config: {} as OperationContext['config'], dryRun: false, remote: true, sourceId: 'default',
+      logger: { info() {}, warn() {}, error() {} },
+      auth: { token: 'synthetic-fixture-not-a-bearer', clientId: principalId, principal: { kind, id: principalId }, scopes: ['admin'], sourceId: 'default' },
+    };
+    const accepted = await prepareRemoteJob(ctx, 'lint', {});
+    const original = await queue.add('lint', accepted.data, {}, { submissionAuthority: accepted.authority });
+    expect((await queue.claim('fixture-lock', 60_000, 'default', ['lint']))?.id).toBe(original.id);
+    await queue.completeJob(original.id, 'fixture-lock', { actual: true });
+    const live = await queue.replayJob(original.id);
+    expect(live?.id).not.toBe(original.id);
+    expect(live?.submission_authority).toEqual(accepted.authority);
+    const before = await graphSnapshot();
+    const raced = beforeAdmission(async () => {
+      if (kind === 'oauth_client') await engine.executeRaw('UPDATE oauth_clients SET deleted_at=now() WHERE client_id=$1', [principalId]);
+      else await engine.executeRaw('UPDATE access_tokens SET revoked_at=now() WHERE id=$1', [principalId]);
+    });
+    await expect(raced.queue.replayJob(original.id)).rejects.toMatchObject({ code: 'permission_denied' });
+    expect(raced.changed()).toBe(true);
+    expect(await graphSnapshot()).toEqual(before);
+  } finally {
+    await engine.executeRaw("UPDATE sources SET local_path=$1 WHERE id='default'", [prior.local_path]);
+    rmSync(root, { recursive: true, force: true });
+  }
 });
