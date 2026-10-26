@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { keylessBrainEnv } from './helpers/provider-env.ts';
@@ -9,6 +9,9 @@ const moduleUrl = (entry: string) => new URL(`../src/core/${entry}`, import.meta
 for (const entry of ['persistence/params.ts', 'persistence/purge-params.ts', 'ops/contract.ts', 'ops/facts.ts', 'verbs.ts']) {
   test(`cold ${entry} import preserves mutation schemas and purge errors`, () => {
     const home = mkdtempSync(join(tmpdir(), 'gbrain-persistence-import-'));
+    const retainedPath = join(home, 'retained-knowledge.md');
+    const retainedContent = 'Retained canonical knowledge must survive rejected purge.';
+    writeFileSync(retainedPath, retainedContent);
     try {
       // Each entry must work without a previously initialized operation registry.
       const script = `
@@ -17,16 +20,28 @@ for (const entry of ['persistence/params.ts', 'persistence/purge-params.ts', 'op
         const { assertPurgeParams } = await import(${JSON.stringify(moduleUrl('persistence/purge-params.ts'))});
         const { OperationError } = await import(${JSON.stringify(moduleUrl('ops/contract.ts'))});
         const { verbOperations } = await import(${JSON.stringify(moduleUrl('verbs.ts'))});
-        assertPurgeParams({ purge: true }, false);
+        const { unlinkSync } = await import('node:fs');
+        // Omitted/false purge keeps the ordinary non-destructive path available.
+        assertPurgeParams({}, false);
+        assertPurgeParams({ purge: false }, false);
         const failures = [];
-        for (const [params, remote] of [[{ purge: 'true' }, false], [{ purge: true }, true], [{ purge: true }, undefined]]) {
-          try { assertPurgeParams(params, remote); failures.push(null); }
-          catch (error) { failures.push({ typed: error instanceof OperationError, code: error.code }); }
+        let destructiveEffects = 0;
+        for (const [params, remote] of [[{ purge: true }, false], [{ purge: 'true' }, false], [{ purge: true }, true], [{ purge: true }, undefined]]) {
+          try {
+            assertPurgeParams(params, remote);
+            // An incorrectly admitted request would reach this actual file sink.
+            destructiveEffects++;
+            unlinkSync(${JSON.stringify(retainedPath)});
+            failures.push(null);
+          } catch (error) {
+            failures.push({ typed: error instanceof OperationError, code: error.code,
+              retentionRefusal: error.message.startsWith('Manual irreversible purge is disabled') });
+          }
         }
         console.log(JSON.stringify({
           requestType: PAGE_MUTATION_PARAMS.request_id.type,
           sharedRevision: verbOperations.find(op => op.name === 'remember').params.expected_revision === PAGE_MUTATION_PARAMS.expected_revision,
-          failures,
+          failures, destructiveEffects,
         }));
       `;
       const child = Bun.spawnSync([process.execPath, '--no-env-file', '-e', script], {
@@ -36,13 +51,15 @@ for (const entry of ['persistence/params.ts', 'persistence/purge-params.ts', 'op
       });
       expect(child.exitCode, child.stderr.toString()).toBe(0);
       expect(JSON.parse(child.stdout.toString())).toEqual({
-        requestType: 'string', sharedRevision: true,
+        requestType: 'string', sharedRevision: true, destructiveEffects: 0,
         failures: [
-          { typed: true, code: 'invalid_params' },
-          { typed: true, code: 'permission_denied' },
-          { typed: true, code: 'permission_denied' },
+          { typed: true, code: 'permission_denied', retentionRefusal: true },
+          { typed: true, code: 'invalid_params', retentionRefusal: false },
+          { typed: true, code: 'permission_denied', retentionRefusal: true },
+          { typed: true, code: 'permission_denied', retentionRefusal: true },
         ],
       });
+      expect(readFileSync(retainedPath, 'utf8')).toBe(retainedContent);
     } finally { rmSync(home, { recursive: true, force: true }); }
   });
 }
