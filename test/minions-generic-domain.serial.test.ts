@@ -16,10 +16,10 @@ beforeEach(async () => { await engine.executeRaw('TRUNCATE minion_jobs RESTART I
 
 // Explicit operator-owned fixture arrangement. These rows are not evidence of
 // private admission, publication or authentication through generic APIs.
-async function seed(queueName: string, kind: string): Promise<number> {
-  const [row] = await engine.executeRaw<{ id: number }>(`INSERT INTO minion_jobs(name,queue,status,lock_token,lock_until,submission_authority)
-    VALUES ('fixture',$1,'active','fixture-lock',now()+interval '1 minute',$2::jsonb) RETURNING id`,
-  [queueName, { version: 1, kind }]);
+async function seed(queueName: string, kind: string, parentId: number | null = null): Promise<number> {
+  const [row] = await engine.executeRaw<{ id: number }>(`INSERT INTO minion_jobs(name,queue,status,lock_token,lock_until,submission_authority,parent_job_id)
+    VALUES ('fixture',$1,'active','fixture-lock',now()+interval '1 minute',$2::jsonb,$3) RETURNING id`,
+  [queueName, { version: 1, kind }, parentId]);
   return row.id;
 }
 async function snapshot(id: number) {
@@ -133,4 +133,110 @@ test.each(['authority', 'queue'])('the leaf UPDATE rechecks original %s after lo
   if (field === 'authority') expected[0].row.submission_authority = replacement;
   else expected[0].row.queue = 'autopilot-service-v1';
   expect(await snapshot(id)).toEqual(expected);
+});
+
+async function graphSnapshot() {
+  return Promise.all(['minion_jobs', 'minion_inbox', 'minion_attachments'].map(table =>
+    engine.executeRaw(`SELECT to_jsonb(row) AS row FROM ${table} row ORDER BY id`)));
+}
+const graphActions = [
+  { name: 'complete', apply: (parent: number, child: number) => queue.completeJob(child, 'fixture-lock', { fixture: true }) },
+  { name: 'fail', apply: (parent: number, child: number) => queue.failJob(child, 'fixture-lock', 'fixture failure', 'failed') },
+  { name: 'owner cancel', apply: (parent: number, child: number) => queue.cancelJobs([parent]) },
+];
+
+test('mixed private graphs refuse every terminal transition without parent, inbox or artifact side effects', async () => {
+  for (const [privateQueue, kind] of [
+    ['autopilot-service-v1', 'application'], ['autopilot-extraction-v1', 'application'],
+    ['autopilot-extraction-children-v1', 'application'], ['default', 'autopilot_service'],
+    ['default', 'autopilot_extraction'], ['default', 'autopilot_extraction_child'],
+  ]) {
+    const parent = await seed('default', 'application');
+    const child = await seed('default', 'application', parent);
+    const sibling = await seed(privateQueue, kind, parent);
+    await engine.executeRaw("UPDATE minion_jobs SET status='waiting-children',lock_token=NULL,lock_until=NULL WHERE id=$1", [parent]);
+    await engine.executeRaw("INSERT INTO minion_attachments(job_id,filename,content_type,content,size_bytes,sha256) VALUES($1,'fixture-private','text/plain',decode('6162','hex'),2,repeat('a',64))", [sibling]);
+    const before = await graphSnapshot();
+    for (const action of graphActions) {
+      await expect(action.apply(parent, child)).rejects.toMatchObject({ code: 'permission_denied' });
+      expect(await graphSnapshot()).toEqual(before);
+    }
+  }
+});
+
+test('a private parent is protected when a generic child is the requested target', async () => {
+  const parent = await seed('autopilot-service-v1', 'autopilot_service');
+  const child = await seed('default', 'application', parent);
+  const before = await graphSnapshot();
+  for (const action of [() => queue.completeJob(child, 'fixture-lock'), () => queue.failJob(child, 'fixture-lock', 'fixture', 'failed'), () => queue.cancelJobs([child])]) {
+    await expect(action()).rejects.toMatchObject({ code: 'permission_denied' });
+    expect(await graphSnapshot()).toEqual(before);
+  }
+});
+
+test('owner cancellation refuses conservatively identifiable encoded private authority too', async () => {
+  const parent = await seed('default', 'application');
+  const child = await seed('default', 'application', parent);
+  await engine.executeRaw('UPDATE minion_jobs SET submission_authority=to_jsonb($1::text) WHERE id=$2',
+    [JSON.stringify({ version: 1, kind: 'autopilot_extraction' }), child]);
+  const before = await graphSnapshot();
+  await expect(queue.cancelJobs([parent])).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(await graphSnapshot()).toEqual(before);
+});
+
+test('explicit owner cancellation recovers unknown generic jobs without retagging their authority', async () => {
+  const ids = [await seed('default', 'application'), await seed('default', 'unknown'), await seed('default', 'application')];
+  await engine.executeRaw('UPDATE minion_jobs SET submission_authority=NULL WHERE id=$1', [ids[0]]);
+  await engine.executeRaw('UPDATE minion_jobs SET submission_authority=to_jsonb($1::text) WHERE id=$2', [JSON.stringify({ version: 1, kind: 'application' }), ids[2]]);
+  const authorities = await engine.executeRaw('SELECT id,submission_authority FROM minion_jobs ORDER BY id');
+  await expect(assertNoUnreviewedJobs(engine)).rejects.toMatchObject({ code: 'permission_denied' });
+  const cancelled = await queue.cancelJobs(ids);
+  expect(cancelled).toHaveLength(3);
+  expect(cancelled.every(job => job.status === 'cancelled')).toBe(true);
+  expect(await engine.executeRaw('SELECT id,submission_authority FROM minion_jobs ORDER BY id')).toEqual(authorities);
+  await expect(assertNoUnreviewedJobs(engine)).resolves.toBeUndefined();
+});
+
+test('worker completion and failure refuse unknown generic authority without changing history', async () => {
+  const id = await seed('default', 'unknown');
+  const before = await graphSnapshot();
+  await expect(queue.completeJob(id, 'fixture-lock')).rejects.toMatchObject({ code: 'permission_denied' });
+  await expect(queue.failJob(id, 'fixture-lock', 'fixture', 'failed')).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(await graphSnapshot()).toEqual(before);
+});
+
+test('legacy completion still rolls up tokens, emits child_done and resolves its parent', async () => {
+  const parent = await seed('default', 'application');
+  const child = await seed('default', 'application', parent);
+  const oldSibling = await seed('default', 'application', parent);
+  await engine.executeRaw("UPDATE minion_jobs SET status='waiting-children',lock_token=NULL,lock_until=NULL WHERE id=$1", [parent]);
+  await engine.executeRaw("UPDATE minion_jobs SET status='completed',submission_authority=NULL WHERE id=$1", [oldSibling]);
+  await engine.executeRaw('UPDATE minion_jobs SET tokens_input=7,tokens_output=3 WHERE id=$1', [child]);
+  expect((await queue.completeJob(child, 'fixture-lock', { accepted: true }))?.status).toBe('completed');
+  expect(await engine.executeRaw('SELECT status,tokens_input,tokens_output FROM minion_jobs WHERE id=$1', [parent])).toEqual([{ status: 'waiting', tokens_input: 7, tokens_output: 3 }]);
+  const [message] = await engine.executeRaw<{ payload: Record<string, unknown> }>('SELECT payload FROM minion_inbox WHERE job_id=$1', [parent]);
+  expect(message.payload).toMatchObject({ type: 'child_done', child_id: child, outcome: 'complete' });
+  expect(await engine.executeRaw('SELECT submission_authority FROM minion_jobs WHERE id=$1', [oldSibling])).toEqual([{ submission_authority: null }]);
+});
+
+test.each(['fail_parent', 'remove_dep', 'ignore', 'continue'])('legacy failure retains %s parent policy and child_done bookkeeping', async policy => {
+  const parent = await seed('default', 'application');
+  const child = await seed('default', 'application', parent);
+  await engine.executeRaw("UPDATE minion_jobs SET status='waiting-children',lock_token=NULL,lock_until=NULL WHERE id=$1", [parent]);
+  await engine.executeRaw('UPDATE minion_jobs SET on_child_fail=$1 WHERE id=$2', [policy, child]);
+  expect((await queue.failJob(child, 'fixture-lock', 'fixture failure', 'failed'))?.status).toBe('failed');
+  expect(await engine.executeRaw('SELECT status FROM minion_jobs WHERE id=$1', [parent])).toEqual([{ status: policy === 'fail_parent' ? 'failed' : 'waiting' }]);
+  const [message] = await engine.executeRaw<{ payload: Record<string, unknown> }>('SELECT payload FROM minion_inbox WHERE job_id=$1', [parent]);
+  expect(message.payload).toMatchObject({ child_id: child, outcome: 'failed' });
+  if (policy === 'remove_dep') expect(await engine.executeRaw('SELECT parent_job_id FROM minion_jobs WHERE id=$1', [child])).toEqual([{ parent_job_id: null }]);
+});
+
+test('owner child admission preserves terminal unreviewed history while keeping new worker authority explicit', async () => {
+  const parent = await seed('default', 'application');
+  await engine.executeRaw("UPDATE minion_jobs SET status='completed',submission_authority=NULL WHERE id=$1", [parent]);
+  const child = await queue.add('fixture-child', {}, { parent_job_id: parent });
+  expect(child.submission_authority).toMatchObject({ version: 1, kind: 'application' });
+  await engine.executeRaw("UPDATE minion_jobs SET status='active',lock_token='fixture-lock' WHERE id=$1", [child.id]);
+  expect((await queue.completeJob(child.id, 'fixture-lock'))?.status).toBe('completed');
+  expect(await engine.executeRaw('SELECT status,submission_authority FROM minion_jobs WHERE id=$1', [parent])).toEqual([{ status: 'completed', submission_authority: null }]);
 });

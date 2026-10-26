@@ -2,6 +2,8 @@ import { assertAutomaticRetention, currentRetentionDecision, denyManualPurge } f
 import { EXTRACTION_CHILD_QUEUE, EXTRACTION_QUEUE, RESERVED_EXTRACTION_PREFIX } from '../autopilot-service/extraction-contract.ts';
 import { OperationError } from '../ops/contract.ts';
 import { assertGenericJobDomain, genericJobDomainSql } from './generic-domain.ts';
+import { originalGenericAuthority } from './generic-authority.ts';
+import { lockGenericJobGraph } from './generic-graph.ts';
 /**
  * MinionQueue — Postgres-native job queue inspired by BullMQ.
  *
@@ -199,11 +201,7 @@ export class MinionQueue {
       : await this.engine.executeRaw<{ queue: string; submission_authority: unknown; authority_type: string | null }>(sql, [id]);
     const row = rows[0];
     if (!row) return null;
-    if (row.authority_type !== 'object') throw new OperationError('permission_denied', 'Malformed generic job authority requires explicit local review.');
-    assertGenericJobDomain(row);
-    if (!parseSubmissionAuthority(row.submission_authority)) throw new OperationError('permission_denied', 'Unsupported generic job authority requires explicit local review.');
-    const original = typeof row.submission_authority === 'string' ? JSON.parse(row.submission_authority) : row.submission_authority;
-    return structuredClone(original) as Record<string, unknown>;
+    return originalGenericAuthority(row);
   }
 
   /** Verify minion_jobs table exists (migration v5+). Call before first operation. */
@@ -362,6 +360,7 @@ export class MinionQueue {
     const result = await this.engine.transaction(async (tx) => {
       // Client lock spans grant validation, capacity check and insertion.
       const delegatedLimit = await lockDelegatedSubmission(tx, delegatedClientId, jobName, data);
+      if (opts?.parent_job_id) await lockGenericJobGraph(tx, [opts.parent_job_id], 'owner-admission');
       // 1. Idempotency fast path — if a row already exists for this key, return it
       //    without doing any other work. The unique partial index guarantees
       //    no second row can be inserted with the same non-null key.
@@ -376,6 +375,7 @@ export class MinionQueue {
           [opts.idempotency_key]
         );
         if (existing.length > 0) {
+          await lockGenericJobGraph(tx, [Number(existing[0].id)], 'owner-admission');
           const existingJob = rowToMinionJob(existing[0]);
           assertSameAuthority(existingJob.submission_authority, authority);
           if (existingJob.status === 'dead' || existingJob.status === 'cancelled') {
@@ -1092,6 +1092,7 @@ export class MinionQueue {
     const rootStatuses = opts?.rootStatuses ?? null;
     const ownerClientId = opts?.ownerClientId ?? null;
     return this.engine.transaction(async (tx) => {
+      await lockGenericJobGraph(tx, ids, 'owner-cancel');
       const rows = await tx.executeRaw<Record<string, unknown>>(
         `WITH RECURSIVE descendants AS (
           SELECT id, 0 AS d FROM minion_jobs
@@ -1118,6 +1119,7 @@ export class MinionQueue {
           updated_at = now()
          WHERE id IN (SELECT id FROM descendants)
            AND status IN ('waiting','active','delayed','waiting-children','paused')
+           AND ${genericJobDomainSql()}
          RETURNING *`,
         [ids, opts?.reason ?? null, rootStatuses, ownerClientId]
       );
@@ -1153,7 +1155,7 @@ export class MinionQueue {
            SELECT $1, 'minions', $2::jsonb
            WHERE EXISTS (
              SELECT 1 FROM minion_jobs
-             WHERE id = $1 AND status NOT IN ('completed','failed','dead','cancelled')
+             WHERE id = $1 AND ${genericJobDomainSql()} AND status NOT IN ('completed','failed','dead','cancelled')
            )`,
           [parentJobId, childDone]
         );
@@ -1164,7 +1166,7 @@ export class MinionQueue {
       for (const parentId of parentIds) {
         await tx.executeRaw(
           `UPDATE minion_jobs SET status = 'waiting', started_at = NULL, updated_at = now()
-           WHERE id = $1 AND status = 'waiting-children'
+           WHERE id = $1 AND ${genericJobDomainSql()} AND status = 'waiting-children'
              AND NOT EXISTS (
                SELECT 1 FROM minion_jobs
                WHERE parent_job_id = $1
@@ -1754,6 +1756,10 @@ export class MinionQueue {
    */
   async completeJob(id: number, lockToken: string, result?: Record<string, unknown>): Promise<MinionJob | null> {
     return this.engine.transaction(async (tx) => {
+      const graph = await lockGenericJobGraph(tx, [id], 'worker');
+      const target = graph.get(id);
+      if (!target) return null;
+      const originalAuthority = originalGenericAuthority(target);
       // Peek at parent_job_id before the UPDATE so we can lock the parent row
       // FIRST. Without this SELECT FOR UPDATE, two siblings completing
       // concurrently each see the other as still active (pre-commit snapshot
@@ -1774,9 +1780,10 @@ export class MinionQueue {
       const rows = await tx.executeRaw<Record<string, unknown>>(
         `UPDATE minion_jobs SET status = 'completed', result = $1::jsonb,
           finished_at = now(), lock_token = NULL, lock_until = NULL, updated_at = now()
-         WHERE id = $2 AND status = 'active' AND lock_token = $3
+         WHERE id = $2 AND ${genericJobDomainSql()} AND status = 'active' AND lock_token = $3
+           AND submission_authority = $4::jsonb
          RETURNING *`,
-        [result ?? null, id, lockToken]
+        [result ?? null, id, lockToken, originalAuthority]
       );
       if (rows.length === 0) return null;
 
@@ -1791,7 +1798,7 @@ export class MinionQueue {
               tokens_output = tokens_output + $2,
               tokens_cache_read = tokens_cache_read + $3,
               updated_at = now()
-             WHERE id = $4 AND status NOT IN ('completed', 'failed', 'dead', 'cancelled')`,
+             WHERE id = $4 AND ${genericJobDomainSql()} AND status NOT IN ('completed', 'failed', 'dead', 'cancelled')`,
             [completed.tokens_input, completed.tokens_output, completed.tokens_cache_read, completed.parent_job_id]
           );
         }
@@ -1811,7 +1818,7 @@ export class MinionQueue {
            SELECT $1, 'minions', $2::jsonb
            WHERE EXISTS (
              SELECT 1 FROM minion_jobs
-             WHERE id = $1 AND status NOT IN ('completed','failed','dead','cancelled')
+             WHERE id = $1 AND ${genericJobDomainSql()} AND status NOT IN ('completed','failed','dead','cancelled')
            )`,
           [completed.parent_job_id, childDone]
         );
@@ -1822,7 +1829,7 @@ export class MinionQueue {
         // parent in waiting-children forever (v0.15 aggregator fix).
         await tx.executeRaw(
           `UPDATE minion_jobs SET status = 'waiting', started_at = NULL, updated_at = now()
-           WHERE id = $1 AND status = 'waiting-children'
+           WHERE id = $1 AND ${genericJobDomainSql()} AND status = 'waiting-children'
              AND NOT EXISTS (
                SELECT 1 FROM minion_jobs
                WHERE parent_job_id = $1
@@ -1866,6 +1873,10 @@ export class MinionQueue {
     backoffMs?: number
   ): Promise<MinionJob | null> {
     return this.engine.transaction(async (tx) => {
+      const graph = await lockGenericJobGraph(tx, [id], 'worker');
+      const target = graph.get(id);
+      if (!target) return null;
+      const originalAuthority = originalGenericAuthority(target);
       // Lock the parent row first so concurrent sibling completions/failures
       // serialize on the parent — same race fix as completeJob.
       const peek = await tx.executeRaw<{ parent_job_id: number | null }>(
@@ -1888,9 +1899,10 @@ export class MinionQueue {
           finished_at = CASE WHEN $1 IN ('failed', 'dead') THEN now() ELSE NULL END,
           started_at = CASE WHEN $1 = 'delayed' THEN NULL ELSE started_at END,
           lock_token = NULL, lock_until = NULL, updated_at = now()
-         WHERE id = $5 AND status = 'active' AND lock_token = $6
+         WHERE id = $5 AND ${genericJobDomainSql()} AND status = 'active' AND lock_token = $6
+           AND submission_authority = $7::jsonb
          RETURNING *`,
-        [newStatus, errorText, errorText, backoffMs ?? 0, id, lockToken]
+        [newStatus, errorText, errorText, backoffMs ?? 0, id, lockToken, originalAuthority]
       );
       if (rows.length === 0) return null;
 
@@ -1917,7 +1929,7 @@ export class MinionQueue {
            SELECT $1, 'minions', $2::jsonb
            WHERE EXISTS (
              SELECT 1 FROM minion_jobs
-             WHERE id = $1 AND status NOT IN ('completed','failed','dead','cancelled')
+             WHERE id = $1 AND ${genericJobDomainSql()} AND status NOT IN ('completed','failed','dead','cancelled')
            )`,
           [failed.parent_job_id, childDone]
         );
@@ -1926,19 +1938,19 @@ export class MinionQueue {
           await tx.executeRaw(
             `UPDATE minion_jobs SET status = 'failed',
               error_text = $1, finished_at = now(), updated_at = now()
-             WHERE id = $2 AND status = 'waiting-children'`,
+             WHERE id = $2 AND ${genericJobDomainSql()} AND status = 'waiting-children'`,
             [`child job ${failed.id} failed: ${errorText}`, failed.parent_job_id]
           );
         } else if (failed.on_child_fail === 'remove_dep') {
           await tx.executeRaw(
-            `UPDATE minion_jobs SET parent_job_id = NULL, updated_at = now() WHERE id = $1`,
+            `UPDATE minion_jobs SET parent_job_id = NULL, updated_at = now() WHERE id = $1 AND ${genericJobDomainSql()}`,
             [failed.id]
           );
           // After dropping the dep, try to resolve the parent if all OTHER
           // kids are terminal. Terminal set includes 'failed' (v0.15).
           await tx.executeRaw(
             `UPDATE minion_jobs SET status = 'waiting', started_at = NULL, updated_at = now()
-             WHERE id = $1 AND status = 'waiting-children'
+             WHERE id = $1 AND ${genericJobDomainSql()} AND status = 'waiting-children'
                AND NOT EXISTS (
                  SELECT 1 FROM minion_jobs
                  WHERE parent_job_id = $1
@@ -1956,7 +1968,7 @@ export class MinionQueue {
           // via THIS code path still unblocks the parent.
           await tx.executeRaw(
             `UPDATE minion_jobs SET status = 'waiting', started_at = NULL, updated_at = now()
-             WHERE id = $1 AND status = 'waiting-children'
+             WHERE id = $1 AND ${genericJobDomainSql()} AND status = 'waiting-children'
                AND NOT EXISTS (
                  SELECT 1 FROM minion_jobs
                  WHERE parent_job_id = $1
