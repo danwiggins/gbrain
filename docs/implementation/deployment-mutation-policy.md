@@ -36,37 +36,24 @@ still apply. Low-level `assertPageRevision` also rejects explicit engine force.
 | Raw HTTP ingestion | `commands/serve-http.ts: POST /ingest` | Explicit rejection after bearer authentication and before body parsing or queue admission. |
 | HMAC webhook jobs | `commands/serve-http.ts: POST /webhooks/github` | Explicit rejection before body parsing or source/job execution; HMAC identity is not a reviewed per-service writer. |
 | Health, OAuth, MCP reads and approved content writes | Existing HTTP routes and operation handlers | Remain enabled; production endpoint qualification belongs to the service workstream. |
-| Direct engine application replacement | Both engine `putPage` methods -> `page-state/types.ts: assertPageRevision` when an explicit precondition is supplied | Explicit force denied. The legacy omitted-options API is **not** thereby made conditional; see the unresolved inventory below. |
+| Direct engine application replacement | Ordinary factory facade denies primitive `putPage`, including omitted options; reviewed submissions retain coordinator capability | Compiled refusal before effects. Explicit isolated operator/test classes remain trusted primitives, never ordinary client transport. |
 
-## Unresolved E9 activation fences
+## E9 compiled runtime fence
 
-These are concrete remaining review obligations, not claimed coverage. The engine
-still exposes a legacy unconditional `putPage` path when both precondition fields
-are omitted. Canonical-table database triggers depend on managed activation; that
-database flag is not a substitute for the compiled force policy or a complete
-ordinary-writer fence. Direct DB credentials therefore remain engine/operator-only.
-Do not activate ordinary direct jobs or claim G9/G15 until each required caller is
-routed to a durable attributed conditional handler or explicitly disabled by
-verified server/process/network controls.
+The ordinary engine factory now installs an opaque compiled runtime facade and
+mandatory canonical SQL triggers independent of the mutable activation flag.
+Qualified durable submissions retain the private coordinator engine capability;
+ordinary primitive writers/settings/raw mutations are denied. Read-only and
+conditional-mutation aliases receive explicit registry policy. Operator schema
+bootstrap remains a named isolated lifecycle, never a configuration escape.
 
-The source inventory of direct `putPage` callers is:
-
-| Caller | Remaining qualification obligation |
-| --- | --- |
-| `core/import-file.ts` (three application paths) | `assertImportBase` checks captured revision under page locks; qualify every invocation through managed coordinator/native identity, including local import adapters. |
-| `core/cycle/drift.ts` | Report writer needs durable request identity and conditional replacement or a verified job fence. |
-| `core/cycle/synthesize.ts` | Summary writer needs the same attribution and conditional publication proof. |
-| `core/enrichment-service.ts` | Review direct metadata/page replacements and job identity. |
-| `core/extract/receipt-writer.ts` | Receipt-page writer needs durable identity and edited-revision contract. |
-| `core/chronicle/extract-events.ts` | Event-page writer needs durable identity and conditional publication. |
-| `core/output/writer.ts` (three methods) | Review create/append/replace callers, source routing and conditional writes. |
-| `core/think/index.ts` | Local persisted output needs a reviewed writer; remote think already restricts persistence. |
-| `commands/migrate-engine.ts` | Operator-only migration needs qualified replay/export provenance and separate target confinement. |
-| `eval/chronicle/harness.ts` (two fixture writes) | Test-only isolated engine; never an activation path. |
-
-Batch schedulers, job execution, non-`putPage` raw SQL mutations and every consumer
-of engine methods also need the full E9 generated inventory. A list of matching
-calls alone does not prove durable identity, conditional replacement or enforcement.
+See [the semantic writer inventory](deployment-writer-inventory.md) and the complete
+[engine method classification](deployment-engine-methods.json) for actual handlers,
+construction exceptions, disabled job/import/background paths, SQL trigger scope,
+runtime activation and remaining deployment obligations. Direct links and fresh
+agent installation remain unqualified; this fence does not declare cofounder or
+production cutover completeness. Ordinary services must not receive the engine
+process, DB credential or operator registration.
 
 ## Verification and fork carry
 
