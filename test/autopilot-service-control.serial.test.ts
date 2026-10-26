@@ -49,8 +49,8 @@ function publication(content = 'Original synthetic service publication') {
     sourceIncarnation: incarnation, intentDigest: intentDigest({ operation: 'put_page', sourceId: 'default', slug: callerIntent.slug, callerIntent }) };
   return { expected, params: { ...callerIntent, request_id: requestId } };
 }
-async function publish(params: Record<string, unknown>) {
-  const auth = await provider.verifyAccessToken(bearer) as unknown as AuthInfo;
+async function publish(params: Record<string, unknown>, token = bearer) {
+  const auth = await provider.verifyAccessToken(token) as unknown as AuthInfo;
   const ctx: OperationContext = { engine, config: { engine: 'pglite', embedding_disabled: true }, auth,
     sourceId: 'default', remote: true, dryRun: false, transport: 'http',
     logger: { info() {}, warn() {}, error() {} } };
@@ -120,6 +120,21 @@ test('same UUID with wrong original payload digest cannot satisfy task completio
   await expect(service.complete(bearer, lease)).rejects.toMatchObject({ code: 'permission_denied' });
 });
 
+test('a different native principal cannot satisfy the owning service original receipt', async () => {
+  const p = publication();
+  await service.schedule(bearer, { requestId: randomUUID(), task: 'publish', input: { original: p.params }, publications: [p.expected] });
+  const lease = (await service.claim(bearer))!.lease!;
+  const foreign = await provider.registerClientManual('synthetic-other-publisher', ['client_credentials'],
+    'read write', [], 'default', ['default'], 'client_secret_post');
+  const foreignToken = (await provider.exchangeClientCredentials(foreign.clientId, foreign.clientSecret!, 'read write')).access_token;
+  expect((await publish(p.params, foreignToken)).state).toBe('committed');
+  const rows = await engine.executeRaw<{ principal_id: string; digest: string }>(
+    'SELECT principal_id,digest FROM persistence_requests WHERE request_id=$1::uuid', [p.expected.requestId]);
+  expect(rows).toHaveLength(1); expect(rows[0].principal_id).toBe(foreign.clientId);
+  expect(rows[0].digest).toBe(p.expected.intentDigest);
+  await expect(service.complete(bearer, lease)).rejects.toMatchObject({ code: 'permission_denied' });
+});
+
 test('earlier native commit and another reserved child identity cannot be recycled for new tasks', async () => {
   const p = publication();
   expect((await publish(p.params)).state).toBe('committed');
@@ -172,7 +187,7 @@ test.each(['incarnation', 'archive'] as const)('status refuses changed %s withou
   expect(await engine.executeRaw('SELECT * FROM minion_jobs')).toEqual(before);
 });
 
-test.each(['claim', 'complete'] as const)('individual token revoked after verification cannot %s', async action => {
+for (const change of ['revoked', 'expired'] as const) test.each(['claim', 'complete'] as const)(`individual token ${change} after verification cannot %s`, async action => {
   await service.schedule(bearer, probe());
   const lease = action === 'complete' ? (await service.claim(bearer))!.lease! : undefined;
   const before = await engine.executeRaw('SELECT * FROM minion_jobs');
@@ -184,7 +199,9 @@ test.each(['claim', 'complete'] as const)('individual token revoked after verifi
       crossed = true;
       // Native verifier has returned; revoke only this bearer before the
       // control transaction obtains its credential lock. Client stays live.
-      await provider.revokeToken(client!, { token: bearer });
+      if (change === 'revoked') await provider.revokeToken(client!, { token: bearer });
+      else await engine.executeRaw('UPDATE oauth_tokens SET expires_at=$2 WHERE token_hash=$1',
+        [hashToken(bearer), Math.floor(Date.now() / 1000) - 1]);
     }
     return transaction(fn);
   };
@@ -195,7 +212,8 @@ test.each(['claim', 'complete'] as const)('individual token revoked after verifi
   expect(crossed).toBe(true);
   expect(await engine.executeRaw('SELECT * FROM minion_jobs')).toEqual(before);
   expect((await engine.executeRaw<{ deleted_at: unknown }>('SELECT deleted_at FROM oauth_clients WHERE client_id=$1', [approval.clientId]))[0].deleted_at).toBeNull();
-  expect(await engine.executeRaw('SELECT token_hash FROM oauth_tokens WHERE token_hash=$1', [hashToken(bearer)])).toHaveLength(0);
+  expect(await engine.executeRaw('SELECT token_hash FROM oauth_tokens WHERE token_hash=$1', [hashToken(bearer)]))
+    .toHaveLength(change === 'revoked' ? 0 : 1);
 });
 
 test('ordinary factory control SQL and canonical writes remain denied', async () => {
