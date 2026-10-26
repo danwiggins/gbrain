@@ -1,4 +1,4 @@
-﻿# Durable links over actual authenticated HTTP
+# Durable links over actual authenticated HTTP
 
 The extension in `qualification/http/link-cases.ts` is composed from runtime
 base `55465fc3140f8e5577961e0bc7e5fd3565419a50`. It is called from the existing
@@ -47,3 +47,19 @@ isolated launchers, no requested-backend fallback, and optional strict compiled
 `/work/bin/gbrain` selection with executable digest. No skip gates, production
 URLs, production credentials, providers, frozen specifications or compatibility
 pins are added or changed.
+
+## Pending Python/TLS backend extension
+
+`native-database.ts` now shares the exact disposable backend allowlist between
+the native HTTP and actual Python/TLS suites. The Python driver supports explicit
+PostgreSQL and PgBouncer selection, verifies native saved configuration and
+`/health` engine identity, and performs the same read-only native retained-receipt
+audit through the selected engine. It never falls back to PGLite. The actual
+Python transport, TLS frontend, SQLite store, POSIX cache, lost-ACK recovery and
+revocation assertions remain unchanged.
+
+Those new backend paths are pending execution on the final combined retained
+artifact and the separately qualified package-only Python/OpenSSL/Git image.
+They need a validated read-only raw wrapper archive mounted at `/wrapper`; no
+production credentials or Docker socket enter the runtime. Earlier PGLite
+Python results and native-only PostgreSQL results remain historical scope.
