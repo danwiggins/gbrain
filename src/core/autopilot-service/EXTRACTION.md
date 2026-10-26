@@ -195,13 +195,17 @@ Ownership checks inspect at most64 candidate jobs and16MiB of actual encoded
 snapshot bytes. SQL fetches65 rows only to detect overflow, then refuses instead
 of ignoring an owner. Metadata-only actual BYTEA length checks precede content
 reads; the content SELECT independently caps actual bytes, not trusted size
-metadata. No candidate predicate is narrowed to hide legacy rows. Before a
+metadata. New admission reserves one row and the exact canonical encoded snapshot
+bytes for the owner it will insert; an existing owner is counted once from its
+retained row. No candidate predicate is narrowed to hide legacy rows. Before a
 provider call, excess history yields recovery_origin_capacity and unverifiable
 foreign ownership yields recovery_origin_integrity without latching an intact
 current job. These bounds prevent unbounded work under client/page/event locks.
 They are NOT scale qualification: legitimate larger retained histories remain
 parked. A bounded exact-event trusted index plus legacy reconciliation is a
 required production-scale gate, not permission to silently park them forever.
+LIMIT bounds returned validation work, not necessarily the underlying database
+scan or index cost; that also remains unqualified at production scale.
 
 If a native marker disappears/changes, or a verified foreign ownership lineage
 becomes unverifiable/duplicate/over-capacity after provider computation, still-valid

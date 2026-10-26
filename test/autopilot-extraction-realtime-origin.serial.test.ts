@@ -16,7 +16,7 @@ import { writeFactsAbsorbFailure, writeFactsAbsorbLog } from '../src/core/facts/
 import { TAKES_FENCE_BEGIN, TAKES_FENCE_END } from '../src/core/takes-fence.ts';
 import { isFactsBackstopEligible } from '../src/core/facts/eligibility.ts';
 import { isFactsExtractionEnabled } from '../src/core/facts/extract.ts';
-import { digest, sha256 } from '../src/core/persistence/digest.ts';
+import { digest, jsonBytes, sha256 } from '../src/core/persistence/digest.ts';
 import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
 import { __setChatTransportForTests, resetGateway } from '../src/core/ai/gateway.ts';
 
@@ -39,12 +39,20 @@ async function artifact(id: number, filename: string) {
   return JSON.parse(Buffer.from(row.content).toString());
 }
 /** Direct fixture reconstruction of preserved pre-owner-index history, not new producer authority. */
-async function historicalCopy(id: number): Promise<number> {
+async function historicalCopy(id: number, options: { encodedBytes?: number; completed?: boolean } = {}): Promise<number> {
   const [row] = await engine.executeRaw<{ name: string; queue: string; data: Record<string, unknown>; submission_authority: Record<string, unknown> }>(
     'SELECT name,queue,data,submission_authority FROM minion_jobs WHERE id=$1', [id]);
   const snapshot = await artifact(id, SNAPSHOT_FILE) as ExtractionSnapshot;
   const nextRequestId = randomUUID(); snapshot.requestId = nextRequestId;
   if (snapshot.version === 2) snapshot.origin.inputDigest = recoveryInputDigest(snapshot);
+  if (options.encodedBytes !== undefined) {
+    const difference = options.encodedBytes - jsonBytes(snapshot);
+    if (difference < 0 || typeof snapshot.projection.title !== 'string') throw new Error('Invalid synthetic title size');
+    // Page titles are native text fields. Fill an existing projection field,
+    // rather than inventing an unattested origin or unknown snapshot property.
+    snapshot.projection.title += 'x'.repeat(difference);
+    expect(jsonBytes(snapshot)).toBe(options.encodedBytes);
+  }
   const data = { ...row.data, requestId: nextRequestId };
   const authority = { ...row.submission_authority, requestId: nextRequestId, requestDigest: digest(data), snapshotDigest: digest(snapshot),
     ...(snapshot.version === 2 ? { originDigest: digest(snapshot.origin) } : {}) };
@@ -52,6 +60,13 @@ async function historicalCopy(id: number): Promise<number> {
     VALUES($1,$2,$3::text::jsonb,$4::text::jsonb,$5) RETURNING id`,
     [row.name, row.queue, JSON.stringify(data), JSON.stringify(authority), `${row.queue}:${approval.clientId}:${nextRequestId}`]);
   await insertExtractionArtifact(engine, Number(inserted.id), SNAPSHOT_FILE, snapshot);
+  if (options.completed) {
+    const originalPlan = await artifact(id, PLAN_FILE);
+    const plan = buildExtractionPlan(snapshot, originalPlan.outcome);
+    if (!plan.outcome.ok || plan.reservations.length) throw new Error('Expected historical empty completion');
+    const planDigest = await insertExtractionArtifact(engine, Number(inserted.id), PLAN_FILE, plan);
+    await engine.executeRaw("UPDATE minion_jobs SET status='completed',result=$2::text::jsonb WHERE id=$1", [inserted.id, JSON.stringify({ planDigest })]);
+  }
   return Number(inserted.id);
 }
 beforeAll(async () => {
@@ -215,6 +230,51 @@ test('ownership candidate capacity refuses before provider without truncating ol
   await expect(make(empty).start(bearer, input())).rejects.toMatchObject({ code: 'recovery_origin_capacity' });
   expect(calls).toBe(0);
   expect(await engine.executeRaw("SELECT id FROM minion_jobs WHERE data->>'slug'=$1", [slug])).toHaveLength(65);
+});
+
+test.each([63, 64])('new owner reserves its own candidate after %s historical jobs', async count => {
+  const generic = createExtractionProducer(engine, { enabled: true, approvals: [approval], provider: empty });
+  const first = await generic.start(bearer, input()); await generic.discover(bearer, (await generic.claim(bearer))!.lease!);
+  for (let i = 1; i < count; i++) await historicalCopy(first.id, { completed: true });
+  calls = 0; requestId = randomUUID(); await nativeFailure(); const service = make(empty);
+  if (count === 64) {
+    await expect(service.start(bearer, input())).rejects.toMatchObject({ code: 'recovery_origin_capacity' });
+    expect(await engine.executeRaw("SELECT id FROM minion_jobs WHERE data->>'slug'=$1", [slug])).toHaveLength(64);
+    expect(calls).toBe(0);
+  } else {
+    const started = await service.start(bearer, input()); const lease = (await service.claim(bearer))!.lease!;
+    expect(await service.discover(bearer, lease)).toMatchObject({ id: started.id, state: 'completed', disposition: 'provider-empty' });
+    expect(await engine.executeRaw("SELECT id FROM minion_jobs WHERE data->>'slug'=$1", [slug])).toHaveLength(64);
+    expect(calls).toBe(1);
+  }
+});
+
+test.each([0, 1])('new owner reserves exact canonical bytes at sixteen MiB plus %s byte', async overflow => {
+  const generic = createExtractionProducer(engine, { enabled: true, approvals: [approval], provider: empty });
+  const first = await generic.start(bearer, input()); await generic.discover(bearer, (await generic.claim(bearer))!.lease!);
+  const firstBytes = jsonBytes(await artifact(first.id, SNAPSHOT_FILE));
+  requestId = randomUUID(); await nativeFailure(); const service = make(empty);
+  // A genuine native capture determines the exact encoded v2 size. Delete this
+  // unclaimed operator fixture only; no synthetic marker/origin is manufactured.
+  const probe = await service.start(bearer, input()); const ownBytes = jsonBytes(await artifact(probe.id, SNAPSHOT_FILE));
+  await engine.executeRaw('DELETE FROM minion_jobs WHERE id=$1', [probe.id]);
+  requestId = randomUUID(); calls = 0;
+  for (let i = 0; i < 3; i++) await historicalCopy(first.id, { encodedBytes: 4194304, completed: true });
+  await historicalCopy(first.id, { encodedBytes: 4194304 - firstBytes - ownBytes + overflow, completed: true });
+  const [sum] = await engine.executeRaw<{ bytes: string }>(`SELECT sum(octet_length(a.content))::text AS bytes FROM minion_attachments a
+    JOIN minion_jobs j ON j.id=a.job_id WHERE j.data->>'slug'=$1 AND a.filename=$2`, [slug, SNAPSHOT_FILE]);
+  expect(Number(sum.bytes) + ownBytes).toBe(16 * 1024 * 1024 + overflow);
+  if (overflow) {
+    await expect(service.start(bearer, input())).rejects.toMatchObject({ code: 'recovery_origin_capacity' });
+    expect(await engine.executeRaw("SELECT id FROM minion_jobs WHERE data->>'slug'=$1", [slug])).toHaveLength(5);
+    expect(calls).toBe(0);
+  } else {
+    const started = await service.start(bearer, input());
+    expect(jsonBytes(await artifact(started.id, SNAPSHOT_FILE))).toBe(ownBytes);
+    const lease = (await service.claim(bearer))!.lease!;
+    expect(await service.discover(bearer, lease)).toMatchObject({ state: 'completed', disposition: 'provider-empty' });
+    expect(calls).toBe(1);
+  }
 });
 
 test('ownership actual-byte budget refuses excess retained snapshots before provider', async () => {

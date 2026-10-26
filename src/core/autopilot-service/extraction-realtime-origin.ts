@@ -3,7 +3,7 @@ import { OperationError } from '../ops/contract.ts';
 import type { PageType } from '../types.ts';
 import { isFactsBackstopEligible } from '../facts/eligibility.ts';
 import { isFactsExtractionEnabled } from '../facts/extract.ts';
-import { digest, sha256 } from '../persistence/digest.ts';
+import { digest, jsonBytes, sha256 } from '../persistence/digest.ts';
 import type { ExtractionSnapshot } from './extraction-contract.ts';
 import { EXTRACTION_QUEUE, ExtractionIntegrityError, extractionScalar, MAX_ARTIFACT_BYTES, readExtractionArtifact, SNAPSHOT_FILE } from './extraction-plan.ts';
 
@@ -158,9 +158,13 @@ export async function assertRealtimeOriginOwnership(tx: BrainEngine, snapshot: E
         AND (data->>'slug'=$4 OR submission_authority->>'originFailureId'=$5)) OR id=$6) ORDER BY id LIMIT 65`,
     [EXTRACTION_QUEUE, snapshot.sourceId, snapshot.sourceIncarnation, snapshot.slug, String(snapshot.origin.failure.id), ownJobId ?? null]);
   // The extra row is only an overflow sentinel, never an ignored possible owner.
-  if (rows.length > MAX_ORIGIN_OWNER_CANDIDATES) throw new RealtimeOwnershipRefusal('owner_capacity');
+  // A new start must reserve the row/bytes it is about to retain; otherwise it
+  // could admit a job that its very first discovery cannot validate.
+  const newOwner = ownJobId === undefined;
+  if (rows.length + Number(newOwner) > MAX_ORIGIN_OWNER_CANDIDATES) throw new RealtimeOwnershipRefusal('owner_capacity');
   const owners: number[] = [];
-  let validatedBytes = 0;
+  let validatedBytes = newOwner ? jsonBytes(snapshot) : 0;
+  if (validatedBytes > MAX_ORIGIN_OWNER_BYTES) throw new RealtimeOwnershipRefusal('owner_capacity');
   for (const row of rows) {
     try {
     const a = row.submission_authority;
