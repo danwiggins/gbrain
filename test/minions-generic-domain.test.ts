@@ -54,6 +54,7 @@ test('renewal validates and CASes the original object on the direct route with t
   expect(await new MinionQueue(engine).renewLock(7, 'original-token', 1000, { signal: controller.signal })).toBe(true);
   expect(direct).toHaveLength(2);
   expect(direct.every(call => call.signal === controller.signal)).toBe(true);
-  expect(direct[1].params).toEqual([1000, 7, 'original-token', original]);
+  expect(direct[1].params).toEqual([1000, 7, 'original-token', original, 'default']);
   expect(direct[1].sql).toContain('submission_authority = $4::jsonb');
+  expect(direct[1].sql).toContain('queue = $5');
 });
