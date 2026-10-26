@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { MinionQueue } from '../src/core/minions/queue.ts';
+import { assertNoUnreviewedJobs } from '../src/core/minions/submission-authority.ts';
 
 let engine: PGLiteEngine;
 let queue: MinionQueue;
@@ -87,5 +88,22 @@ test('all existing generic leaf transitions remain positive alongside private wo
     if (transition.name === 'lease release') expect(row).toMatchObject({ status: 'delayed', lock_token: null });
     if (transition.name === 'pause') expect(row).toMatchObject({ status: 'paused', lock_token: null });
     expect(await snapshot(privateId)).toEqual(privateBefore);
+  }
+});
+
+// A JSONB string containing serialized JSON is malformed durable authority,
+// distinct from an adapter returning a JSON object's textual representation.
+test('malformed scalar authority cannot pass generic leaf mutation or the legacy inventory gate', async () => {
+  const id = await seed('default', 'application');
+  const encodedPrivate = JSON.stringify({ version: 1, kind: 'autopilot_extraction' });
+  await engine.executeRaw('UPDATE minion_jobs SET submission_authority=to_jsonb($1::text) WHERE id=$2', [encodedPrivate, id]);
+  const [type] = await engine.executeRaw<{ authority_type: string }>(
+    'SELECT jsonb_typeof(submission_authority) AS authority_type FROM minion_jobs WHERE id=$1', [id]);
+  expect(type.authority_type).toBe('string');
+  const before = await snapshot(id);
+  await expect(assertNoUnreviewedJobs(engine)).rejects.toMatchObject({ code: 'permission_denied' });
+  for (const transition of transitions) {
+    await expect(transition.apply(id)).rejects.toMatchObject({ code: 'permission_denied' });
+    expect(await snapshot(id)).toEqual(before);
   }
 });
