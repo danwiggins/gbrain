@@ -41,6 +41,12 @@ export function validateDirectLinkParams(operation: string, p: Record<string, un
     throw new OperationError('request_too_large', 'The direct-link state exceeds the 8192-byte retained-history limit.');
   }
 }
+export async function validateDirectLinkVocabulary(ctx: OperationContext, operation: string, p: Record<string, unknown>): Promise<void> {
+  if (operation === 'add_link' && p.link_type) {
+    const pack = await loadActivePackForWriteVocabulary(ctx);
+    if (pack && !packDeclaresLinkType(pack, String(p.link_type))) throw new OperationError('invalid_params', undeclaredLinkTypeMessage(String(p.link_type), pack, operation), undeclaredLinkTypeSuggestion(pack));
+  }
+}
 async function readEdge(engine: SqlEngine, sourceId: string, p: Record<string, unknown>): Promise<EdgeState | null> {
   const rows = await engine.executeRaw<EdgeRow>(`SELECT l.context,l.link_type,l.link_source,l.origin_field,l.link_kind,l.origin_page_id,l.resolution_type
     FROM links l JOIN pages f ON f.id=l.from_page_id JOIN pages t ON t.id=l.to_page_id
@@ -57,7 +63,7 @@ async function readEdge(engine: SqlEngine, sourceId: string, p: Record<string, u
 
 /** Freeze exact identities and historical edge bytes before durable admission. */
 export async function normalizeDirectLinkIntent(ctx: OperationContext, operation: string, p: Record<string, unknown>,
-  snapshot: PageSnapshot | null, authority: WriteAuthority): Promise<{ slug: string; pageId: number }> {
+  snapshot: PageSnapshot | null, authority: WriteAuthority): Promise<NonNullable<WriteAuthority['directLinkTarget']>> {
   validateDirectLinkParams(operation, p);
   p.from = String(p.from).toLowerCase(); p.to = String(p.to).toLowerCase();
   p.link_type = p.link_type ?? ''; p.link_source = p.link_source ?? 'manual'; p.context = sanitizeForJsonb(String(p.context ?? ''));
@@ -67,10 +73,7 @@ export async function normalizeDirectLinkIntent(ctx: OperationContext, operation
   await authorizePageVisibility(ctx.engine, authority, String(p.to));
   const target = await ctx.engine.readPageSnapshot(String(p.to), { sourceId: authority.sourceId });
   if (!target || target.page.deleted_at) throw new OperationError('page_not_found', 'The link target is not active in this source.');
-  if (operation === 'add_link' && p.link_type) {
-    const pack = await loadActivePackForWriteVocabulary(ctx);
-    if (pack && !packDeclaresLinkType(pack, String(p.link_type))) throw new OperationError('invalid_params', undeclaredLinkTypeMessage(String(p.link_type), pack, operation), undeclaredLinkTypeSuggestion(pack));
-  }
+  await validateDirectLinkVocabulary(ctx, operation, p);
   const before = await readEdge(ctx.engine, authority.sourceId, p);
   const after: EdgeState | null = operation === 'remove_link' ? null : {
     context: String(p.context), link_type: String(p.link_type), link_source: String(p.link_source),
@@ -78,7 +81,7 @@ export async function normalizeDirectLinkIntent(ctx: OperationContext, operation
   };
   if (jsonBytes(after) > EDGE_BYTES) throw new OperationError('request_too_large', 'The direct-link state exceeds the retained-history limit.');
   p.link_before = before; p.link_after = after; p.target_page_id = target.page.id;
-  return { slug: target.page.slug, pageId: target.page.id };
+  return { slug: target.page.slug, pageId: target.page.id, sourceId: authority.sourceId, sourceIncarnation: authority.sourceIncarnation };
 }
 
 /** SQL and the outgoing revision commit atomically with the immutable receipt. */
@@ -90,7 +93,7 @@ export async function prepareDirectLinkMutation(engine: BrainEngine, row: WriteR
   if (!snapshot || snapshot.page.id !== row.page_id || snapshot.page.deleted_at) throw new OperationError('page_identity_changed', 'The outgoing page was removed or recreated.');
   assertPageRevision(snapshot, engineMutationPrecondition(parseMutationPrecondition(p)));
   const target = row.authority.directLinkTarget;
-  if (!target || target.slug !== p.to || target.pageId !== p.target_page_id || row.slug !== p.from) throw new OperationError('storage_error', 'The direct-link endpoint identity is invalid.');
+  if (!target || target.sourceId !== row.source_id || target.sourceIncarnation !== row.source_incarnation || target.slug !== p.to || target.pageId !== p.target_page_id || row.slug !== p.from) throw new OperationError('storage_error', 'The direct-link endpoint identity is invalid.');
   const before = p.link_before as EdgeState | null;
   const after = p.link_after as EdgeState | null;
   if (jsonBytes(before) > EDGE_BYTES || jsonBytes(after) > EDGE_BYTES) throw new OperationError('storage_error', 'The retained direct-link history exceeds its bound.');

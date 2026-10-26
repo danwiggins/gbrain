@@ -22,7 +22,7 @@ export interface WriteAuthority {
   /** Actual holders touched by a published take mutation; retained after intent compaction. */
   takeHoldersUsed?: string[];
   /** Same-source reference endpoint; retained for receipt visibility after compaction. */
-  directLinkTarget?: { slug: string; pageId: number };
+  directLinkTarget?: { slug: string; pageId: number; sourceId: string; sourceIncarnation: string };
 }
 export interface RecoveryRecord {
   version: 1;

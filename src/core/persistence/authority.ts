@@ -96,7 +96,7 @@ export async function authorizeStoredRequest(engine: SqlEngine, row: WriteReques
   await authorizePageVisibility(engine, row.authority, row.slug);
   if (row.operation === 'add_link' || row.operation === 'remove_link') {
     const target = row.authority.directLinkTarget;
-    if (!target || typeof target.slug !== 'string' || !Number.isSafeInteger(target.pageId)) deny('The link receipt lost its retained target authority.');
+    if (!target || typeof target.slug !== 'string' || !Number.isSafeInteger(target.pageId) || target.sourceId !== row.source_id || target.sourceIncarnation !== row.source_incarnation) deny('The link receipt lost its retained target authority.');
     // Referencing a target does not mutate it or require its write prefix.
     await authorizePageVisibility(engine, row.authority, target.slug);
   }

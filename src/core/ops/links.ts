@@ -1,6 +1,6 @@
-import { submitPageMutation } from '../persistence/page-mutations.ts';
+import { pageMutationSource, submitPageMutation } from '../persistence/page-mutations.ts';
 import { PAGE_MUTATION_PARAMS } from '../persistence/params.ts';
-import { MANAGED_LINK_SOURCES, validateDirectLinkParams } from '../persistence/direct-links.ts';
+import { MANAGED_LINK_SOURCES, validateDirectLinkParams, validateDirectLinkVocabulary } from '../persistence/direct-links.ts';
 /**
  * Links + graph operation cluster — pure move from operations.ts (v0.46.x
  * tranche 1). MANAGED_LINK_SOURCES stays exported (test suite + operations.ts
@@ -50,7 +50,11 @@ const add_link: Operation = {
   handler: async (ctx, p) => {
     enforceClientSlugFence(ctx, p.from as string, 'add_link');
     validateDirectLinkParams('add_link', p);
-    if (ctx.dryRun) return { dry_run: true, action: 'add_link', from: p.from, to: p.to };
+    if (ctx.dryRun) {
+      const sourceId = pageMutationSource(ctx, p, 'add_link');
+      await validateDirectLinkVocabulary({ ...ctx, sourceId }, 'add_link', p);
+      return { dry_run: true, action: 'add_link', from: p.from, to: p.to };
+    }
     return submitPageMutation(ctx, { operation: 'add_link', params: p });
   },
   cliHints: { name: 'link', aliases: ['link-add'], positional: ['from', 'to'] },
@@ -71,7 +75,10 @@ const remove_link: Operation = {
   handler: async (ctx, p) => {
     enforceClientSlugFence(ctx, p.from as string, 'remove_link');
     validateDirectLinkParams('remove_link', p);
-    if (ctx.dryRun) return { dry_run: true, action: 'remove_link', from: p.from, to: p.to };
+    if (ctx.dryRun) {
+      pageMutationSource(ctx, p, 'remove_link');
+      return { dry_run: true, action: 'remove_link', from: p.from, to: p.to };
+    }
     return submitPageMutation(ctx, { operation: 'remove_link', params: p });
   },
   cliHints: { name: 'unlink', aliases: ['link-rm'], positional: ['from', 'to'] },
