@@ -7,7 +7,7 @@ import { loadMounts, type MountEntry } from '../brain-registry.ts';
 import { inspectLockHolder } from '../pglite-lock.ts';
 import { resolveSourceIdEngineFree } from '../source-resolver.ts';
 import { OperationError } from '../ops/contract.ts';
-import { requireWriteRequestId } from './preconditions.ts';
+import { parseWriteRequestId, requireWriteRequestId } from './preconditions.ts';
 import {
   isPersistenceIpcMutation, isPersistenceIpcOperation, isPersistenceIpcRegistration,
   persistenceSocketPathForConfig, requestPersistenceCapabilities, requestPersistenceOperation,
