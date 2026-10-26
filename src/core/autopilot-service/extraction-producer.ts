@@ -11,6 +11,7 @@ import { deploymentRuntime } from '../persistence/deployment-runtime.ts';
 import { digest, jsonBytes, requireUuid, sha256 } from '../persistence/digest.ts';
 import { dispatchToolCall } from '../../mcp/dispatch.ts';
 import { BudgetExhausted } from '../budget/budget-tracker.ts';
+import { hashToken } from '../utils.ts';
 import { deny, lockService, serviceVerifier, type VerifiedService } from './authority.ts';
 import type { Lease } from './contracts.ts';
 import type { ExtractionApproval, ExtractionPlan, ExtractionProducer, ExtractionProvider, ExtractionSnapshot,
@@ -105,22 +106,40 @@ export function createExtractionProducer(engine: BrainEngine, options: {
   if (!Number.isSafeInteger(leaseMs) || leaseMs < 1000 || leaseMs > 300000) return invalid();
   const authenticated = async (bearer: string, role: 'scheduler' | 'worker' | 'read') => {
     if (!enabled) return deny('The extraction producer is not activated.');
+    if (role === 'read') {
+      if (typeof bearer !== 'string' || !bearer || bearer.length > 8192) return deny('A service credential is required.');
+      let auth: AuthInfo;
+      try { auth = await oauth.verifyAccessToken(bearer) as unknown as AuthInfo; }
+      catch { return deny('The service credential is invalid or revoked.'); }
+      const index = approvals.findIndex(p => p.clientId === auth.principal?.id && p.sourceId === auth.sourceId);
+      if (index < 0 || auth.principal?.kind !== 'oauth_client' || !auth.scopes.includes('read')
+        || auth.fenceProjectionDegraded || auth.grantProjectionDegraded) return deny('The service grant excludes extraction status.');
+      return { a: approvals[index], v: { clientId: approvals[index].clientId, sourceId: approvals[index].sourceId,
+        tokenHash: hashToken(bearer), approval: baseApprovals[index] } satisfies VerifiedService };
+    }
     const v = await verify(bearer, role);
     const a = approvals.find(p => p.clientId === v.clientId && p.sourceId === v.sourceId)!;
     return { v, a };
   };
-  const live = async (tx: BrainEngine, v: VerifiedService, readOnly = false) => {
-    const incarnation = await lockService(tx, v, undefined, [], readOnly);
-    const [grant] = await tx.executeRaw<{ scope: string | null; allowed_operations: string[] | null }>(
-      'SELECT scope,allowed_operations FROM oauth_clients WHERE client_id=$1', [v.clientId]);
-    const [token] = await tx.executeRaw<{ scopes: string[] | null }>('SELECT scopes FROM oauth_tokens WHERE token_hash=$1', [v.tokenHash]);
-    if (!grant || typeof grant.scope !== 'string' || !grant.scope.split(/\s+/).includes('read') || !token?.scopes?.includes('read')
-      || grant.allowed_operations !== null && !grant.allowed_operations.includes('get_page')) deny('The current service grant excludes the input read.');
+  const live = async (tx: BrainEngine, v: VerifiedService, readOnly = false, needsPageRead = false) => {
+    let incarnation: string;
+    if (readOnly) {
+      const [source] = await tx.executeRaw<{ incarnation: string; archived: boolean }>('SELECT incarnation,archived FROM sources WHERE id=$1', [v.sourceId]);
+      if (!source || source.archived) return deny('The service source is not active.');
+      incarnation = source.incarnation;
+    } else incarnation = await lockService(tx, v, undefined, []);
+    const [grant] = await tx.executeRaw<{ scope: string | null; allowed_operations: string[] | null; deleted_at: unknown; source_id: string }>(
+      'SELECT scope,allowed_operations,deleted_at,source_id FROM oauth_clients WHERE client_id=$1', [v.clientId]);
+    const [token] = await tx.executeRaw<{ scopes: string[] | null }>(`SELECT scopes FROM oauth_tokens
+      WHERE token_hash=$1 AND client_id=$2 AND token_type='access' AND expires_at>EXTRACT(EPOCH FROM clock_timestamp())`, [v.tokenHash, v.clientId]);
+    if (!grant || grant.deleted_at != null || grant.source_id !== v.sourceId || typeof grant.scope !== 'string'
+      || !grant.scope.split(/\s+/).includes('read') || !token?.scopes?.includes('read')
+      || needsPageRead && grant.allowed_operations !== null && !grant.allowed_operations.includes('get_page')) deny('The current service grant excludes the required read.');
     return incarnation;
   };
-  const retained = async (tx: BrainEngine, v: VerifiedService, a: ExtractionApproval, id: number, readOnly = false): Promise<Row> => {
+  const retained = async (tx: BrainEngine, v: VerifiedService, a: ExtractionApproval, id: number, readOnly = false, needsPageRead = false): Promise<Row> => {
     if (!Number.isSafeInteger(id) || id <= 0) return invalid();
-    const incarnation = await live(tx, v, readOnly);
+    const incarnation = await live(tx, v, readOnly, needsPageRead);
     const [row] = await tx.executeRaw<Row>(`SELECT * FROM minion_jobs WHERE id=$1 AND queue=$2
       AND submission_authority->>'clientId'=$3 AND submission_authority->>'sourceId'=$4${readOnly ? '' : ' FOR UPDATE'}`,
       [id, EXTRACTION_QUEUE, v.clientId, v.sourceId]);
@@ -222,10 +241,10 @@ export function createExtractionProducer(engine: BrainEngine, options: {
       result=$2::text::jsonb,lock_token=NULL,lock_until=NULL,updated_at=clock_timestamp() WHERE id=$1`,
       [row.id, JSON.stringify(retained)]);
   };
-  const checked = async <T>(v: VerifiedService, a: ExtractionApproval, jobId: number, fn: (tx: BrainEngine, row: Row, snap: ExtractionSnapshot) => Promise<T>): Promise<T> => {
+  const checked = async <T>(v: VerifiedService, a: ExtractionApproval, jobId: number, fn: (tx: BrainEngine, row: Row, snap: ExtractionSnapshot) => Promise<T>, needsPageRead = false): Promise<T> => {
     const result = await engine.transaction(async tx => {
       await tx.executeRaw("SELECT set_config('synchronous_commit','on',true)");
-      const row = await retained(tx, v, a, jobId);
+      const row = await retained(tx, v, a, jobId, false, needsPageRead);
       await tx.executeRaw('SAVEPOINT extraction_checked');
       try {
         const value = await fn(tx, row, await snapshotFor(tx, row));
@@ -260,7 +279,7 @@ export function createExtractionProducer(engine: BrainEngine, options: {
       const prompt = extractionScalar(page.compiled_truth, 1024 * 1024);
       const result = await engine.transaction(async tx => {
         await tx.executeRaw("SELECT set_config('synchronous_commit','on',true)");
-        const incarnation = await live(tx, v);
+        const incarnation = await live(tx, v, false, true);
         const [winner] = await tx.executeRaw<{ id: number }>('SELECT id FROM minion_jobs WHERE idempotency_key=$1', [key]);
         if (winner) {
           const row = await retained(tx, v, a, winner.id);
@@ -338,7 +357,7 @@ export function createExtractionProducer(engine: BrainEngine, options: {
         await tx.executeRaw('UPDATE minion_jobs SET result=$2::text::jsonb,updated_at=clock_timestamp() WHERE id=$1',
           [row.id, JSON.stringify({ providerClaim: digest(lease) })]);
         return { snap, sourceChanged };
-      });
+      }, true);
       if (original.done) return original.done;
       let sourceChanged = original.sourceChanged;
       let visible: Record<string, unknown> | undefined;
@@ -351,7 +370,7 @@ export function createExtractionProducer(engine: BrainEngine, options: {
             await currentLease(tx, row, lease);
             try { await sourceUnchanged(tx, snap); return false; }
             catch (changed) { if (changed instanceof PageRevisionConflictError) return true; throw changed; }
-          });
+          }, true);
           if (!sourceChanged) throw error;
         }
       }
@@ -402,7 +421,7 @@ export function createExtractionProducer(engine: BrainEngine, options: {
           finished_at=CASE WHEN $2 IN ('failed','completed') THEN clock_timestamp() ELSE NULL END,updated_at=clock_timestamp() WHERE id=$1 RETURNING *`,
           [row.id, state, JSON.stringify({ planDigest, claimDigest: digest(lease) })]);
         return view(frozen, plan);
-      });
+      }, true);
     },
     async status(bearer: string, requestId: string) {
       const { v, a } = await authenticated(bearer, 'read');

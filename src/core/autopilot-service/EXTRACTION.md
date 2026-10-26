@@ -12,10 +12,13 @@ including source, operation grant and private/protected-content filtering.
 An exact protected input prefix is required. The private snapshot retains that
 projection, prompt, source incarnation, page identity and revision, and recipe.
 The shared extractor builder freezes its exact system/user/schema payload and
-retry policy before gateway transformation, plus non-secret requested routing
-and embedding identity. The default producer rechecks that descriptor before
-execution. Successful plans separately retain bounded answering-model/provider
-identifiers for each completed attempt. These are not claims about transformed
+retry policy before gateway transformation, plus bounded SHA256 fingerprints
+of routing/embedding selectors. The default producer rechecks that descriptor
+before execution. Successful plans separately retain the exact approved requested
+model and opaque fingerprints of responder model/provider strings for each
+completed attempt. Arbitrary responder/routing strings are never copied raw.
+Valid slash-bearing approved model names remain unchanged. Fingerprints are
+diagnostic comparisons, not provider attestations. These are not claims about transformed
 provider wire bytes, endpoint identity, credentials or unseen gateway internals.
 The actual native get_page contract may record its fixed operational retrieval
 timestamp; producer status never invokes that handler and remains read-only.
@@ -75,8 +78,19 @@ without reading damaged artifact bytes or attempting repair. Generic attachment
 reads also refuse both workflow queues and hide/refuse reserved artifact names.
 These are internal confidentiality guards; no remote attachment exposure has
 been established by this component review.
+They fence attachment bytes only: generic privileged job-row reads and queue
+statistics require separate coexistence review. Native remote non-admin job
+operations retain their ownership checks; this checkpoint does not claim a
+general metadata confidentiality boundary for owner/admin APIs.
+Status accepts a current native read-only credential for the same protected
+identity/source without requiring get_page. Source incarnation, current client
+read scope and the individual live token are rechecked within its read-only
+transaction. Mutation calls retain live write/read checks; actual input reads
+and plan freeze additionally require get_page. Native bound_slug_prefixes is a
+write fence, not a read namespace: source federation/visibility and the protected
+input prefixes govern extraction reads.
 The current encoded artifact ceiling is 4 MiB. A larger artifact is an explicit
-request_too_large refusal with preparation rolled back and original source
+request_too_large snapshot refusal with preparation rolled back and original source
 content retained; this checkpoint does not silently truncate the source or
 lower the existing prompt limit. Larger policy/segmentation remains a separately
 qualified producer contract.

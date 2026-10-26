@@ -22,6 +22,7 @@ let engine: BrainEngine;
 let oauth: GBrainOAuthProvider;
 let approval: ExtractionApproval;
 let bearer: string;
+let clientSecret: string;
 let service: ExtractionProducer;
 let calls: number;
 let directory: string;
@@ -46,6 +47,7 @@ beforeEach(async () => {
   await engine.putPage('input/private', { type: 'note', title: 'Private input', compiled_truth: 'PRIVATE_PAGE_CANARY', frontmatter: { visibility: 'private' } }, { sourceId: 'default' });
   oauth = new GBrainOAuthProvider({ sql: sqlQueryForEngine(engine), transaction: fn => engine.transaction(tx => fn(sqlQueryForEngine(tx))) });
   const client = await oauth.registerClientManual('synthetic-extraction', ['client_credentials'], 'read write', [], 'default', ['default'], 'client_secret_post');
+  clientSecret = client.clientSecret!;
   bearer = (await oauth.exchangeClientCredentials(client.clientId, client.clientSecret!, 'read write')).access_token;
   approval = { clientId: client.clientId, sourceId: 'default', roles: ['scheduler', 'worker'], task: 'discover-facts', inputPrefixes: ['input/'],
     recipe: { version: 1, model: 'test:fixed-model', maxFacts: 10, maxTokens: 4000, promptAppendix: 'Fixed original rubric.', junkFilter: true,
@@ -238,6 +240,25 @@ test('native token revocation during provider work blocks plan freeze and childr
   await expect(s.discover(bearer, lease)).rejects.toMatchObject({ code: 'permission_denied' });
   expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE filename=$1', [PLAN_FILE])).toHaveLength(0);
   expect(await engine.executeRaw('SELECT id FROM minion_jobs WHERE queue=$1', [EXTRACTION_CHILD_QUEUE])).toHaveLength(0);
+  expect((await engine.executeRaw<{ status: string }>('SELECT status FROM minion_jobs WHERE queue=$1', ['autopilot-extraction-v1']))[0].status).toBe('active');
+});
+
+test('transient freeze transaction failure stays ambiguous and is never recorded as terminal refusal or success', async () => {
+  const transaction = engine.transaction.bind(engine); let unavailable = false;
+  engine.transaction = async fn => {
+    if (unavailable) { unavailable = false; throw new Error('SYNTHETIC_DATABASE_TRANSIENT'); }
+    return transaction(fn);
+  };
+  try {
+    const s = make(async snap => { const outcome = await facts(snap); unavailable = true; return outcome; });
+    const input = request(); await s.start(bearer, input); const lease = (await s.claim(bearer))!.lease!;
+    await expect(s.discover(bearer, lease)).rejects.toThrow('SYNTHETIC_DATABASE_TRANSIENT');
+    expect(await s.status(bearer, input.requestId)).toMatchObject({ state: 'active' });
+    expect(await s.discover(bearer, lease)).toMatchObject({ state: 'active' });
+    expect(calls).toBe(1);
+    expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE filename=$1', [PLAN_FILE])).toHaveLength(0);
+    expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
+  } finally { engine.transaction = transaction; }
 });
 
 test('native default provider refuses changed original request/routing before any provider execution', async () => {
@@ -265,7 +286,8 @@ test('native default parser/provider path freezes the shared request and actual 
   const [stored] = await engine.executeRaw<{ content: Uint8Array }>('SELECT content FROM minion_attachments WHERE filename=$1', [PLAN_FILE]);
   const plan = JSON.parse(Buffer.from(stored.content).toString());
   expect(plan.outcome.facts[0]).toMatchObject({ confidence: 0.31, notability: 'high', visibility: 'private', source_session: null });
-  expect(plan.outcome.responses).toMatchObject([{ model: 'test:answered', responseModel: 'test:response-revision', providerId: 'test', stopReason: 'end' }]);
+  expect(plan.outcome.responses).toMatchObject([{ requestedModel: approval.recipe.model, modelFingerprint: sha256('test:answered'),
+    responseModelFingerprint: sha256('test:response-revision'), providerIdFingerprint: sha256('test'), stopReason: 'end' }]);
   expect(gatewayCalls).toBe(1); expect(calls).toBe(0);
   expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
 });
@@ -312,12 +334,13 @@ test.each(['native-to-injected', 'injected-to-native'] as const)('provider mode 
   expect(calls).toBe(0); expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
 });
 
-test('durable response metadata applies the same non-secret identity filter to an owner-injected provider', async () => {
+test('durable response metadata retains only approved model and bounded fingerprint fields from an injected provider', async () => {
   const injected = make(async snap => {
     const outcome = await facts(snap);
     if (!outcome.ok || outcome.completion !== 'provider' || snap.providerRequest.disposition !== 'provider') throw new Error('Expected provider request');
-    return { ...outcome, responses: [{ model: 'https://private.example.test/model', responseModel: 'Bearer NOT_A_REAL_SECRET',
-      providerId: 'https://private.example.test/provider', stopReason: 'end', maxTokens: snap.providerRequest.maxTokens,
+    return { ...outcome, responses: [{ requestedModel: snap.recipe.model, modelFingerprint: sha256('private.example/model'),
+      responseModelFingerprint: null, providerIdFingerprint: null, model: 'https://private.example.test/model',
+      responseModel: 'Bearer NOT_A_REAL_SECRET', providerId: 'https://private.example.test/provider', stopReason: 'end' as const, maxTokens: snap.providerRequest.maxTokens,
       requestFingerprint: digest(factsExtractionPayload(snap.providerRequest)) }] };
   });
   await injected.start(bearer, request()); const lease = (await injected.claim(bearer))!.lease!;
@@ -325,7 +348,55 @@ test('durable response metadata applies the same non-secret identity filter to a
   const [artifact] = await engine.executeRaw<{ content: Uint8Array }>('SELECT content FROM minion_attachments WHERE filename=$1', [PLAN_FILE]);
   const encoded = Buffer.from(artifact.content).toString();
   expect(encoded).not.toContain('private.example'); expect(encoded).not.toContain('NOT_A_REAL_SECRET');
-  expect(JSON.parse(encoded).outcome.responses[0]).toMatchObject({ model: null, responseModel: null, providerId: null });
+  expect(JSON.parse(encoded).outcome.responses[0]).toEqual({ requestedModel: approval.recipe.model,
+    modelFingerprint: sha256('private.example/model'), responseModelFingerprint: null, providerIdFingerprint: null,
+    stopReason: 'end', maxTokens: seen!.providerRequest.disposition === 'provider' ? seen!.providerRequest.maxTokens : 0,
+    requestFingerprint: seen!.providerRequest.disposition === 'provider' ? digest(factsExtractionPayload(seen!.providerRequest)) : '' });
+});
+
+test.each([{ responses: {} }, { responses: 'not-an-array' }, { responses: 7 }])('non-array provider responses $responses is malformed output', async ({ responses }) => {
+  const malformed = make(async snap => ({ ...await facts(snap), responses }) as never);
+  await malformed.start(bearer, request()); const lease = (await malformed.claim(bearer))!.lease!;
+  expect(await malformed.discover(bearer, lease)).toMatchObject({ state: 'failed', failureReason: 'malformed_output', reservations: [] });
+});
+
+test('status accepts native read-only identity without get_page and does not mutate retained rows or artifacts', async () => {
+  const input = request(); const started = await service.start(bearer, input);
+  await oauth.rescopeClient(approval.clientId, { scopes: ['read'], allowedOperations: ['put_page'] });
+  const reader = (await oauth.exchangeClientCredentials(approval.clientId, clientSecret, 'read')).access_token;
+  const rows = await engine.executeRaw('SELECT * FROM minion_jobs');
+  const artifacts = await engine.executeRaw('SELECT * FROM minion_attachments');
+  expect(await service.status(reader, input.requestId)).toEqual(started);
+  await expect(service.claim(reader)).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(await engine.executeRaw('SELECT * FROM minion_jobs')).toEqual(rows);
+  expect(await engine.executeRaw('SELECT * FROM minion_attachments')).toEqual(artifacts);
+});
+
+test('read visibility follows native source grants and protected input prefixes, not the write-prefix fence', async () => {
+  await oauth.rescopeClient(approval.clientId, { boundSlugPrefixes: ['elsewhere/'] });
+  const s = make(async snap => {
+    await oauth.rescopeClient(approval.clientId, { boundSlugPrefixes: ['narrower/'] });
+    return facts(snap);
+  });
+  await s.start(bearer, request()); const lease = (await s.claim(bearer))!.lease!;
+  expect(await s.discover(bearer, lease)).toMatchObject({ state: 'waiting-children', factCount: 1 });
+  expect(seen?.slug).toBe('input/visible'); expect(calls).toBe(1);
+});
+
+test.each(['expired', 'revoked', 'foreign', 'archived', 'incarnation'] as const)('status refuses current %s authority without mutations', async mode => {
+  const input = request(); await service.start(bearer, input);
+  let reader = bearer;
+  if (mode === 'expired') await engine.executeRaw("UPDATE oauth_tokens SET expires_at=0 WHERE client_id=$1 AND token_type='access'", [approval.clientId]);
+  if (mode === 'revoked') await oauth.revokeToken((await oauth.clientsStore.getClient(approval.clientId))!, { token: bearer });
+  if (mode === 'foreign') {
+    const foreign = await oauth.registerClientManual('foreign-reader', ['client_credentials'], 'read', [], 'default', ['default'], 'client_secret_post');
+    reader = (await oauth.exchangeClientCredentials(foreign.clientId, foreign.clientSecret!, 'read')).access_token;
+  }
+  if (mode === 'archived') await engine.executeRaw("UPDATE sources SET archived=true WHERE id='default'");
+  if (mode === 'incarnation') await engine.executeRaw("UPDATE sources SET incarnation=$1 WHERE id='default'", [randomUUID()]);
+  const before = await engine.executeRaw('SELECT * FROM minion_jobs');
+  await expect(service.status(reader, input.requestId)).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(await engine.executeRaw('SELECT * FROM minion_jobs')).toEqual(before);
 });
 
 test('large Unicode input reports encoded snapshot capacity explicitly and rolls back preparation without source loss', async () => {
@@ -395,9 +466,11 @@ test('latched status is authenticated and read-only even when the original snaps
   const input = request(); const job = await service.start(bearer, input); const lease = (await service.claim(bearer))!.lease!;
   await engine.executeRaw('DELETE FROM minion_attachments WHERE job_id=$1 AND filename=$2', [job.id, SNAPSHOT_FILE]);
   await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'extraction_integrity' });
+  await oauth.rescopeClient(approval.clientId, { scopes: ['read'], allowedOperations: ['put_page'] });
+  const reader = (await oauth.exchangeClientCredentials(approval.clientId, clientSecret, 'read')).access_token;
   const before = await engine.executeRaw('SELECT * FROM minion_jobs');
   const attachments = await engine.executeRaw('SELECT * FROM minion_attachments');
-  expect(await service.status(bearer, input.requestId)).toMatchObject({ state: 'failed', disposition: 'integrity-failure' });
+  expect(await service.status(reader, input.requestId)).toMatchObject({ state: 'failed', disposition: 'integrity-failure' });
   expect(await engine.executeRaw('SELECT * FROM minion_jobs')).toEqual(before);
   expect(await engine.executeRaw('SELECT * FROM minion_attachments')).toEqual(attachments);
   const client = await oauth.clientsStore.getClient(approval.clientId); await oauth.revokeToken(client!, { token: bearer });

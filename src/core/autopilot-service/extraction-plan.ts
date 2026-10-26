@@ -1,6 +1,6 @@
 import type { BrainEngine } from '../engine.ts';
 import type { ExtractFactsOutcome } from '../facts/extract.ts';
-import { factsExtractionPayload, nonSecretFactsIdentity } from '../facts/extract.ts';
+import { factsExtractionPayload } from '../facts/extract.ts';
 import { OperationError } from '../ops/contract.ts';
 import { digest, sha256, stableJson } from '../persistence/digest.ts';
 import type { ExtractionPlan, ExtractionSnapshot, FrozenDiscoveryOutcome, FrozenExtractedFact } from './extraction-contract.ts';
@@ -67,14 +67,18 @@ export function freezeDiscoveryOutcome(raw: ExtractFactsOutcome, snapshot: Extra
     return result;
   });
   const responses = raw.responses ?? [];
-  if (responses.length > 3 || snapshot.providerRequest.disposition !== 'provider') return invalid();
+  if (!Array.isArray(responses) || responses.length > 3 || snapshot.providerRequest.disposition !== 'provider') return invalid();
   const request = snapshot.providerRequest;
   const allowedFingerprints = new Set([request.maxTokens, request.truncationRetryMaxTokens].flatMap(tokens =>
     [digest(factsExtractionPayload(request, tokens)), digest(factsExtractionPayload(request, tokens, true))]));
   const frozenResponses = responses.map(r => {
     if (!r || typeof r !== 'object' || !['end', 'tool_calls', 'length', 'refusal', 'content_filter', 'other'].includes(r.stopReason)
+      || r.requestedModel !== request.model
       || !allowedFingerprints.has(r.requestFingerprint) || ![request.maxTokens, request.truncationRetryMaxTokens].includes(r.maxTokens)) return invalid();
-    return { model: nonSecretFactsIdentity(r.model), responseModel: nonSecretFactsIdentity(r.responseModel), providerId: nonSecretFactsIdentity(r.providerId),
+    const fingerprint = (value: unknown): string | null => value === null ? null
+      : typeof value === 'string' && /^[0-9a-f]{64}$/.test(value) ? value : invalid();
+    return { requestedModel: request.model, modelFingerprint: fingerprint(r.modelFingerprint),
+      responseModelFingerprint: fingerprint(r.responseModelFingerprint), providerIdFingerprint: fingerprint(r.providerIdFingerprint),
       stopReason: r.stopReason, maxTokens: r.maxTokens, requestFingerprint: r.requestFingerprint };
   });
   if (frozenResponses.length && frozenResponses.at(-1)!.stopReason !== 'end') return invalid();

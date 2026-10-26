@@ -5,7 +5,7 @@ import {
   type ChatResult,
 } from '../src/core/ai/gateway.ts';
 import { describeFactsExtractionRequest, extractFactsFromTurn, extractFactsFromTurnWithOutcome, factsExtractionPayload } from '../src/core/facts/extract.ts';
-import { digest } from '../src/core/persistence/digest.ts';
+import { digest, sha256 } from '../src/core/persistence/digest.ts';
 import { BudgetExhausted } from '../src/core/budget/budget-tracker.ts';
 
 afterEach(() => {
@@ -79,7 +79,7 @@ describe('facts extractor candidate salvage (#3866)', () => {
   test('keeps an explicitly empty array as a successful empty result', async () => {
     stubFacts([]);
 
-    expect(await extract()).toMatchObject({ ok: true, completion: 'provider', facts: [], responses: [{ model: 'test:stub', providerId: 'test', stopReason: 'end' }] });
+    expect(await extract()).toMatchObject({ ok: true, completion: 'provider', facts: [], responses: [{ modelFingerprint: sha256('test:stub'), providerIdFingerprint: sha256('test'), stopReason: 'end' }] });
   });
 
   test.each([
@@ -108,9 +108,23 @@ describe('facts extractor candidate salvage (#3866)', () => {
     const outcome = await extractFactsFromTurnWithOutcome(input);
     expect(captured).toMatchObject(factsExtractionPayload(request));
     expect(request.userContent).toContain('[redacted]; original claim.');
-    expect(outcome).toMatchObject({ ok: true, completion: 'provider', responses: [{ model: 'test:answered', responseModel: 'test:provider-snapshot',
-      providerId: 'test', maxTokens: 4000, requestFingerprint: digest(factsExtractionPayload(request)) }] });
+    expect(outcome).toMatchObject({ ok: true, completion: 'provider', responses: [{ requestedModel: input.model,
+      modelFingerprint: sha256('test:answered'), responseModelFingerprint: sha256('test:provider-snapshot'),
+      providerIdFingerprint: sha256('test'), maxTokens: 4000, requestFingerprint: digest(factsExtractionPayload(request)) }] });
     expect(JSON.stringify(outcome)).not.toContain('private.example');
+  });
+
+  test('approved slash model survives while arbitrary responder strings are only opaque fingerprints', async () => {
+    const input = { turnText: 'Original turn.', source: 'test:metadata', model: 'openrouter:vendor/model-v1' };
+    const identities = ['gw.internal.example/tenant-7/deployment-a', 'sk-live_abc.DEF-123', 'https://private.example.test/provider'];
+    __setChatTransportForTests(async () => ({ text: '{"facts":[]}', blocks: [], stopReason: 'end',
+      usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 },
+      model: identities[0], responseModel: identities[1], providerId: identities[2] }));
+    const result = await extractFactsFromTurnWithOutcome(input);
+    expect(result).toMatchObject({ ok: true, responses: [{ requestedModel: input.model,
+      modelFingerprint: sha256(identities[0]), responseModelFingerprint: sha256(identities[1]), providerIdFingerprint: sha256(identities[2]) }] });
+    const encoded = JSON.stringify(result);
+    for (const identity of identities) expect(encoded).not.toContain(identity);
   });
 
   test('truncation and malformed retries use the same frozen request builder and retain each safe response identity', async () => {

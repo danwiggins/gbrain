@@ -22,7 +22,7 @@
  */
 
 import { chat, embedOne, isAvailable, getChatFallbackChain, getEmbeddingModel, getEmbeddingDimensions } from '../ai/gateway.ts';
-import { digest } from '../persistence/digest.ts';
+import { digest, sha256 } from '../persistence/digest.ts';
 import { BudgetExhausted } from '../budget/budget-tracker.ts';
 import { classifyGlobalLlmError } from '../ai/errors.ts';
 import { stripReasoningBlocks } from '../llm-json.ts';
@@ -412,20 +412,22 @@ function requestFromTurn(input: ExtractInput, policy: FactsRequestPolicy, turn: 
 export function describeFactsExtractionRequest(input: ExtractInput, policy: FactsRequestPolicy): FactsRequestDescriptor {
   return requestFromTurn(input, policy, preparedTurn(input));
 }
-export function nonSecretFactsIdentity(value: unknown): string | null {
-  return typeof value === 'string' && /^[A-Za-z0-9_.:/-]{1,255}$/.test(value) && !value.includes('://') ? value : null;
+/** Opaque diagnostic only: never persist an arbitrary responder/routing string. */
+export function factsIdentityFingerprint(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 && value.length <= 255 ? sha256(value) : null;
 }
 export type FactsRoutingDescriptor = { configured: false } | {
-  configured: true; chatFallbackChain: (string | null)[]; embeddingModel: string | null; embeddingDimensions: number;
+  configured: true; chatFallbackChainFingerprints: (string | null)[]; embeddingModelFingerprint: string | null; embeddingDimensions: number;
 };
-/** Explicit non-secret identity fields only; never serialize gateway config/env/URLs. */
+/** Selectors are opaque fingerprints, not provider identity or wire attestation. */
 export function factsExtractionRoutingDescriptor(): FactsRoutingDescriptor {
-  try { return { configured: true, chatFallbackChain: getChatFallbackChain().map(nonSecretFactsIdentity),
-    embeddingModel: nonSecretFactsIdentity(getEmbeddingModel()), embeddingDimensions: getEmbeddingDimensions() }; }
+  try { return { configured: true, chatFallbackChainFingerprints: getChatFallbackChain().map(factsIdentityFingerprint),
+    embeddingModelFingerprint: factsIdentityFingerprint(getEmbeddingModel()), embeddingDimensions: getEmbeddingDimensions() }; }
   catch { return { configured: false }; }
 }
 export interface FactsResponseMetadata {
-  model: string | null; responseModel: string | null; providerId: string | null; stopReason: ChatResult['stopReason'];
+  requestedModel: string;
+  modelFingerprint: string | null; responseModelFingerprint: string | null; providerIdFingerprint: string | null; stopReason: ChatResult['stopReason'];
   maxTokens: number; requestFingerprint: string;
 }
 /** Exact extractor-level payload, before any gateway/provider transformation. */
@@ -565,8 +567,8 @@ export async function extractFactsFromTurnWithOutcome(
   const { cap } = request;
   const responses: FactsResponseMetadata[] = [];
   const recordResponse = (response: ChatResult, tokens: number, malformedRetry = false) => {
-    responses.push({ model: nonSecretFactsIdentity(response.model), providerId: nonSecretFactsIdentity(response.providerId),
-      responseModel: response.responseModel === undefined ? null : nonSecretFactsIdentity(response.responseModel),
+    responses.push({ requestedModel: request.model, modelFingerprint: factsIdentityFingerprint(response.model), providerIdFingerprint: factsIdentityFingerprint(response.providerId),
+      responseModelFingerprint: factsIdentityFingerprint(response.responseModel),
       stopReason: response.stopReason, maxTokens: tokens,
       requestFingerprint: digest(factsExtractionPayload(request, tokens, malformedRetry)) });
   };
