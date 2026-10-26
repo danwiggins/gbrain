@@ -1,4 +1,4 @@
-/** Actual native HTTP/OAuth qualification. Must run through engine_sandbox.py. */
+/** Actual native HTTP/OAuth qualification. Must run through the approved isolated qualification launchers. */
 import { test, expect } from 'bun:test';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -8,10 +8,21 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { operations } from '../../src/core/operations.ts';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
+import { PostgresEngine } from '../../src/core/postgres-engine.ts';
 import { keylessBrainEnv } from '../../test/helpers/provider-env.ts';
 
 const BASE = 'http://127.0.0.1:19871';
 const BOOTSTRAP = 'synthetic-qualification-admin-only-0123456789abcdef';
+const BACKEND = process.env.GBRAIN_TEST_HTTP_BACKEND ?? 'pglite';
+const DATABASE = process.env.GBRAIN_TEST_HTTP_DATABASE_URL;
+if (!['pglite', 'postgres', 'pooler'].includes(BACKEND)) throw new Error('Explicit HTTP qualification backend is invalid');
+if (BACKEND === 'pglite' && DATABASE !== undefined) throw new Error('PGLite mode cannot receive a PostgreSQL URL');
+if (BACKEND !== 'pglite') {
+  const host = BACKEND === 'pooler' ? 'qualification-pooler' : 'qualification-postgres';
+  if (DATABASE !== `postgresql://postgres:qualification-only@${host}:5432/gbrain_qualification_test`) {
+    throw new Error('HTTP PostgreSQL qualification accepts only the disposable private runner database');
+  }
+}
 const headers = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
 function rpcBody(text: string): any {
   const value = text.trim();
@@ -35,7 +46,9 @@ async function stopServer(server: ChildProcess): Promise<void> {
 test('native client_credentials HTTP contract, authorization, attribution and revocation', async () => {
   const home = mkdtempSync(join(tmpdir(), 'gbrain-native-http-qualification-'));
   const env = keylessBrainEnv(process.env, home, {
-    DATABASE_URL: undefined, GBRAIN_DATABASE_URL: undefined, GBRAIN_REMOTE_CLIENT_SECRET: undefined,
+    DATABASE_URL: DATABASE, GBRAIN_DATABASE_URL: DATABASE, GBRAIN_REMOTE_CLIENT_SECRET: undefined,
+    GBRAIN_DISABLE_DIRECT_POOL: BACKEND === 'pglite' ? undefined : '1',
+    GBRAIN_DIRECT_DATABASE_URL: undefined,
     GBRAIN_MCP_FORCE_SURFACE: undefined, GBRAIN_ADMIN_BOOTSTRAP_TOKEN: BOOTSTRAP,
   });
   let server: ChildProcess | undefined;
@@ -72,7 +85,10 @@ test('native client_credentials HTTP contract, authorization, attribution and re
     return body.access_token as string;
   };
   try {
-    cli(['init', '--pglite', '--no-embedding', '--non-interactive']);
+    cli(['init', ...(BACKEND === 'pglite' ? ['--pglite'] : ['--url', DATABASE!]), '--no-embedding', '--non-interactive']);
+    const configured = JSON.parse(readFileSync(join(home, '.gbrain', 'config.json'), 'utf8'));
+    expect(configured.engine).toBe(BACKEND === 'pglite' ? 'pglite' : 'postgres');
+    if (BACKEND !== 'pglite') expect(configured.database_url).toBe(DATABASE);
     cli(['sources', 'add', 'neighboring']);
     for (const name of ['content-a', 'content-b', 'operator-fixture', 'service-fixture']) {
       const output = cli(['auth', 'register-client', `qualification-${name}`,
@@ -98,6 +114,8 @@ test('native client_credentials HTTP contract, authorization, attribution and re
       await Bun.sleep(250);
     }
     if (!ready) throw new Error(`Server readiness failed: ${logs}`);
+    const health: any = await (await fetch(`${BASE}/health`)).json();
+    expect(health.engine).toBe(BACKEND === 'pglite' ? 'pglite' : 'postgres');
     const [a, b, operator] = await Promise.all([mint(clients[0]), mint(clients[1]), mint(clients[2], 'admin')]);
     expect(clients[0].id).not.toBe(clients[1].id);
     const whoA = decoded(await call(a, 'whoami'));
@@ -236,7 +254,7 @@ test('native client_credentials HTTP contract, authorization, attribution and re
     expect(decoded(await call(b, 'get_write_request', { request_id: update.request_id })).state).toBe('committed');
     await stopServer(server); server = undefined;
     const config = JSON.parse(readFileSync(join(home, '.gbrain', 'config.json'), 'utf8'));
-    const engine = new PGLiteEngine();
+    const engine = BACKEND === 'pglite' ? new PGLiteEngine() : new PostgresEngine();
     await engine.connect(config);
     try {
       const rows = await engine.executeRaw<any>("SELECT request_id,principal_kind,principal_id,state,source_id,operation,slug,outcome->>'revision' AS revision FROM persistence_requests WHERE request_id=ANY($1::uuid[])", [[create.request_id, update.request_id]]);
@@ -244,7 +262,7 @@ test('native client_credentials HTTP contract, authorization, attribution and re
       expect(rows.find(row => row.request_id === create.request_id && row.principal_id === clients[0].id)).toMatchObject({ principal_kind: 'oauth_client', principal_id: clients[0].id, state: 'committed', source_id: 'default', operation: 'put_page', slug: create.slug, revision: first.revision });
       expect(rows.find(row => row.request_id === update.request_id)).toMatchObject({ principal_kind: 'oauth_client', principal_id: clients[1].id, state: 'committed', source_id: 'default', operation: 'put_page', slug: create.slug, revision: second.revision });
       expect((await engine.getPage(create.slug, { sourceId: 'default' }))!.compiled_truth).toBe('Second shared body');
-      console.log('HTTP_QUALIFICATION', JSON.stringify({ admin_scope_operations_denied: adminOps.map(op => op.name).sort(), read_token_write_operations_denied: writeOps.map(op => op.name).sort(), local_only_operations_denied: localOnlyOps.map(op => op.name).sort(), native_oauth: true, helper_injection: false, retained_receipts_after_revocation: rows.length, production_gates_passed: [] }));
+      console.log('HTTP_QUALIFICATION', JSON.stringify({ admin_scope_operations_denied: adminOps.map(op => op.name).sort(), read_token_write_operations_denied: writeOps.map(op => op.name).sort(), local_only_operations_denied: localOnlyOps.map(op => op.name).sort(), backend: BACKEND, native_oauth: true, helper_injection: false, retained_receipts_after_revocation: rows.length, production_gates_passed: [] }));
     } finally { await engine.disconnect(); }
   } finally {
     if (server) await stopServer(server);
