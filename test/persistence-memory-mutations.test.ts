@@ -123,9 +123,9 @@ describe('journaled memory publication, both engines', () => {
         const slug = 'people/supersede-example';
         await setupPage(engine, slug);
         const privateMemory = await submitRememberMutation(context(engine), { fact: 'Confidential unrelated claim',
-          provenance: 'test', entity: slug, visibility: 'private' }, 30_000);
+          provenance: 'test', entity: slug, visibility: 'private', request_id: randomUUID() }, 30_000);
         const first = await submitRememberMutation(context(engine, true), { fact: 'Works at acme-example',
-          provenance: 'test', entity: slug }, 30_000);
+          provenance: 'test', entity: slug, request_id: randomUUID() }, 30_000);
         expect(first.status).toBe('inserted');
         expect(first.degraded_dedup).toBeUndefined();
         expect(await engine.executeRaw('SELECT id FROM facts WHERE id=$1 AND embedding IS NOT NULL', [Number(first.id)])).toHaveLength(1);
@@ -157,7 +157,7 @@ describe('journaled memory publication, both engines', () => {
     for (const engine of engines) {
       const slug = 'people/withdraw-example';
       await setupPage(engine, slug);
-      const remembered = await submitRememberMutation(context(engine), { fact: 'Withdraw this unique memory', provenance: 'test', entity: slug }, 30_000);
+      const remembered = await submitRememberMutation(context(engine), { fact: 'Withdraw this unique memory', provenance: 'test', entity: slug, request_id: randomUUID() }, 30_000);
       const before = (await engine.readPageSnapshot(slug, { sourceId }))!;
       const worktreeId = randomUUID(); const offlineHost = randomUUID();
       await engine.executeRaw('INSERT INTO persistence_worktrees(id,owner_host_id) VALUES($1::uuid,$2::uuid)', [worktreeId, offlineHost]);

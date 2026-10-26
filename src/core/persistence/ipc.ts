@@ -14,6 +14,7 @@ export const PERSISTENCE_IPC_VERSION = 1;
 export const PERSISTENCE_IPC_MAX_BYTES = 32 * 1024 * 1024;
 export const PERSISTENCE_IPC_MAX_CONNECTIONS = 8;
 export const PERSISTENCE_IPC_OPERATIONS = [
+  'forget_fact', 'add_link', 'remove_link',
   'put_page', 'capture', 'delete_page', 'restore_page', 'revert_version',
   'remember', 'forget', 'get_write_request', 'list_write_requests', 'cancel_write_request',
   'get_page', 'fetch',
