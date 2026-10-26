@@ -95,15 +95,56 @@ through the mandatory private Bun 1.3.14/bubblewrap launcher:
 wsl -d Ubuntu -- python3 /mnt/c/Users/Dan/org-brain-multiuser-impl/ops/qualification/engine_sandbox.py --source /mnt/c/Users/Dan/gbrain-http-qualification --archive /mnt/c/Users/Dan/scratchpad/gbrain-http-qualification.tar --wrapper-archive /mnt/c/Users/Dan/scratchpad/org-brain-crossstack.tar -- /toolchain/bun test qualification/http/multiuser-http-qualification.serial.test.ts qualification/http/multiuser-http-crossstack.serial.test.ts
 ```
 
+The native HTTP suite also accepts explicit `GBRAIN_TEST_HTTP_BACKEND=postgres`
+or `pooler`, paired with `GBRAIN_TEST_HTTP_DATABASE_URL`. Requested database modes
+have no PGLite fallback: they verify the saved native configuration and `/health`
+engine identity. The only accepted URLs are the approved Docker runner's exact
+synthetic `postgres:qualification-only` credentials, database
+`gbrain_qualification_test`, and host `qualification-postgres` or
+`qualification-pooler` respectively. Direct-pool bypass is disabled. Each mode
+requires a fresh disposable runner database; do not substitute an existing one.
+Run through `docker_engine_sandbox.py` with its pinned images, private internal
+network and no published host ports. The Python/TLS fixture remains PGLite-only.
+
+Both suites explicitly activate managed persistence through native
+`sources writer activate --confirm-quiesced --json` in their new synthetic
+installation before service startup. Fixture preparation is operator lifecycle,
+not authority available to content OAuth principals.
+
+`GBRAIN_TEST_HTTP_EXECUTABLE=/work/bin/gbrain` explicitly selects a compiled
+artifact for all native CLI and server subprocesses. Other paths, a missing file
+or a symlink fail before startup. There is no PATH search or source fallback.
+The result records the selected executable and its SHA-256. Without that explicit
+option, the suite records the private Bun executable digest and executes source.
+Build the compiled artifact from the same source archive in the same isolated
+run before selecting it. Production artifact qualification requires the composed
+runtime source and final artifact digest, rather than any earlier source-mode
+receipt.
+
 Dependency preparation and the isolation probe are separate commands; do not
 mount wrapper source during either. Normal execution has loopback only, private
 home/environment/process namespaces, read-only dependencies and no production
 paths or credentials. Do not substitute direct engine execution when isolation
 fails.
 
+## Exploratory receipt disposition
+
+`orgbrain-qual-94b77643ae7b` executed the raw archive from
+`0d42810e67b5cab36efeca29fb2207f1d0c98ad9` and reached 551 successful native
+HTTP/PostgreSQL assertions. Its invocation was mistakenly labeled with a different
+source commit. The original invocation and output remain unchanged. This run is
+exploratory and excluded from exact-SHA qualification; a correct composed-source
+rerun is required.
+
+`candidate-ur95ri6u` and `orgbrain-qual-e4013b9e71d4` tested the integrated
+`16c8308a5411045eee9e3623aba8c4cbb5d2e09d` source. The actual Python/TLS
+writer passed. Native multi-source fixture preparation correctly failed because
+it had omitted required managed-persistence activation. The fixture now performs
+the actual operator activation; the runtime guard was not relaxed.
+
 ## Limits
 
-These are PGLite HTTP and actual wrapper protocol tests. The native database,
+The initial successful receipts above are PGLite HTTP and actual wrapper protocol tests. The native database,
 SQLite WAL and cache are under the namespace's memory-backed `/tmp`; fsync calls
 and replay logic are exercised but power-loss durability is not established.
 These receipts do not qualify PostgreSQL, transaction-pooler behavior, RLS,
