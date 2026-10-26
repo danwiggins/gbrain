@@ -6,6 +6,7 @@ import {
 } from '../src/core/ai/gateway.ts';
 import { describeFactsExtractionRequest, extractFactsFromTurn, extractFactsFromTurnWithOutcome, factsExtractionPayload } from '../src/core/facts/extract.ts';
 import { digest } from '../src/core/persistence/digest.ts';
+import { BudgetExhausted } from '../src/core/budget/budget-tracker.ts';
 
 afterEach(() => {
   __setChatTransportForTests(null);
@@ -130,5 +131,21 @@ describe('facts extractor candidate salvage (#3866)', () => {
     if (!outcome.ok || outcome.completion !== 'provider') throw new Error('Expected completed provider result');
     expect(outcome.responses?.map(r => r.requestFingerprint)).toEqual([digest(factsExtractionPayload(request)),
       digest(factsExtractionPayload(request, 8000)), digest(factsExtractionPayload(request, 8000, true))]);
+  });
+
+  for (const retry of [false, true]) test.each(['budget_exhausted', 'deadline'] as const)(`native %s classification preserves legacy reason/error at ${retry ? 'retry' : 'first'} catch`, async kind => {
+    const failure = kind === 'budget_exhausted'
+      ? new BudgetExhausted('Synthetic provider failure', { reason: 'cost', spent: 2, cap: 1 })
+      : Object.assign(new Error('Synthetic provider failure'), { name: 'TimeoutError' });
+    let calls = 0;
+    __setChatTransportForTests(async () => {
+      if (retry && ++calls === 1) return { text: 'invalid', blocks: [], stopReason: 'end',
+        usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 }, model: 'test:answer', providerId: 'test' };
+      throw failure;
+    });
+    const outcome = await extract();
+    expect(outcome).toMatchObject({ ok: false, reason: 'provider_error', failureKind: kind });
+    if (outcome.ok) throw new Error('Expected provider failure');
+    expect(outcome.error).toBe(failure);
   });
 });

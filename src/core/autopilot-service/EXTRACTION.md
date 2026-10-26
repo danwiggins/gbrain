@@ -34,6 +34,10 @@ after the original source revision check. Failed or malformed provider output,
 budget exhaustion and abort are distinct retained failures. Failure plans are
 not successful empty results and create no publication children. This checkpoint
 does not implement the baseline daemon's retry/backoff/recovery scheduling.
+The native detailed extractor adds a closed failureKind for budget/deadline
+diagnostics while retaining its historical provider_error reason/error for
+existing callers; the private plan consumes that classification. Both first
+chat and malformed-output retry paths have native gateway-stub coverage.
 That later integration must create explicit attempts while preserving frozen
 original outcomes, rather than replacing an accepted provider plan in place.
 
@@ -66,6 +70,11 @@ without reading damaged artifact bytes or attempting repair. Generic attachment
 reads also refuse both workflow queues and hide/refuse reserved artifact names.
 These are internal confidentiality guards; no remote attachment exposure has
 been established by this component review.
+The current encoded artifact ceiling is4MiB. A larger artifact is an explicit
+request_too_large refusal with preparation rolled back and original source
+content retained; this checkpoint does not silently truncate the source or
+lower the existing prompt limit. Larger policy/segmentation remains a separately
+qualified producer contract.
 
 The caller must renew its lease while awaiting a slow provider and abort provider
 work if renewal fails. A focused native test renews concurrently past the initial

@@ -1,6 +1,6 @@
 import type { BrainEngine } from '../engine.ts';
 import type { ExtractFactsOutcome } from '../facts/extract.ts';
-import { factsExtractionPayload } from '../facts/extract.ts';
+import { factsExtractionPayload, nonSecretFactsIdentity } from '../facts/extract.ts';
 import { OperationError } from '../ops/contract.ts';
 import { digest, sha256, stableJson } from '../persistence/digest.ts';
 import type { ExtractionPlan, ExtractionSnapshot, FrozenDiscoveryOutcome, FrozenExtractedFact } from './extraction-contract.ts';
@@ -34,7 +34,8 @@ export function freezeDiscoveryOutcome(raw: ExtractFactsOutcome, snapshot: Extra
   if (!raw || typeof raw !== 'object') return invalid();
   if (raw.ok === false) {
     if (!FAILURE_REASONS.has(raw.reason)) return invalid();
-    return { ok: false, reason: raw.reason };
+    if (raw.failureKind !== undefined && (raw.reason !== 'provider_error' || !['budget_exhausted', 'deadline'].includes(raw.failureKind))) return invalid();
+    return { ok: false, reason: raw.failureKind ?? raw.reason };
   }
   if (raw.ok !== true || !Array.isArray(raw.facts)) return invalid();
   if (raw.completion === 'skipped') {
@@ -47,8 +48,10 @@ export function freezeDiscoveryOutcome(raw: ExtractFactsOutcome, snapshot: Extra
       || typeof f.confidence !== 'number' || !Number.isFinite(f.confidence) || f.confidence < 0 || f.confidence > 1
       || !snapshot.recipe.notability.includes(f.notability!) || f.source !== snapshot.recipe.provenance
       || f.source_session !== null || f.visibility !== undefined && f.visibility !== snapshot.recipe.visibility) return invalid();
+    if (f.embedding != null && !Array.isArray(f.embedding)
+      && !(f.embedding instanceof Float32Array && ArrayBuffer.isView(f.embedding))) return invalid();
     const embedding = f.embedding == null ? null : Array.from(f.embedding);
-    if (embedding && (embedding.length > 8192 || embedding.some(v => typeof v !== 'number' || !Number.isFinite(v)))) return invalid();
+    if (embedding && (embedding.length < 1 || embedding.length > 8192 || embedding.some(v => typeof v !== 'number' || !Number.isFinite(v)))) return invalid();
     if (f.claim_value != null && (typeof f.claim_value !== 'number' || !Number.isFinite(f.claim_value))) return invalid();
     const iso = (d: Date): string => d instanceof Date && Number.isFinite(d.valueOf()) ? d.toISOString() : invalid();
     const result: FrozenExtractedFact = {
@@ -69,9 +72,9 @@ export function freezeDiscoveryOutcome(raw: ExtractFactsOutcome, snapshot: Extra
   const allowedFingerprints = new Set([request.maxTokens, request.truncationRetryMaxTokens].flatMap(tokens =>
     [digest(factsExtractionPayload(request, tokens)), digest(factsExtractionPayload(request, tokens, true))]));
   const frozenResponses = responses.map(r => {
-    if (!['end', 'tool_calls', 'length', 'refusal', 'content_filter', 'other'].includes(r.stopReason)
+    if (!r || typeof r !== 'object' || !['end', 'tool_calls', 'length', 'refusal', 'content_filter', 'other'].includes(r.stopReason)
       || !allowedFingerprints.has(r.requestFingerprint) || ![request.maxTokens, request.truncationRetryMaxTokens].includes(r.maxTokens)) return invalid();
-    return { model: nullable(r.model, 255), responseModel: nullable(r.responseModel, 255), providerId: nullable(r.providerId, 255),
+    return { model: nonSecretFactsIdentity(r.model), responseModel: nonSecretFactsIdentity(r.responseModel), providerId: nonSecretFactsIdentity(r.providerId),
       stopReason: r.stopReason, maxTokens: r.maxTokens, requestFingerprint: r.requestFingerprint };
   });
   if (frozenResponses.length && frozenResponses.at(-1)!.stopReason !== 'end') return invalid();
@@ -96,7 +99,9 @@ export function buildExtractionPlan(snapshot: ExtractionSnapshot, outcome: Froze
 /** The owning task is locked by callers; the unique native key is authoritative. */
 export async function insertExtractionArtifact(tx: BrainEngine, jobId: number, filename: string, value: unknown): Promise<string> {
   const encoded = Buffer.from(stableJson(value));
-  if (encoded.byteLength > MAX_ARTIFACT_BYTES) return invalid();
+  if (encoded.byteLength > MAX_ARTIFACT_BYTES) throw new OperationError('request_too_large',
+    'The retained extraction artifact exceeds its 4194304-byte encoded budget. Original source content is retained.',
+    'Use a separately qualified input segmentation or larger artifact policy; do not replace a retained request intent.');
   const hash = sha256(encoded);
   const previous = await tx.executeRaw<{ id: number }>('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=$2 LIMIT 2', [jobId, filename]);
   if (previous.length) throw new ExtractionIntegrityError();

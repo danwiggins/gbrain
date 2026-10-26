@@ -15,6 +15,8 @@ import { MinionQueue } from '../src/core/minions/queue.ts';
 import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
 import { BudgetExhausted } from '../src/core/budget/budget-tracker.ts';
 import { configureGateway, resetGateway, __setChatTransportForTests } from '../src/core/ai/gateway.ts';
+import { factsExtractionPayload } from '../src/core/facts/extract.ts';
+import { digest, sha256 } from '../src/core/persistence/digest.ts';
 
 let engine: BrainEngine;
 let oauth: GBrainOAuthProvider;
@@ -60,6 +62,8 @@ afterEach(async () => {
 test('default off, current native read grant, input prefix and private visibility fail before snapshot/provider', async () => {
   const off = createExtractionProducer(engine, { approvals: [approval], provider: facts });
   await expect(off.start(bearer, request())).rejects.toMatchObject({ code: 'permission_denied' });
+  await expect(off.discover(bearer, {} as never)).rejects.toMatchObject({ code: 'permission_denied' });
+  await expect(service.renew('invalid-native-credential', {} as never)).rejects.toMatchObject({ code: 'permission_denied' });
   await expect(service.start('invalid-native-credential', request())).rejects.toMatchObject({ code: 'permission_denied' });
   await expect(service.start(bearer, { ...request(), slug: 'outside/page' })).rejects.toMatchObject({ code: 'permission_denied' });
   await expect(service.start(bearer, { ...request(), slug: 'input/private' })).rejects.toMatchObject({ code: 'permission_denied' });
@@ -229,10 +233,88 @@ test('native default parser/provider path freezes the shared request and actual 
   expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
 });
 
-test.each(['snapshot', 'plan', 'child'] as const)('missing or damaged %s latches integrity without provider rerun or publication', async what => {
+for (const retry of [false, true]) test.each(['budget_exhausted', 'deadline'] as const)(`native default retains %s taxonomy at ${retry ? 'JSON retry' : 'first chat'} catch`, async kind => {
+  let gatewayCalls = 0;
+  __setChatTransportForTests(async () => {
+    gatewayCalls++;
+    if (retry && gatewayCalls === 1) return { text: 'invalid', blocks: [], stopReason: 'end',
+      usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 }, model: 'test:answer', providerId: 'test' };
+    if (kind === 'budget_exhausted') throw new BudgetExhausted('PRIVATE_NATIVE_FAILURE_CANARY', { reason: 'cost', spent: 2, cap: 1 });
+    const failure = new Error('PRIVATE_NATIVE_FAILURE_CANARY'); failure.name = 'TimeoutError'; throw failure;
+  });
+  const native = createExtractionProducer(engine, { enabled: true, approvals: [approval] });
+  await native.start(bearer, request()); const lease = (await native.claim(bearer))!.lease!;
+  expect(await native.discover(bearer, lease)).toMatchObject({ state: 'failed', disposition: 'provider-failure', failureReason: kind });
+  const [artifact] = await engine.executeRaw<{ content: Uint8Array }>('SELECT content FROM minion_attachments WHERE filename=$1', [PLAN_FILE]);
+  expect(Buffer.from(artifact.content).toString()).not.toContain('PRIVATE_NATIVE_FAILURE_CANARY');
+  expect(gatewayCalls).toBe(retry ? 2 : 1);
+  expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
+});
+
+test.each([5, true, {}, [], { length: 1, 0: 0.25 }])('malformed embedding %j cannot become an empty vector in a durable plan', async embedding => {
+  const malformed = make(async snap => {
+    const outcome = await facts(snap);
+    if (!outcome.ok || outcome.completion !== 'provider') throw new Error('Expected synthetic facts');
+    return { ...outcome, facts: [{ ...outcome.facts[0], embedding }] } as never;
+  });
+  await malformed.start(bearer, request()); const lease = (await malformed.claim(bearer))!.lease!;
+  expect(await malformed.discover(bearer, lease)).toMatchObject({ state: 'failed', failureReason: 'malformed_output', reservations: [] });
+  expect(await engine.executeRaw('SELECT id FROM facts')).toHaveLength(0);
+});
+
+test.each(['native-to-injected', 'injected-to-native'] as const)('provider mode %s cannot be adopted by a new producer before freeze', async mode => {
+  const native = createExtractionProducer(engine, { enabled: true, approvals: [approval] });
+  const origin = mode === 'native-to-injected' ? native : service;
+  const replacement = mode === 'native-to-injected' ? service : native;
+  await origin.start(bearer, request()); const lease = (await replacement.claim(bearer))!.lease!;
+  expect(await replacement.discover(bearer, lease)).toMatchObject({ state: 'failed', failureReason: 'recipe_changed', reservations: [] });
+  expect(calls).toBe(0); expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
+});
+
+test('durable response metadata applies the same non-secret identity filter to an owner-injected provider', async () => {
+  const injected = make(async snap => {
+    const outcome = await facts(snap);
+    if (!outcome.ok || outcome.completion !== 'provider' || snap.providerRequest.disposition !== 'provider') throw new Error('Expected provider request');
+    return { ...outcome, responses: [{ model: 'https://private.example.test/model', responseModel: 'Bearer NOT_A_REAL_SECRET',
+      providerId: 'https://private.example.test/provider', stopReason: 'end', maxTokens: snap.providerRequest.maxTokens,
+      requestFingerprint: digest(factsExtractionPayload(snap.providerRequest)) }] };
+  });
+  await injected.start(bearer, request()); const lease = (await injected.claim(bearer))!.lease!;
+  expect(await injected.discover(bearer, lease)).toMatchObject({ state: 'waiting-children', factCount: 1 });
+  const [artifact] = await engine.executeRaw<{ content: Uint8Array }>('SELECT content FROM minion_attachments WHERE filename=$1', [PLAN_FILE]);
+  const encoded = Buffer.from(artifact.content).toString();
+  expect(encoded).not.toContain('private.example'); expect(encoded).not.toContain('NOT_A_REAL_SECRET');
+  expect(JSON.parse(encoded).outcome.responses[0]).toMatchObject({ model: null, responseModel: null, providerId: null });
+});
+
+test('large Unicode input reports encoded snapshot capacity explicitly and rolls back preparation without source loss', async () => {
+  const before = await engine.readPageSnapshot('input/visible', { sourceId: 'default' });
+  const content = '\u6e2c'.repeat(900000);
+  expect(content.charCodeAt(0)).toBe(0x6e2c); expect(Buffer.byteLength(content)).toBe(2700000);
+  await engine.putPage('input/visible', { ...before!.page, compiled_truth: content }, { sourceId: 'default', expectedRevision: before!.revision });
+  const original = await engine.readPageSnapshot('input/visible', { sourceId: 'default' });
+  const input = request();
+  await expect(service.start(bearer, input)).rejects.toMatchObject({ code: 'request_too_large' });
+  expect(await engine.executeRaw('SELECT id FROM minion_jobs')).toHaveLength(0);
+  expect(await engine.executeRaw('SELECT id FROM minion_attachments')).toHaveLength(0);
+  const retained = await engine.readPageSnapshot('input/visible', { sourceId: 'default' });
+  expect(retained?.revision).toBe(original?.revision); expect(sha256(retained!.page.compiled_truth)).toBe(sha256(content));
+  expect(await service.status(bearer, input.requestId)).toBeNull(); expect(calls).toBe(0);
+});
+
+test('current native null client scope after provider work refuses freeze with a typed permission error', async () => {
+  const changed = make(async snap => { await engine.executeRaw('UPDATE oauth_clients SET scope=NULL WHERE client_id=$1', [approval.clientId]); return facts(snap); });
+  await changed.start(bearer, request()); const lease = (await changed.claim(bearer))!.lease!;
+  await expect(changed.discover(bearer, lease)).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE filename=$1', [PLAN_FILE])).toHaveLength(0);
+  expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
+});
+
+test.each(['snapshot', 'plan', 'child', 'ordinal'] as const)('missing or damaged %s latches integrity without provider rerun or publication', async what => {
   const input = request(); const job = await service.start(bearer, input); const lease = (await service.claim(bearer))!.lease!;
   if (what !== 'snapshot') await service.discover(bearer, lease);
-  if (what === 'child') await engine.executeRaw("UPDATE minion_jobs SET submission_authority=jsonb_set(submission_authority,'{factDigest}','\"changed\"') WHERE queue=$1", [EXTRACTION_CHILD_QUEUE]);
+  if (what === 'child' || what === 'ordinal') await engine.executeRaw('UPDATE minion_jobs SET submission_authority=jsonb_set(submission_authority,$2::text[],$3::text::jsonb) WHERE queue=$1',
+    [EXTRACTION_CHILD_QUEUE, [what === 'child' ? 'factDigest' : 'ordinal'], JSON.stringify('changed')]);
   else await engine.executeRaw('DELETE FROM minion_attachments WHERE job_id=$1 AND filename=$2', [job.id, what === 'plan' ? PLAN_FILE : SNAPSHOT_FILE]);
   const priorCalls = calls;
   await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'extraction_integrity' });

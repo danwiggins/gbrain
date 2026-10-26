@@ -108,10 +108,10 @@ export function createExtractionProducer(engine: BrainEngine, options: {
   };
   const live = async (tx: BrainEngine, v: VerifiedService, readOnly = false) => {
     const incarnation = await lockService(tx, v, undefined, [], readOnly);
-    const [grant] = await tx.executeRaw<{ scope: string; allowed_operations: string[] | null }>(
+    const [grant] = await tx.executeRaw<{ scope: string | null; allowed_operations: string[] | null }>(
       'SELECT scope,allowed_operations FROM oauth_clients WHERE client_id=$1', [v.clientId]);
-    const [token] = await tx.executeRaw<{ scopes: string[] }>('SELECT scopes FROM oauth_tokens WHERE token_hash=$1', [v.tokenHash]);
-    if (!grant.scope.split(/\s+/).includes('read') || !token?.scopes.includes('read')
+    const [token] = await tx.executeRaw<{ scopes: string[] | null }>('SELECT scopes FROM oauth_tokens WHERE token_hash=$1', [v.tokenHash]);
+    if (!(grant.scope ?? '').split(/\s+/).includes('read') || !token?.scopes?.includes('read')
       || grant.allowed_operations !== null && !grant.allowed_operations.includes('get_page')) deny('The current service grant excludes the input read.');
     return incarnation;
   };
@@ -146,7 +146,7 @@ export function createExtractionProducer(engine: BrainEngine, options: {
     const plan = await readExtractionArtifact<ExtractionPlan>(tx, Number(row.id), PLAN_FILE, row.result.planDigest);
     if (plan.snapshotDigest !== row.submission_authority.snapshotDigest || digest(buildExtractionPlan(snap, plan.outcome)) !== digest(plan)) throw new ExtractionIntegrityError();
     const children = await tx.executeRaw<{ submission_authority: Record<string, unknown> }>(`SELECT submission_authority FROM minion_jobs
-      WHERE queue=$1 AND parent_job_id=$2 ORDER BY (submission_authority->>'ordinal')::integer`, [EXTRACTION_CHILD_QUEUE, row.id]);
+      WHERE queue=$1 AND parent_job_id=$2 ORDER BY id`, [EXTRACTION_CHILD_QUEUE, row.id]);
     if (children.length !== plan.reservations.length || children.some((c, i) => digest(c.submission_authority) !== digest({
       version: 1, kind: 'autopilot_extraction_child', clientId: row.submission_authority.clientId,
       sourceId: row.submission_authority.sourceId, sourceIncarnation: row.submission_authority.sourceIncarnation,
@@ -195,8 +195,10 @@ export function createExtractionProducer(engine: BrainEngine, options: {
       ['facts.extraction_max_tokens', String(snap.recipe.maxTokens)], ['facts.extraction_prompt_appendix', snap.recipe.promptAppendix],
       ['facts.extraction_junk_filter', String(snap.recipe.junkFilter)],
     ]);
-    // The fixed extractor receives a read membrane with only its named policy
-    // reads overridden by the retained recipe. Workers receive neither object.
+    // Deliberate config sandbox: only these three current extractor reads are
+    // visible; every other getConfig key is null, never mutable live config.
+    // The model is supplied explicitly. Any new policy key requires a retained
+    // recipe/protocol change and native parity test. Workers receive no engine.
     const policyRead = new Proxy(readEngine, { get(target, key) {
       return key === 'getConfig' ? async (name: string) => config.get(name) ?? null : Reflect.get(target, key);
     } });
@@ -308,8 +310,8 @@ export function createExtractionProducer(engine: BrainEngine, options: {
       });
     },
     async renew(bearer: string, lease: Lease) {
-      lease = originalLease(lease);
       const { v, a } = await authenticated(bearer, 'worker');
+      lease = originalLease(lease);
       return checked(v, a, lease.jobId, async (tx, row, snap) => {
         await currentLease(tx, row, lease); await planFor(tx, row, snap);
         await tx.executeRaw("UPDATE minion_jobs SET lock_until=clock_timestamp()+($2::integer * interval '1 millisecond'),updated_at=clock_timestamp() WHERE id=$1", [row.id, leaseMs]);
@@ -317,8 +319,8 @@ export function createExtractionProducer(engine: BrainEngine, options: {
       });
     },
     async discover(bearer: string, lease: Lease, signal?: AbortSignal) {
-      lease = originalLease(lease);
       const { v, a } = await authenticated(bearer, 'worker');
+      lease = originalLease(lease);
       const original = await checked(v, a, lease.jobId, async (tx, row, snap) => {
         const plan = await planFor(tx, row, snap);
         if (plan) return { done: view(row, plan), snap };
@@ -335,7 +337,8 @@ export function createExtractionProducer(engine: BrainEngine, options: {
       }
       let outcome: FrozenDiscoveryOutcome;
       try {
-        if (signal?.aborted) outcome = { ok: false, reason: 'aborted' };
+        if (original.snap.providerMode !== providerMode) outcome = { ok: false, reason: 'recipe_changed' };
+        else if (signal?.aborted) outcome = { ok: false, reason: 'aborted' };
         else outcome = freezeDiscoveryOutcome(await provider(structuredClone(original.snap), signal), original.snap);
       } catch (error) {
         outcome = { ok: false, reason: error instanceof BudgetExhausted ? 'budget_exhausted'

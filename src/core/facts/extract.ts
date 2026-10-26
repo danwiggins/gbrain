@@ -23,6 +23,7 @@
 
 import { chat, embedOne, isAvailable, getChatFallbackChain, getEmbeddingModel, getEmbeddingDimensions } from '../ai/gateway.ts';
 import { digest } from '../persistence/digest.ts';
+import { BudgetExhausted } from '../budget/budget-tracker.ts';
 import { classifyGlobalLlmError } from '../ai/errors.ts';
 import { stripReasoningBlocks } from '../llm-json.ts';
 import type { ChatResult } from '../ai/gateway.ts';
@@ -411,7 +412,7 @@ function requestFromTurn(input: ExtractInput, policy: FactsRequestPolicy, turn: 
 export function describeFactsExtractionRequest(input: ExtractInput, policy: FactsRequestPolicy): FactsRequestDescriptor {
   return requestFromTurn(input, policy, preparedTurn(input));
 }
-function nonSecretModel(value: string): string | null {
+export function nonSecretFactsIdentity(value: unknown): string | null {
   return typeof value === 'string' && /^[A-Za-z0-9_.:/-]{1,255}$/.test(value) && !value.includes('://') ? value : null;
 }
 export type FactsRoutingDescriptor = { configured: false } | {
@@ -419,8 +420,8 @@ export type FactsRoutingDescriptor = { configured: false } | {
 };
 /** Explicit non-secret identity fields only; never serialize gateway config/env/URLs. */
 export function factsExtractionRoutingDescriptor(): FactsRoutingDescriptor {
-  try { return { configured: true, chatFallbackChain: getChatFallbackChain().map(nonSecretModel),
-    embeddingModel: nonSecretModel(getEmbeddingModel()), embeddingDimensions: getEmbeddingDimensions() }; }
+  try { return { configured: true, chatFallbackChain: getChatFallbackChain().map(nonSecretFactsIdentity),
+    embeddingModel: nonSecretFactsIdentity(getEmbeddingModel()), embeddingDimensions: getEmbeddingDimensions() }; }
   catch { return { configured: false }; }
 }
 export interface FactsResponseMetadata {
@@ -451,7 +452,15 @@ export type ExtractFactsOutcome =
       /** The resolved extraction model the failure is about (when known). */
       model?: string;
       error?: unknown;
+      /** Additive diagnostics; legacy callers keep the original reason/error. */
+      failureKind?: 'budget_exhausted' | 'deadline';
     };
+
+function providerFailureOutcome(error: unknown, model: string): ExtractFactsOutcome {
+  const failureKind = error instanceof BudgetExhausted ? 'budget_exhausted' as const
+    : error instanceof Error && error.name === 'TimeoutError' ? 'deadline' as const : undefined;
+  return { ok: false, reason: 'provider_error', model, error, ...(failureKind ? { failureKind } : {}) };
+}
 
 /**
  * Bounded diagnostic breadcrumb for the message: the cause's CONSTRUCTOR name
@@ -556,8 +565,8 @@ export async function extractFactsFromTurnWithOutcome(
   const { cap } = request;
   const responses: FactsResponseMetadata[] = [];
   const recordResponse = (response: ChatResult, tokens: number, malformedRetry = false) => {
-    responses.push({ model: nonSecretModel(response.model), providerId: nonSecretModel(response.providerId),
-      responseModel: response.responseModel === undefined ? null : nonSecretModel(response.responseModel),
+    responses.push({ model: nonSecretFactsIdentity(response.model), providerId: nonSecretFactsIdentity(response.providerId),
+      responseModel: response.responseModel === undefined ? null : nonSecretFactsIdentity(response.responseModel),
       stopReason: response.stopReason, maxTokens: tokens,
       requestFingerprint: digest(factsExtractionPayload(request, tokens, malformedRetry)) });
   };
@@ -600,7 +609,7 @@ export async function extractFactsFromTurnWithOutcome(
     // Re-throw aborts. Strict callers receive a failure outcome; the historical
     // wrapper below converts that outcome to [] for best-effort call sites.
     if (isAbort(err)) throw err;
-    return { ok: false, reason: 'provider_error', model, error: err };
+    return providerFailureOutcome(err, model);
   }
 
   if (result.stopReason === 'refusal') return { ok: false, reason: 'refusal', model };
@@ -626,7 +635,7 @@ export async function extractFactsFromTurnWithOutcome(
       recordResponse(result, effectiveMaxTokens, true);
     } catch (err) {
       if (isAbort(err)) throw err;
-      return { ok: false, reason: 'provider_error', model, error: err };
+      return providerFailureOutcome(err, model);
     }
 
     if (result.stopReason === 'refusal') return { ok: false, reason: 'refusal', model };
