@@ -41,6 +41,8 @@ test('actual Python conditional writer, OAuth transport, TLS and native durable 
   };
   try {
     cli(['init', '--pglite', '--no-embedding', '--non-interactive']);
+    const activation = JSON.parse(cli(['sources', 'writer', 'activate', '--confirm-quiesced', '--json']));
+    expect(activation.enabled).toBe(true);
     for (const name of ['service-a', 'service-b']) {
       const output = cli(['auth', 'register-client', `qualification-${name}`,
         '--grant-types', 'client_credentials', '--scopes', 'read write',

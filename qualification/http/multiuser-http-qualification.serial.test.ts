@@ -89,6 +89,8 @@ test('native client_credentials HTTP contract, authorization, attribution and re
     const configured = JSON.parse(readFileSync(join(home, '.gbrain', 'config.json'), 'utf8'));
     expect(configured.engine).toBe(BACKEND === 'pglite' ? 'pglite' : 'postgres');
     if (BACKEND !== 'pglite') expect(configured.database_url).toBe(DATABASE);
+    const activation = JSON.parse(cli(['sources', 'writer', 'activate', '--confirm-quiesced', '--json']));
+    expect(activation.enabled).toBe(true);
     cli(['sources', 'add', 'neighboring']);
     for (const name of ['content-a', 'content-b', 'operator-fixture', 'service-fixture']) {
       const output = cli(['auth', 'register-client', `qualification-${name}`,
