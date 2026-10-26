@@ -22,11 +22,25 @@ let service: AutopilotControlService;
 let approval: ServiceApproval;
 let bearer: string;
 let incarnation: string;
+let setupOrdinal = 0;
 
 beforeEach(async () => {
+  // Diagnose cold native/WASM startup without warming it or extending a budget.
+  // Static phase labels and durations only; never print tokens or page input.
+  const first = ++setupOrdinal === 1;
+  const started = performance.now();
+  const phase = (label: string) => {
+    if (first) process.stderr.write(`AUTOPILOT_CONTROL_SETUP ${label} elapsed_ms=${Math.round(performance.now() - started)}\n`);
+  };
+  phase('create.before');
   engine = await createOperatorEngine({ engine: 'pglite' });
+  phase('create.after');
+  phase('connect.before');
   await engine.connect({ engine: 'pglite' });
+  phase('connect.after');
+  phase('schema.before');
   await engine.initSchema();
+  phase('schema.after');
   await engine.setConfig('sync.write_through', 'false');
   provider = new GBrainOAuthProvider({ sql: sqlQueryForEngine(engine),
     transaction: fn => engine.transaction(tx => fn(sqlQueryForEngine(tx))) });
@@ -38,6 +52,7 @@ beforeEach(async () => {
       { name: 'publish', requiresPublication: true, publicationOperations: ['put_page'] }] };
   service = createAutopilotControlService(engine, { enabled: true, approvals: [approval] });
   [ { incarnation } ] = await engine.executeRaw<{ incarnation: string }>('SELECT incarnation FROM sources WHERE id=$1', ['default']);
+  phase('ready');
 }, 60_000);
 afterEach(async () => {
   await disposePersistenceConsumer(engine);
