@@ -47,17 +47,19 @@ function singleReadStatement(sql: string): boolean {
     const dollar = sql.slice(i).match(/^\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$/)?.[0];
     if (dollar) { const end = sql.indexOf(dollar, i + dollar.length); if (end < 0) return false; i = end + dollar.length; tokens += ' value '; continue; }
     if (sql[i] === "'" || sql[i] === '"') {
+      const start = i;
       const quote = sql[i], escape = quote === "'" && /(?:^|[^A-Za-z_0-9])E$/i.test(sql.slice(0, i));
       let closed = false; i++;
       while (i < sql.length) {
         if (escape && sql[i] === '\\') { i += 2; continue; }
         if (sql[i] === quote) { if (sql[i + 1] === quote) { i += 2; continue; } i++; closed = true; break; } i++;
       }
-      if (!closed) return false; tokens += ' value '; continue;
+      if (!closed) return false; tokens += quote === '"' ? sql.slice(start, i) : ' value '; continue;
     }
     tokens += sql[i++];
   }
-  return /^\s*(SELECT|WITH)\b/i.test(tokens) && !/;\s*\S/.test(tokens);
+  return /^\s*(SELECT|WITH)\b/i.test(tokens) && !/;\s*\S/.test(tokens)
+    && !/\bset_config\b|\bU\s*&/i.test(tokens);
 }
 
 async function installGuard(engine: BrainEngine): Promise<void> {

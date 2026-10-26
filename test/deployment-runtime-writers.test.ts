@@ -69,6 +69,9 @@ test('unqualified ordinary methods, raw SQL, transaction clones and reserved han
     () => engine.executeRaw("UPDATE persistence_brain SET enabled=false"),
     () => engine.executeRaw("WITH changed AS (UPDATE persistence_brain SET enabled=false RETURNING *) SELECT * FROM changed"),
     () => engine.executeRaw('TRUNCATE persistence_requests'),
+    () => engine.executeRaw("SELECT set_config('standard_conforming_strings','off',true)"),
+    () => engine.executeRaw("SELECT pg_catalog.\"set_config\"('standard_conforming_strings','off',true)"),
+    () => engine.executeRaw("SELECT pg_catalog.U&\"\\0073et_config\"('standard_conforming_strings','off',true)"),
     () => sqlQueryForEngine(engine)`DELETE FROM persistence_requests`,
     () => engine.executeRaw("COMMIT; UPDATE pages SET compiled_truth='escaped'"),
     () => engine.executeRaw("SELECT 1; COMMIT; UPDATE pages SET compiled_truth='escaped'"),
@@ -86,6 +89,8 @@ test('unqualified ordinary methods, raw SQL, transaction clones and reserved han
   expect(Object.getPrototypeOf(engine)).toBeNull();
   expect((await engine.getPage('runtime/example', { sourceId: 'default' }))?.compiled_truth.trim()).toBe('second');
   expect(await engine.getPage('runtime/unqualified', { sourceId: 'default' })).toBeNull();
+  expect(await engine.executeRaw('SELECT count(*)::integer AS n FROM persistence_requests')).toEqual([{ n: 2 }]);
+  expect(await engine.executeRaw('SELECT count(*)::integer AS n FROM page_versions')).toEqual([{ n: 1 }]);
   }
 });
 
