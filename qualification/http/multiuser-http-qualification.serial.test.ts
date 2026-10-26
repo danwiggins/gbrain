@@ -209,9 +209,27 @@ test('native client_credentials HTTP contract, authorization, attribution and re
     const second = decoded(secondResult);
     expect(second.state).toBe('committed');
     expect(second.revision).not.toBe(first.revision);
-    const stale = await call(a, 'put_page', { ...update, content: 'Stale lost update', request_id: randomUUID() });
-    expect(stale.isError).toBe(true);
-    expect(decoded(stale).error).toBe('revision_conflict');
+    const staleInput = Object.freeze({ ...update, content: 'Stale lost update', request_id: randomUUID() });
+    const staleIntentBytes = JSON.stringify(staleInput);
+    const conflictPair = { expected_revision: first.revision, current_revision: second.revision };
+    const assertStaleConflict = (result: any) => {
+      expect(result.isError).toBe(true);
+      const body = decoded(result);
+      expect(body).toMatchObject({ error: 'revision_conflict', ...conflictPair,
+        write_request: { request_id: staleInput.request_id, state: 'conflict',
+          outcome: { revision_conflict: conflictPair } } });
+    };
+    assertStaleConflict(await call(a, 'put_page', staleInput));
+    for (const replay of [false, true]) {
+      // Retry only the frozen original body and UUID; never refresh its CAS.
+      if (replay) assertStaleConflict(await call(a, 'put_page', staleInput));
+      const statusResult = await call(a, 'get_write_request', { request_id: staleInput.request_id });
+      expect(statusResult.isError).not.toBe(true);
+      expect(decoded(statusResult)).toMatchObject({ request_id: staleInput.request_id, state: 'conflict',
+        operation: 'put_page', source_id: 'default', slug: staleInput.slug,
+        outcome: { revision_conflict: conflictPair } });
+    }
+    expect(JSON.stringify(staleInput)).toBe(staleIntentBytes);
     expect(decoded(await call(a, 'put_page', create)).revision).toBe(first.revision);
     const reused = await call(a, 'put_page', { ...create, content: 'Changed intent' });
     expect(reused.isError).toBe(true);
@@ -261,6 +279,11 @@ test('native client_credentials HTTP contract, authorization, attribution and re
       expect(rows.find(row => row.request_id === create.request_id && row.principal_id === clients[0].id)).toMatchObject({ principal_kind: 'oauth_client', principal_id: clients[0].id, state: 'committed', source_id: 'default', operation: 'put_page', slug: create.slug, revision: first.revision });
       expect(rows.find(row => row.request_id === update.request_id)).toMatchObject({ principal_kind: 'oauth_client', principal_id: clients[1].id, state: 'committed', source_id: 'default', operation: 'put_page', slug: create.slug, revision: second.revision });
       expect((await engine.getPage(create.slug, { sourceId: 'default' }))!.compiled_truth).toBe('Second shared body');
+      const storedConflicts = await engine.executeRaw<any>("SELECT state,outcome FROM persistence_requests WHERE principal_kind='oauth_client' AND principal_id=$1 AND request_id=$2::uuid", [clients[0].id, staleInput.request_id]);
+      expect(storedConflicts).toHaveLength(1);
+      expect(storedConflicts[0]).toMatchObject({ state: 'conflict', outcome: { revision_conflict: conflictPair } });
+      console.log('HTTP_DURABLE_CONFLICT_QUALIFICATION', JSON.stringify({ request_id: staleInput.request_id,
+        ...conflictPair, state: 'conflict', own_receipt_lookup: true, same_key_replay: true, backend: BACKEND, runtime }));
       await auditRetainedHttpLinks(engine, linkEvidence, clients[0].id, clients[1].id);
       console.log('HTTP_LINK_QUALIFICATION', JSON.stringify({ native_oauth: true, operator_seed_fixture_only: true, committed_link_receipts: linkEvidence.committed.length, refused_request_ids: linkEvidence.refused_request_ids.length, same_key_replay_after_update_and_removal: true, origin_owned_edge_preserved: true, backend: BACKEND, runtime, production_gates_passed: [] }));
       console.log('HTTP_QUALIFICATION', JSON.stringify({ admin_scope_operations_denied: adminOps.map(op => op.name).sort(), read_token_write_operations_denied: writeOps.map(op => op.name).sort(), local_only_operations_denied: localOnlyOps.map(op => op.name).sort(), backend: BACKEND, runtime, native_oauth: true, helper_injection: false, retained_receipts_after_revocation: rows.length, production_gates_passed: [] }));
