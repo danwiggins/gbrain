@@ -174,10 +174,20 @@ describe('durable mutation identity across OAuth refresh', () => {
     } finally { Client.prototype.close = close; }
   });
 
-  test('lost acknowledgment retains the generated UUID without claiming acceptance', async () => {
+  test('missing and malformed mutation IDs fail before OAuth or tool delivery without manufacturing an ID', async () => {
+    for (const request_id of [undefined, null, 'invalid']) {
+      const params = { fact: 'fixture', provenance: 'test', ...(request_id === undefined ? {} : { request_id }) };
+      await expect(callRemoteTool(makeConfig(), 'remember', params)).rejects.toMatchObject({ reason: 'tool_error',
+        detail: { code: 'invalid_params', submission_status: 'not_sent' } });
+      expect(params.request_id).toBe(request_id);
+    }
+    expect(tokenMintCount).toBe(0); expect(toolExecutions).toBe(0); expect(toolArguments).toHaveLength(0);
+  });
+
+  test('lost acknowledgment retains the supplied UUID without claiming acceptance', async () => {
     hangingStage = 'tools/call';
     hangAfterHeaders = true;
-    const params: Record<string, unknown> = { fact: 'fixture', provenance: 'test' };
+    const params: Record<string, unknown> = { fact: 'fixture', provenance: 'test', request_id: 'd7599b95-65c2-4d54-aa4e-cb5745af90cf' };
     let error: unknown;
     try { await callRemoteTool(makeConfig(), 'remember', params, { timeoutMs: 200 }); }
     catch (caught) { error = caught; }
@@ -188,9 +198,9 @@ describe('durable mutation identity across OAuth refresh', () => {
     expect((error as RemoteMcpError).detail).not.toHaveProperty('write_request');
   });
 
-  test('retains generated and explicit IDs through refresh and caller retries', async () => {
+  test('retains supplied IDs through refresh and caller retries', async () => {
     statusFor = (stage, attempt) => stage === 'tools/call' && attempt === 1 ? 401 : undefined;
-    const params: Record<string, unknown> = { slug: 'notes/refresh-fixture', content: 'fixture' };
+    const params: Record<string, unknown> = { slug: 'notes/refresh-fixture', content: 'fixture', request_id: 'd7599b95-65c2-4d54-aa4e-cb5745af90cf' };
     await callRemoteTool(makeConfig(), 'put_page', params);
     expect(params.request_id).toMatch(/^[0-9a-f-]{36}$/);
     await callRemoteTool(makeConfig(), 'put_page', params);

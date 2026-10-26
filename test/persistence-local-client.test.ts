@@ -45,8 +45,8 @@ describe('engine-free local persistence routing', () => {
     });
   });
 
-  test('local and delegated paths retain a client ID before any engine opens', async () => {
-    const params: Record<string, unknown> = { slug: 'test/page', content: 'body' };
+  test('local and delegated paths preserve an explicit caller ID before any engine opens', async () => {
+    const params: Record<string, unknown> = { slug: 'test/page', content: 'body', request_id: BRAIN };
     const dir = temp();
     const config = { engine: 'pglite' as const, database_path: join(dir, 'db') };
     const first = await maybeDelegateLocalOperation('put_page', params, config, { brain: 'host', cwd: dir });
@@ -55,6 +55,14 @@ describe('engine-free local persistence routing', () => {
     expect(originalId).toMatch(/^[a-f0-9-]{36}$/);
     await maybeDelegateLocalOperation('put_page', params, config, { brain: 'host', cwd: dir });
     expect(params.request_id).toBe(originalId);
+  });
+
+  test('missing or malformed mutation IDs refuse without allocating one or inspecting a brain', async () => {
+    for (const request_id of [undefined, null, 'invalid']) {
+      const params = { slug: 'test/page', content: 'body', ...(request_id === undefined ? {} : { request_id }) };
+      await expect(maybeDelegateLocalOperation('put_page', params, null)).rejects.toMatchObject({ code: 'invalid_params' });
+      expect(params.request_id).toBe(request_id);
+    }
   });
 
   test('owner source environment and dotfiles cannot redirect a client with no local signal', async () => {
