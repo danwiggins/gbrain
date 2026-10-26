@@ -1,5 +1,5 @@
 /**
- * Tags operation cluster â€” pure move from operations.ts (v0.46.x tranche 1).
+ * Tags operation cluster — pure move from operations.ts (v0.46.x tranche 1).
  * Op consts stay module-private; `tagsOperations` below lists them in
  * EXACTLY the order they appear in the canonical `operations` array in
  * ../operations.ts. Never import from '../operations.ts' here (cycle).
@@ -40,7 +40,7 @@ const add_tag: Operation = {
     request_id: WRITE_REQUEST_PARAM,
     ...TAG_MUTATION_PARAMS,
     slug: { type: 'string', required: true, description: "Slug of the page to tag, e.g. 'people/alice-example'." },
-    tag: { type: 'string', required: true, description: "Tag to add â€” a plain string like 'founder' or 'follow-up', not a slug." },
+    tag: { type: 'string', required: true, description: "Tag to add — a plain string like 'founder' or 'follow-up', not a slug." },
   },
   mutating: true,
   scope: 'write',
@@ -82,7 +82,7 @@ const get_tags: Operation = {
   handler: async (ctx, p) => {
     // #2200: route through sourceScopeOpts so a federated read grant
     // (ctx.auth.allowedSources) reaches the engine, not just scalar ctx.sourceId.
-    // Was `ctx.sourceId ? {sourceId} : {}` â€” a federated client got '{}' â†’
+    // Was `ctx.sourceId ? {sourceId} : {}` — a federated client got '{}' →
     // engine fell back to 'default' (functionality gap + cross-source leak).
     const sourceOpts = sourceScopeOpts(ctx);
     return ctx.engine.getTags(p.slug as string, sourceOpts);

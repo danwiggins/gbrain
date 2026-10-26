@@ -6,7 +6,7 @@
  * `gbrain query --source X` against a remote brain silently searched unscoped
  * (the server op ignores the unknown `source` key).
  *
- * applyThinClientSourceScope runs the engine-free tiers (flag â†’ env â†’ dotfile)
+ * applyThinClientSourceScope runs the engine-free tiers (flag → env → dotfile)
  * and maps the result onto the op's `source_id` wire param. These tests fail
  * without the fix (params.source_id stays undefined / params.source leaks).
  */
@@ -125,7 +125,7 @@ describe('applyThinClientSourceScope (#2098)', () => {
       expect('source_id' in op.params).toBe(true); // has the param, but it is a mode switch
       const params: Record<string, unknown> = { name: 'ingest' };
       applyThinClientSourceScope(op, params, '/');
-      expect(params.source_id).toBeUndefined(); // would flip host catalog â†’ brain-pack lookup
+      expect(params.source_id).toBeUndefined(); // would flip host catalog → brain-pack lookup
     });
   });
 

@@ -7,6 +7,8 @@ import { tmpdir } from 'node:os';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { PostgresEngine } from '../../src/core/postgres-engine.ts';
 import { intentDigest } from '../../src/core/persistence/journal.ts';
+import { operationsByName } from '../../src/core/operations.ts';
+import { normalizeOptionalParams } from '../../src/mcp/validate-params.ts';
 import { BASE, NativeFixture, backendConfig, fixtureEnv, runtime, type ContentClient } from '../schema/native-fixture.ts';
 
 const BOOTSTRAP = 'synthetic-schema-qualification-admin-only-0123456789abcdef';
@@ -126,9 +128,17 @@ test('actual OAuth tags bind source/revision, preserve original replay and rejec
         const row = rows.find(row => row.request_id === item.id)!;
         expect(row).toMatchObject({ principal_id: item.actor, source_id: item.source, operation: item.operation, state: item.state });
         const original = calls.find(call => call.params.request_id === item.id)!;
-        const callerIntent = { ...original.params }; delete callerIntent.request_id;
+        // The journal binds dispatch-normalized input. Raw original wire is
+        // retained separately above: e.g. add_link link_type:'' is an absent
+        // optional string, whereas supplied tag source/revision never vanish.
+        const callerIntent = { ...normalizeOptionalParams(operationsByName[item.operation], original.params) };
+        delete callerIntent.request_id;
         const slug = String(callerIntent.slug ?? callerIntent.from);
         expect(row.digest).toBe(intentDigest({ operation: item.operation, sourceId: item.source, slug, callerIntent }));
+        if (item.operation === 'add_tag' || item.operation === 'remove_tag') {
+          expect(row.intent.source_id).toBe(original.params.source_id);
+          expect(row.intent.expected_revision).toBe(original.params.expected_revision);
+        }
         if (item.revision) expect(row.outcome.revision).toBe(item.revision);
         if (item.state === 'conflict') {
           expect(row.intent.expected_revision).toBe(original.params.expected_revision);
