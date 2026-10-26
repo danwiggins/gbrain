@@ -1,0 +1,39 @@
+# Default-off autopilot control component
+
+This component restores a bounded queue/control API, not the production daemon.
+The owner supplies its private control connection and protected service approval;
+the constructor never unwraps an ordinary engine. Schedulers and workers receive
+only the frozen typed API. Real native OAuth verification is repeated on every
+request; source and current client grant are locked and checked during writes.
+
+The existing `minion_jobs` JSON authority and claim-generation columns hold the
+original task and its source incarnation. This adds no schema. It never changes
+legacy jobs or calls their application authority trusted. The private
+`autopilot-service-v1` queue uses a distinct authority kind; old generic workers
+must continue to refuse unknown authority rather than claim it. No existing
+daemon, public operation, factory policy or SQL guard is activated or relaxed.
+
+The first path supports schedule, idempotent original-key replay, claim, lease
+renewal, progress, authenticated completion/failure, and read-only status. A
+publication task freezes each child request UUID, operation, slug, source
+incarnation and native intent digest before that child is admitted. Earlier or
+already-reserved child identities cannot be recycled for a new task. Completion
+reads the owning principal's actual native journal rows and requires every
+declared original request committed with all fields equal. It accepts no caller
+receipt assertions. The minion result summarizes original child identities; it
+does not become a second canonical receipt ledger.
+
+Protected task policy decides which control-only tasks may legitimately have no
+publication effects. No extraction or publication adapter is stubbed as restored.
+The component is disabled unless its trusted owner explicitly enables it. Actual
+owner wiring, worker integration, cancellation/retry/backoff/dependencies,
+budgets/inbox/attachments, cycle leases/stamps, retention, and all required phase
+publishers still need their own complete implementations and native tests.
+
+Production restoration targets the actual `d22ed454` fork and configured behavior,
+not all registered candidate features. In particular, its default-on
+`realtime_absorb_recovery` phase is absent from this candidate and must be restored
+with the original failed-absorb durability semantics. Checkoutless behavior and
+durable backfill, budget retry and stale-checkpoint rules from the production
+fork remain mandatory phase contracts. Registration alone does not mean a task
+was enabled. This library cannot authorize production promotion.

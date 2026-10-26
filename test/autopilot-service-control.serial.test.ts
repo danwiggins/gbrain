@@ -1,0 +1,171 @@
+/** Real isolated PGLite/native OAuth; no production endpoint, providers or daemon activation. */
+import { afterEach, beforeEach, expect, test } from 'bun:test';
+import { randomUUID } from 'node:crypto';
+import { createEngine, createOperatorEngine } from '../src/core/engine-factory.ts';
+import type { BrainEngine } from '../src/core/engine.ts';
+import { GBrainOAuthProvider } from '../src/core/oauth-provider.ts';
+import { sqlQueryForEngine } from '../src/core/sql-query.ts';
+import { createAutopilotControlService } from '../src/core/autopilot-service/queue-control.ts';
+import type { AutopilotControlService, ServiceApproval, RequiredPublication } from '../src/core/autopilot-service/contracts.ts';
+import { submitPageMutation } from '../src/core/persistence/page-mutations.ts';
+import { intentDigest } from '../src/core/persistence/journal.ts';
+import type { AuthInfo, OperationContext } from '../src/core/ops/contract.ts';
+import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
+
+let engine: BrainEngine;
+let provider: GBrainOAuthProvider;
+let service: AutopilotControlService;
+let approval: ServiceApproval;
+let bearer: string;
+let incarnation: string;
+
+beforeEach(async () => {
+  engine = await createOperatorEngine({ engine: 'pglite' });
+  await engine.connect({ engine: 'pglite' });
+  await engine.initSchema();
+  await engine.setConfig('sync.write_through', 'false');
+  provider = new GBrainOAuthProvider({ sql: sqlQueryForEngine(engine),
+    transaction: fn => engine.transaction(tx => fn(sqlQueryForEngine(tx))) });
+  const client = await provider.registerClientManual('synthetic-autopilot-service', ['client_credentials'],
+    'read write', [], 'default', ['default'], 'client_secret_post');
+  bearer = (await provider.exchangeClientCredentials(client.clientId, client.clientSecret!, 'read write')).access_token;
+  approval = { clientId: client.clientId, sourceId: 'default', roles: ['scheduler', 'worker'],
+    tasks: [{ name: 'probe', requiresPublication: false, publicationOperations: [] },
+      { name: 'publish', requiresPublication: true, publicationOperations: ['put_page'] }] };
+  service = createAutopilotControlService(engine, { enabled: true, approvals: [approval] });
+  [ { incarnation } ] = await engine.executeRaw<{ incarnation: string }>('SELECT incarnation FROM sources WHERE id=$1', ['default']);
+});
+afterEach(async () => {
+  await disposePersistenceConsumer(engine);
+  await engine.disconnect();
+});
+
+const probe = (requestId = randomUUID()) => ({ requestId, task: 'probe', input: { original: 'synthetic' }, publications: [] });
+function publication(content = 'Original synthetic service publication') {
+  const requestId = randomUUID();
+  const callerIntent = { slug: 'service/page', content, source_id: 'default' };
+  const expected: RequiredPublication = { requestId, operation: 'put_page', slug: callerIntent.slug,
+    sourceIncarnation: incarnation, intentDigest: intentDigest({ operation: 'put_page', sourceId: 'default', slug: callerIntent.slug, callerIntent }) };
+  return { expected, params: { ...callerIntent, request_id: requestId } };
+}
+async function publish(params: Record<string, unknown>) {
+  const auth = await provider.verifyAccessToken(bearer) as unknown as AuthInfo;
+  const ctx: OperationContext = { engine, config: { engine: 'pglite', embedding_disabled: true }, auth,
+    sourceId: 'default', remote: true, dryRun: false, transport: 'oauth',
+    logger: { info() {}, warn() {}, error() {} } };
+  return submitPageMutation(ctx, { operation: 'put_page', params });
+}
+
+test('default off and invalid/unapproved credentials cannot schedule', async () => {
+  const off = createAutopilotControlService(engine, { approvals: [approval] });
+  await expect(off.schedule(bearer, probe())).rejects.toMatchObject({ code: 'permission_denied' });
+  await expect(service.schedule('not-a-native-token', probe())).rejects.toMatchObject({ code: 'permission_denied' });
+  const unapproved = createAutopilotControlService(engine, { enabled: true, approvals: [] });
+  await expect(unapproved.schedule(bearer, probe())).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(await engine.executeRaw('SELECT id FROM minion_jobs')).toHaveLength(0);
+});
+
+test('real schedule, original-key replay, lease, progress and completion survive service recreation', async () => {
+  const input = probe();
+  const first = await service.schedule(bearer, input);
+  expect((await service.schedule(bearer, input)).id).toBe(first.id);
+  await expect(service.schedule(bearer, { ...input, input: { original: 'changed' } })).rejects.toMatchObject({ code: 'idempotency_conflict' });
+  const recreated = createAutopilotControlService(engine, { enabled: true, approvals: [approval] });
+  const claimed = await recreated.claim(bearer);
+  expect(claimed?.id).toBe(first.id); expect(claimed?.lease?.generation).toBe('1');
+  const lease = claimed!.lease!;
+  expect((await recreated.renew(bearer, lease)).state).toBe('active');
+  await recreated.progress(bearer, lease, { step: 1 });
+  expect((await recreated.complete(bearer, lease)).state).toBe('completed');
+  expect((await recreated.complete(bearer, lease)).state).toBe('completed');
+  expect(await recreated.claim(bearer)).toBeNull();
+  const before = await engine.executeRaw('SELECT * FROM minion_jobs');
+  expect((await recreated.status(bearer, input.requestId))?.state).toBe('completed');
+  expect(await engine.executeRaw('SELECT * FROM minion_jobs')).toEqual(before);
+  expect(Object.keys(recreated).sort()).toEqual(['claim', 'complete', 'fail', 'progress', 'renew', 'schedule', 'status']);
+  expect((recreated as unknown as { executeRaw?: unknown }).executeRaw).toBeUndefined();
+});
+
+test('expired claim is fenced by generation and original task is reclaimed', async () => {
+  await service.schedule(bearer, probe());
+  const old = (await service.claim(bearer))!.lease!;
+  await engine.executeRaw("UPDATE minion_jobs SET lock_until=now()-interval '1 second' WHERE id=$1", [old.jobId]);
+  await expect(service.renew(bearer, old)).rejects.toMatchObject({ code: 'permission_denied' });
+  const next = (await service.claim(bearer))!.lease!;
+  expect(next.jobId).toBe(old.jobId); expect(next.generation).toBe('2'); expect(next.token).not.toBe(old.token);
+  for (const action of [() => service.complete(bearer, old), () => service.fail(bearer, old, 'handler_failed'),
+    () => service.progress(bearer, old, { stale: true })]) await expect(action()).rejects.toMatchObject({ code: 'permission_denied' });
+  expect((await service.fail(bearer, next, 'handler_failed')).state).toBe('failed');
+  expect((await service.fail(bearer, next, 'handler_failed')).state).toBe('failed');
+});
+
+test('publication task cannot complete until exact own original native receipt commits', async () => {
+  const p = publication();
+  await service.schedule(bearer, { requestId: randomUUID(), task: 'publish', input: { original: p.params }, publications: [p.expected] });
+  const lease = (await service.claim(bearer))!.lease!;
+  await expect(service.complete(bearer, lease)).rejects.toMatchObject({ code: 'permission_denied' });
+  const result = await publish(p.params);
+  expect(result.state).toBe('committed');
+  expect((await service.complete(bearer, lease)).state).toBe('completed');
+  expect((await engine.getPage('service/page', { sourceId: 'default' }))!.compiled_truth).toContain('Original synthetic service publication');
+});
+
+test('same UUID with wrong original payload digest cannot satisfy task completion', async () => {
+  const p = publication();
+  await service.schedule(bearer, { requestId: randomUUID(), task: 'publish', input: { original: p.params },
+    publications: [{ ...p.expected, intentDigest: '0'.repeat(64) }] });
+  const lease = (await service.claim(bearer))!.lease!;
+  expect((await publish(p.params)).state).toBe('committed');
+  await expect(service.complete(bearer, lease)).rejects.toMatchObject({ code: 'permission_denied' });
+});
+
+test('earlier native commit and another reserved child identity cannot be recycled for new tasks', async () => {
+  const p = publication();
+  expect((await publish(p.params)).state).toBe('committed');
+  const request = { requestId: randomUUID(), task: 'publish', input: {}, publications: [p.expected] };
+  await expect(service.schedule(bearer, request)).rejects.toMatchObject({ code: 'permission_denied' });
+  const fresh = publication('New task input');
+  const original = { ...request, requestId: randomUUID(), publications: [fresh.expected] };
+  const first = await service.schedule(bearer, original);
+  expect((await service.schedule(bearer, original)).id).toBe(first.id);
+  await expect(service.schedule(bearer, { ...original, requestId: randomUUID() })).rejects.toMatchObject({ code: 'permission_denied' });
+});
+
+test('protected role/task/source policy and current revocation are enforced', async () => {
+  const scheduler = createAutopilotControlService(engine, { enabled: true, approvals: [{ ...approval, roles: ['scheduler'] }] });
+  await expect(scheduler.claim(bearer)).rejects.toMatchObject({ code: 'permission_denied' });
+  await expect(service.schedule(bearer, { ...probe(), task: 'shell' })).rejects.toMatchObject({ code: 'permission_denied' });
+  const input = probe(); await service.schedule(bearer, input);
+  const lease = (await service.claim(bearer))!.lease!;
+  await provider.revokeClient(approval.clientId);
+  await expect(service.complete(bearer, lease)).rejects.toMatchObject({ code: 'permission_denied' });
+  await expect(service.schedule(bearer, probe())).rejects.toMatchObject({ code: 'permission_denied' });
+  expect((await engine.executeRaw<{ status: string }>('SELECT status FROM minion_jobs'))[0].status).toBe('active');
+});
+
+test('source rescope and publication prefix narrowing cannot complete accepted work', async () => {
+  const p = publication();
+  await service.schedule(bearer, { requestId: randomUUID(), task: 'publish', input: {}, publications: [p.expected] });
+  const lease = (await service.claim(bearer))!.lease!;
+  await provider.rescopeClient(approval.clientId, { boundSlugPrefixes: ['elsewhere/'] });
+  await expect(service.complete(bearer, lease)).rejects.toMatchObject({ code: 'permission_denied' });
+  await engine.executeRaw("INSERT INTO sources(id,name) VALUES('neighbor','neighbor')");
+  await provider.rescopeClient(approval.clientId, { sourceId: 'neighbor', federatedRead: ['neighbor'] });
+  await expect(service.claim(bearer)).rejects.toMatchObject({ code: 'permission_denied' });
+});
+
+test('publication roster and ordinary JSON are validated without silent input normalization', async () => {
+  for (const input of [{ ...probe(), task: 'publish' }, { ...probe(), input: { invalid: undefined } },
+    { ...probe(), input: { invalid: NaN } }, { ...probe(), input: new Date() },
+    { ...probe(), authority: 'application' }]) await expect(service.schedule(bearer, input)).rejects.toBeDefined();
+  expect(await engine.executeRaw('SELECT id FROM minion_jobs')).toHaveLength(0);
+});
+
+test('ordinary factory control SQL and canonical writes remain denied', async () => {
+  const ordinary = await createEngine({ engine: 'pglite' });
+  await ordinary.connect({ engine: 'pglite' });
+  try {
+    await expect(ordinary.executeRaw("INSERT INTO minion_jobs(name,submission_authority) VALUES('nope','{}')")).rejects.toBeDefined();
+    await expect(ordinary.putPage('nope', { type: 'note', title: 'Nope', compiled_truth: 'No bypass' }, { sourceId: 'default' })).rejects.toMatchObject({ code: 'permission_denied' });
+  } finally { await ordinary.disconnect(); }
+});
