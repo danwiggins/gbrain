@@ -3,13 +3,13 @@ import { computeManifestSha8, type SchemaPackManifest } from '../src/core/schema
 import { computeAliasClosureHash } from '../src/core/schema-pack/closure.ts';
 
 function manifest(unicode: boolean): SchemaPackManifest {
-  const names = unicode ? ['??', '?'] : ['concept-a', 'concept-b'];
+  const names = unicode ? ['\u6e2c\u8a66', '\u03bb'] : ['concept-a', 'concept-b'];
   return {
     api_version: 'gbrain-schema-pack-v1', name: 'hash-vector', version: '1.2.3',
-    description: unicode ? 'Unicode ? ?? ??' : 'ASCII vector', gbrain_min_version: '0.38.0',
+    description: unicode ? 'Unicode \u03bb \u6e2c\u8a66 \ud83e\uddec' : 'ASCII vector', gbrain_min_version: '0.38.0',
     extends: null, borrow_from: [],
     page_types: [
-      { name: names[0], primitive: 'concept', path_prefixes: [unicode ? '??/' : 'concepts/'],
+      { name: names[0], primitive: 'concept', path_prefixes: [unicode ? '\u8cc7\u6599/' : 'concepts/'],
         aliases: [names[1]], extractable: false, expert_routing: false },
       { name: names[1], primitive: 'concept', path_prefixes: [], aliases: [], extractable: false, expert_routing: false },
     ],
@@ -39,8 +39,8 @@ function reverseKeys(value: unknown): unknown {
 for (const vector of [
   { label: 'ASCII', unicode: false, manifestHash: 'b2e910cf', closureHash: '1c1bc97adee6a0ef',
     closureJSON: '{"concept-a":["concept-a","concept-b"],"concept-b":["concept-a","concept-b"]}' },
-  { label: 'Unicode', unicode: true, manifestHash: '8d9c2637', closureHash: 'e79078fde9302aa0',
-    closureJSON: '{"?":["?","??"],"??":["?","??"]}' },
+  { label: 'Unicode', unicode: true, manifestHash: 'b64e001b', closureHash: '8f3eb9a8ac2e7974',
+    closureJSON: '{"\u03bb":["\u03bb","\u6e2c\u8a66"],"\u6e2c\u8a66":["\u03bb","\u6e2c\u8a66"]}' },
 ]) {
   describe(`${vector.label} schema hash compatibility`, () => {
     test('manifest hash retains the Promise API, canonical UTF-8 bytes and first four digest bytes', async () => {
@@ -67,3 +67,12 @@ for (const vector of [
     });
   });
 }
+
+
+test('Unicode vector contains actual Greek, CJK and an astral code point at runtime', () => {
+  const input = manifest(true);
+  expect(input.page_types[0].name.codePointAt(0)).toBe(0x6e2c);
+  expect(input.page_types[1].name.codePointAt(0)).toBe(0x03bb);
+  expect(Array.from(input.description).at(-1)?.codePointAt(0)).toBe(0x1f9ec);
+  expect(Buffer.byteLength(input.description, 'utf8')).toBeGreaterThan(input.description.length);
+});
