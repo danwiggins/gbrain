@@ -1,0 +1,82 @@
+import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { randomUUID } from 'node:crypto';
+import { createEngine } from '../src/core/engine-factory.ts';
+import type { BrainEngine } from '../src/core/engine.ts';
+import { operationsByName } from '../src/core/operations.ts';
+import { persistenceEngine } from '../src/core/persistence/deployment-runtime.ts';
+import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
+import { assertUnmanagedCanonicalWriter } from '../src/core/persistence/maintenance.ts';
+import { performManagedSync } from '../src/core/persistence/sync-run.ts';
+
+let engine: BrainEngine;
+const ctx = () => ({ engine, sourceId: 'default', remote: false, dryRun: false,
+  config: { engine: 'pglite' as const }, logger: { info() {}, warn() {}, error() {} } });
+beforeAll(async () => {
+  engine = await createEngine({ engine: 'pglite' });
+  await engine.connect({ engine: 'pglite' }); await engine.initSchema();
+}, 120_000);
+afterAll(async () => { if (engine) { await disposePersistenceConsumer(engine); await engine.disconnect(); } });
+const qualified = (slug: string, content: string, expected_revision?: string) => operationsByName.put_page!.handler(ctx(), {
+  slug, content: `---\ntitle: Runtime example\ntype: note\n---\n${content}`, request_id: randomUUID(),
+  ...(expected_revision ? { expected_revision } : {}),
+});
+
+test('actual factory permits attributed create and caller-revision replacement with activation false', async () => {
+  expect((await engine.executeRaw<{ enabled: boolean }>('SELECT enabled FROM persistence_brain'))[0].enabled).toBe(false);
+  const first = await qualified('runtime/example', 'first') as Record<string, unknown>;
+  expect(first.state).toBe('committed');
+  const next = await qualified('runtime/example', 'second', String(first.revision)) as Record<string, unknown>;
+  expect(next.state).toBe('committed');
+  expect((await engine.getPage('runtime/example', { sourceId: 'default' }))?.compiled_truth.trim()).toBe('second');
+  const rows = await engine.executeRaw<{ principal_kind: string; state: string }>(
+    "SELECT principal_kind,state FROM persistence_requests WHERE slug='runtime/example'");
+  expect(rows).toHaveLength(2); expect(rows.every(row => row.principal_kind === 'local_cli' && row.state === 'committed')).toBe(true);
+});
+
+test('unqualified ordinary methods, raw SQL, transaction clones and reserved handles cannot mutate or self-grant', async () => {
+  for (const attempt of [
+    () => engine.putPage('runtime/unqualified', { title: 'Unsafe', type: 'note', compiled_truth: 'no' }),
+    () => engine.putRawData('runtime/example', 'unqualified', {}),
+    () => engine.createVersion('runtime/example'),
+    () => engine.runMigration(99999, 'DROP TABLE pages'),
+    () => engine.executeRaw("UPDATE persistence_brain SET enabled=false"),
+    () => engine.executeRaw("SELECT set_config('gbrain.write_sources','[\"default\"]',false)"),
+    () => engine.executeRaw('TRUNCATE persistence_requests'),
+    () => engine.executeRaw('ALTER TABLE pages DISABLE TRIGGER ALL'),
+    () => engine.transaction(tx => tx.putPage('runtime/clone', { title: 'Unsafe', type: 'note', compiled_truth: 'no' })),
+    () => engine.transactionDirect(tx => tx.executeRaw("UPDATE pages SET compiled_truth='no'")),
+    () => engine.withReservedConnection(conn => conn.executeRaw("DELETE FROM persistence_requests")),
+  ]) {
+    // A read-only local set_config cannot persist beyond its transaction, even if
+    // the database permits this harmless SELECT; exercise the subsequent write.
+    try { await attempt(); } catch { continue; }
+    expect(await engine.executeRaw("SELECT current_setting('gbrain.write_sources',true) AS capability")).toEqual([{ capability: null }]);
+  }
+  expect((engine as unknown as { sql?: unknown }).sql).toBeUndefined();
+  expect((engine as unknown as { db?: unknown }).db).toBeUndefined();
+  expect((await engine.getPage('runtime/example', { sourceId: 'default' }))?.compiled_truth.trim()).toBe('second');
+  expect(await engine.getPage('runtime/unqualified', { sourceId: 'default' })).toBeNull();
+});
+
+test('runtime policy cannot be relaxed by config and SQL triggers protect trusted-engine accidents independent of enabled', async () => {
+  await engine.setConfig('persistence.enabled', 'false'); await engine.setConfig('deployment.mutations', 'unrestricted');
+  await expect(assertUnmanagedCanonicalWriter(engine, 'ordinary background import')).rejects.toMatchObject({ code: 'writer_coordinator_required' });
+  await expect(engine.putPage('runtime/config-bypass', { title: 'No', type: 'note', compiled_truth: 'no' })).rejects.toMatchObject({ code: 'writer_coordinator_required' });
+  const operator = persistenceEngine(engine);
+  for (const sql of [
+    "UPDATE pages SET compiled_truth='unsafe' WHERE slug='runtime/example'",
+    "INSERT INTO raw_data(page_id,source,data) SELECT id,'unsafe','{}'::jsonb FROM pages LIMIT 1",
+    "INSERT INTO page_versions(page_id,compiled_truth) SELECT id,'unsafe' FROM pages LIMIT 1",
+    "INSERT INTO links(from_page_id,to_page_id) SELECT id,id FROM pages LIMIT 1",
+  ]) await expect(operator.executeRaw(sql)).rejects.toThrow('writer_coordinator_required');
+});
+
+test('all registry callers deny unsupported semantic writers before provider or job work', async () => {
+  for (const name of ['extract_entities','extract_facts','ontology_propose','log_ingest','add_link','remove_link',
+    'loops_close','loops_mute','loops_unmute','submit_job','submit_agent','file_upload','put_raw_data']) {
+    const op = operationsByName[name]; expect(op, name).toBeDefined();
+    await expect(op!.handler(ctx(), {})).rejects.toMatchObject({ code: 'permission_denied' });
+  }
+  await expect(performManagedSync(engine, {} as never)).rejects.toBeDefined();
+  expect(await engine.executeRaw("SELECT count(*)::integer AS n FROM persistence_requests WHERE state='queued'")).toEqual([{ n: 0 }]);
+});
