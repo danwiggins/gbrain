@@ -142,6 +142,30 @@ describe('CLI-only persistence delegation before engine connection', () => {
     });
   });
 
+  test('actual CLI capture, forget and take mutations require a retained ID before contacting the owner', async () => {
+    await withOwner(async (dir, calls) => {
+      const file = join(dir, 'retained-input.md');
+      const body = 'Original retained caller intent'; writeFileSync(file, body);
+      for (const args of [
+        ['capture', '--file', file, '--json'],
+        ['forget', '42', '--json'],
+        ['takes', 'update', 'test/page', '--row', '1', '--weight', '0.8', '--json'],
+      ]) {
+        const child = Bun.spawn([process.execPath, join(import.meta.dir, '../src/cli.ts'), ...args], {
+          cwd: dir, env: { ...process.env, GBRAIN_NO_BANNER: '1', GBRAIN_BACKUP_CHECK: '0' }, stdout: 'pipe', stderr: 'pipe',
+        });
+        const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+        expect({ code, stderr }).toMatchObject({ code: 1 });
+        const refusal = JSON.parse(stdout);
+        expect(refusal).toMatchObject({ error: 'invalid_params' });
+        expect(refusal.message).toContain('caller-supplied UUID');
+        expect(refusal.suggestion).toContain('Persist the UUID and original intent');
+        expect(refusal).not.toHaveProperty('request_id');
+      }
+      expect(calls).toHaveLength(0); expect(readFileSync(file, 'utf8')).toBe(body);
+    });
+  });
+
   test('actual CLI take mutations preserve source, resolver, local directory, and replay IDs before opening PGLite', async () => {
     await withOwner(async (dir, calls) => {
       const invocations = [

@@ -25,7 +25,7 @@ import { StreamableHTTPClientTransport, StreamableHTTPError } from '@modelcontex
 import { anySignal } from './abort-check.ts';
 import type { GBrainConfig } from './config.ts';
 import { discoverOAuth, mintClientCredentialsToken } from './remote-mcp-probe.ts';
-import { isWriteErrorCode, isWriteReceipt, isWriteRequestId, publicWriteReceipt, type WriteErrorCode, type WriteReceipt } from './persistence/types.ts';
+import { isWriteErrorCode, isWriteReceipt, publicWriteReceipt, type WriteErrorCode, type WriteReceipt } from './persistence/types.ts';
 
 interface CachedToken {
   access_token: string;
