@@ -48,7 +48,8 @@ export function deploymentRuntime(engine: BrainEngine): BrainEngine {
   const clones = new WeakMap<BrainEngine, BrainEngine>();
   function wrap(target: BrainEngine): BrainEngine {
     const prior = clones.get(target); if (prior) return prior;
-    const proxy = new Proxy(target, { get(actual, key) {
+    const proxy = new Proxy(Object.create(null) as BrainEngine, { get(_facade, key) {
+      const actual = target;
       if (key === 'kind') return actual.kind;
       if (key === 'connect') return async (...args: Parameters<BrainEngine['connect']>) => {
         await actual.connect(...args);
@@ -60,6 +61,8 @@ export function deploymentRuntime(engine: BrainEngine): BrainEngine {
         await actual.reconnect(...args); await installGuard(actual);
       };
       if (key === 'executeRaw' || key === 'executeRawDirect') return async (sql: string, params?: unknown[], opts?: { signal?: AbortSignal }) => {
+        if (!/^\s*(SELECT|WITH)\b/i.test(sql) || /;\s*\S/.test(sql)
+          || /\b(COMMIT|ROLLBACK|ABORT|END|BEGIN|START|SET|RESET|PREPARE|EXECUTE|CALL|DO|COPY|LOAD|DISCARD)\b|set_config/i.test(sql)) throw denied();
         if (opts?.signal?.aborted) throw new DOMException('aborted', 'AbortError');
         // No SQL parser heuristics: PostgreSQL/PGLite enforce the actual statement.
         // The first read fixes READ ONLY before any caller-controlled SQL runs.
@@ -73,14 +76,14 @@ export function deploymentRuntime(engine: BrainEngine): BrainEngine {
         actual[key](tx => fn(wrap(tx)));
       if (key === 'withReservedConnection') return async <T>(fn: (connection: { executeRaw: BrainEngine['executeRaw'] }) => Promise<T>) =>
         fn({ executeRaw: proxy.executeRaw.bind(proxy) });
-      if (typeof key === 'string' && (DEPLOYMENT_READ_METHODS.has(key) || ['registerBeforeDisconnect','setConfig','unsetConfig'].includes(key))) {
+      if (typeof key === 'string' && (DEPLOYMENT_READ_METHODS.has(key) || ['registerBeforeDisconnect'].includes(key))) {
         const value = Reflect.get(actual, key, actual);
         if (typeof value === 'function') return value.bind(actual);
       }
       // Includes private DB/pool fields and every unreviewed primitive writer.
       if (typeof Reflect.get(actual, key, actual) === 'function') return async () => { throw denied(); };
       return undefined;
-    }});
+    }, set() { return false; }, defineProperty() { return false; }, getPrototypeOf() { return null; }});
     clones.set(target, proxy); runtimeEngines.set(proxy, target); return proxy;
   }
   return wrap(engine);

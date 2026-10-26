@@ -42,24 +42,27 @@ test('unqualified ordinary methods, raw SQL, transaction clones and reserved han
     () => engine.executeRaw("UPDATE persistence_brain SET enabled=false"),
     () => engine.executeRaw("SELECT set_config('gbrain.write_sources','[\"default\"]',false)"),
     () => engine.executeRaw('TRUNCATE persistence_requests'),
+    () => engine.executeRaw("COMMIT; UPDATE pages SET compiled_truth='escaped'"),
+    () => engine.executeRaw("SELECT 1; COMMIT; UPDATE pages SET compiled_truth='escaped'"),
     () => engine.executeRaw('ALTER TABLE pages DISABLE TRIGGER ALL'),
     () => engine.transaction(tx => tx.putPage('runtime/clone', { title: 'Unsafe', type: 'note', compiled_truth: 'no' })),
     () => engine.transactionDirect(tx => tx.executeRaw("UPDATE pages SET compiled_truth='no'")),
     () => engine.withReservedConnection(conn => conn.executeRaw("DELETE FROM persistence_requests")),
   ]) {
-    // A read-only local set_config cannot persist beyond its transaction, even if
-    // the database permits this harmless SELECT; exercise the subsequent write.
-    try { await attempt(); } catch { continue; }
-    expect(await engine.executeRaw("SELECT current_setting('gbrain.write_sources',true) AS capability")).toEqual([{ capability: null }]);
+    await expect(attempt()).rejects.toBeDefined();
   }
   expect((engine as unknown as { sql?: unknown }).sql).toBeUndefined();
   expect((engine as unknown as { db?: unknown }).db).toBeUndefined();
+  expect(Object.getOwnPropertyDescriptor(engine, '_db')).toBeUndefined();
+  expect(Object.getOwnPropertyDescriptor(engine, '_sql')).toBeUndefined();
+  expect(Object.getPrototypeOf(engine)).toBeNull();
   expect((await engine.getPage('runtime/example', { sourceId: 'default' }))?.compiled_truth.trim()).toBe('second');
   expect(await engine.getPage('runtime/unqualified', { sourceId: 'default' })).toBeNull();
 });
 
 test('runtime policy cannot be relaxed by config and SQL triggers protect trusted-engine accidents independent of enabled', async () => {
-  await engine.setConfig('persistence.enabled', 'false'); await engine.setConfig('deployment.mutations', 'unrestricted');
+  await expect(engine.setConfig('persistence.enabled', 'false')).rejects.toMatchObject({ code: 'writer_coordinator_required' });
+  await expect(engine.unsetConfig('version')).rejects.toMatchObject({ code: 'writer_coordinator_required' });
   await expect(assertUnmanagedCanonicalWriter(engine, 'ordinary background import')).rejects.toMatchObject({ code: 'writer_coordinator_required' });
   await expect(engine.putPage('runtime/config-bypass', { title: 'No', type: 'note', compiled_truth: 'no' })).rejects.toMatchObject({ code: 'writer_coordinator_required' });
   const operator = persistenceEngine(engine);
