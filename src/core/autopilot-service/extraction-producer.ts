@@ -378,7 +378,9 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
       }
       const candidate = await engine.executeRaw<{ id: number }>(`SELECT id FROM minion_jobs WHERE queue=$1
         AND submission_authority->>'clientId'=$2 AND submission_authority->>'sourceId'=$3
-        AND (status='waiting' OR status='active' AND lock_until<=clock_timestamp()) ORDER BY id LIMIT 1`, [EXTRACTION_QUEUE, v.clientId, v.sourceId]);
+        AND COALESCE(submission_authority->>'discoveryVersion','1')=$4
+        AND (status='waiting' OR status='active' AND lock_until<=clock_timestamp()) ORDER BY id LIMIT 1`,
+        [EXTRACTION_QUEUE, v.clientId, v.sourceId, String(discoveryVersion)]);
       if (!candidate.length) return null;
       return checked(v, a, candidate[0].id, async (tx, row, snap) => {
         await planFor(tx, row, snap);

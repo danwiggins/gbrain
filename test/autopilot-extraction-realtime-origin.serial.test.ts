@@ -213,13 +213,32 @@ test('generic v1 byte/child identities stay original and cannot be adopted as re
   expect(await artifact(started.id, SNAPSHOT_FILE)).toEqual(snap);
 });
 
-test('fresh v2 start validates but does not adopt same-page generic v1 history', async () => {
+test.each([
+  { v1First: true, expired: false }, { v1First: false, expired: false },
+  { v1First: true, expired: true }, { v1First: false, expired: true },
+])('v1/v2 claim coexistence preserves both protocols %j', async ({ v1First, expired }) => {
   const generic = createExtractionProducer(engine, { enabled: true, approvals: [approval], provider: empty });
-  const old = await generic.start(bearer, input()); const bytes = await artifact(old.id, SNAPSHOT_FILE);
-  await nativeFailure(); requestId = randomUUID();
-  const started = await make(empty).start(bearer, input());
+  const service = make(empty); const genericInput = { ...input(), requestId: randomUUID() }; await nativeFailure();
+  let old; let started;
+  if (v1First) { old = await generic.start(bearer, genericInput); started = await service.start(bearer, input()); }
+  else { started = await service.start(bearer, input()); old = await generic.start(bearer, genericInput); }
+  const bytes = await artifact(old.id, SNAPSHOT_FILE);
   expect(started.id).not.toBe(old.id); expect((await artifact(started.id, SNAPSHOT_FILE)).version).toBe(2);
   expect(await artifact(old.id, SNAPSHOT_FILE)).toEqual(bytes); expect(calls).toBe(0);
+  const first = v1First ? generic : service;
+  const stale = expired ? (await first.claim(bearer))!.lease! : undefined;
+  if (stale) await engine.executeRaw("UPDATE minion_jobs SET lock_until=clock_timestamp()-interval '1 second' WHERE id=$1", [stale.jobId]);
+  // Opposite-protocol claim goes first, so the older foreign row is waiting or
+  // expired. Filtering after selecting LIMIT1 would deny and strand this job.
+  const secondClaim = await (v1First ? service : generic).claim(bearer);
+  const firstClaim = await first.claim(bearer);
+  const v1Lease = (v1First ? firstClaim : secondClaim)!.lease!;
+  const v2Lease = (v1First ? secondClaim : firstClaim)!.lease!;
+  expect(v1Lease.jobId).toBe(old.id); expect(v2Lease.jobId).toBe(started.id);
+  if (stale) await expect(first.discover(bearer, stale)).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(await service.discover(bearer, v2Lease)).toMatchObject({ id: started.id, state: 'completed', disposition: 'provider-empty' });
+  expect(await generic.discover(bearer, v1Lease)).toMatchObject({ id: old.id, state: 'completed', disposition: 'provider-empty' });
+  expect(await artifact(old.id, SNAPSHOT_FILE)).toEqual(bytes); expect(calls).toBe(2);
 });
 
 test('ownership candidate capacity refuses before provider without truncating old owners', async () => {
@@ -323,7 +342,12 @@ test.each(['damaged-history', 'duplicate-owner', 'capacity'] as const)('post-pro
   const service = make(async snap => {
     const outcome = await one(snap);
     if (mode === 'damaged-history') await engine.executeRaw('DELETE FROM minion_attachments WHERE job_id=$1 AND filename=$2', [historyId!, SNAPSHOT_FILE]);
-    else for (let i = 0; i < (mode === 'capacity' ? 64 : 1); i++) await historicalCopy(startedId);
+    else if (mode === 'capacity') {
+      // A genuinely approved generic producer can grow the shared candidate set
+      // after v2 admission. This documents the gated point-in-time reservation.
+      const generic = createExtractionProducer(engine, { enabled: true, approvals: [approval], provider: empty });
+      for (let i = 0; i < 64; i++) await generic.start(bearer, { ...input(), requestId: randomUUID() });
+    } else await historicalCopy(startedId);
     return outcome;
   });
   const started = await service.start(bearer, input()); startedId = started.id;
@@ -387,11 +411,28 @@ test('preexisting duplicate experimental owners remain blocked and original snap
   await nativeFailure(); const service = make(one); const started = await service.start(bearer, input());
   const duplicate = await historicalCopy(started.id); const original = await artifact(started.id, SNAPSHOT_FILE);
   const other = await artifact(duplicate, SNAPSHOT_FILE); const lease = (await service.claim(bearer))!.lease!;
+  await expect(service.start(bearer, { ...input(), requestId: randomUUID() })).rejects.toMatchObject({ code: 'recovery_origin_integrity' });
   await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'recovery_origin_integrity' });
   expect(await artifact(started.id, SNAPSHOT_FILE)).toEqual(original); expect(await artifact(duplicate, SNAPSHOT_FILE)).toEqual(other);
   expect(calls).toBe(0);
   expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=$2', [started.id, QUARANTINE_FILE])).toHaveLength(0);
   expect((await service.status(bearer, requestId))!.state).toBe('active');
+});
+
+test('owner sorted beyond the returned candidate limit is refused rather than treated as absent', async () => {
+  await nativeFailure(); const service = make(one); const original = await service.start(bearer, input());
+  const generic = createExtractionProducer(engine, { enabled: true, approvals: [approval], provider: empty });
+  const history = await generic.start(bearer, { ...input(), requestId: randomUUID() });
+  await generic.discover(bearer, (await generic.claim(bearer))!.lease!);
+  for (let i = 1; i < 65; i++) await historicalCopy(history.id, { completed: true });
+  const lastOwner = await historicalCopy(original.id);
+  await engine.executeRaw('DELETE FROM minion_jobs WHERE id=$1', [original.id]);
+  const [row] = await engine.executeRaw<{ data: { requestId: string } }>('SELECT data FROM minion_jobs WHERE id=$1', [lastOwner]);
+  requestId = row.data.requestId; calls = 0;
+  const lease = (await service.claim(bearer))!.lease!; expect(lease.jobId).toBe(lastOwner);
+  await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'recovery_origin_capacity' });
+  expect((await service.status(bearer, requestId))!.state).toBe('active'); expect(calls).toBe(0);
+  expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=$2', [lastOwner, QUARANTINE_FILE])).toHaveLength(0);
 });
 
 test('malformed native origin metadata refuses before task admission with bounded origin classification', async () => {

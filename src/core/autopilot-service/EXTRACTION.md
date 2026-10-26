@@ -197,7 +197,13 @@ of ignoring an owner. Metadata-only actual BYTEA length checks precede content
 reads; the content SELECT independently caps actual bytes, not trusted size
 metadata. New admission reserves one row and the exact canonical encoded snapshot
 bytes for the owner it will insert; an existing owner is counted once from its
-retained row. No candidate predicate is narrowed to hide legacy rows. Before a
+retained row. This is a point-in-time admission check, not durable capacity
+reserved against independent later admissions. Generic v1 starts deliberately
+retain their original behavior and do not pay the v2 ownership budget: their
+later same-page growth can park an admitted v2 owner, or trigger its private
+quarantine if growth happens after provider work. This coupling is an unresolved
+production coexistence/scale gate, not waived by this documentation. No candidate
+predicate is narrowed to hide legacy rows. Before a
 provider call, excess history yields recovery_origin_capacity and unverifiable
 foreign ownership yields recovery_origin_integrity without latching an intact
 current job. These bounds prevent unbounded work under client/page/event locks.
@@ -206,6 +212,14 @@ parked. A bounded exact-event trusted index plus legacy reconciliation is a
 required production-scale gate, not permission to silently park them forever.
 LIMIT bounds returned validation work, not necessarily the underlying database
 scan or index cost; that also remains unqualified at production scale.
+Both recovery_origin_capacity and recovery_origin_integrity require explicit
+operator reconciliation and bounded caller backoff. Repeated lease expiry and
+claim must not become a hot retry loop over unchanged blocked history; the real
+worker's durable parking/fairness/disposition remains an activation requirement.
+Claim selection is protocol-specific, so a legitimate waiting/expired generic v1
+job cannot head-block v2 or vice versa. Current authority is still rechecked on
+the selected locked job; arbitrary damaged or revoked jobs are not skipped as
+though authorized.
 
 If a native marker disappears/changes, or a verified foreign ownership lineage
 becomes unverifiable/duplicate/over-capacity after provider computation, still-valid
@@ -224,6 +238,9 @@ not an accepted receipt or recoverability guarantee. Revocation/expiry/source/
 lease loss and database failures never use this path as an authorization bypass.
 Damage to this job's own retained snapshot is not classified as foreign ownership
 and does not authorize a quarantine write through this path.
+An origin/ownership integrity fault takes status precedence if source CAS also
+changed after a paid provider attempt. Quarantine preserves that attempt's outcome,
+not a publishable plan or permission to refresh the original source revision.
 No in-tree ordinary ingest-log pruner was established by the source review;
 future event retention must preserve or explicitly handle this lineage.
 
