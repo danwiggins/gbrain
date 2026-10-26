@@ -9,6 +9,10 @@ The individual live access-token row is then locked in that same transaction.
 That check is the write's authorization point: prior token revocation is seen,
 and later deletion waits until the admitted control transaction completes.
 Expiry is evaluated using the database clock at that authorization point.
+Lease expiry and renewal also use the live database clock after any lock wait,
+not the transaction's earlier start timestamp. Exact terminal retries return
+their original outcome; changing completion to failure, failure to completion,
+or a retained failure category is an explicit intent conflict.
 Status instead uses one enforced read-only snapshot to revalidate source
 incarnation/archive, grant and individual token before exposing retained input.
 

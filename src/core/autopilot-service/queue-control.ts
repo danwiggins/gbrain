@@ -105,7 +105,7 @@ export function createAutopilotControlService(engine: BrainEngine, options: {
   const leased = async (tx: BrainEngine, v: VerifiedService, lease: Lease) => {
     const row = await retained(tx, v, lease.jobId);
     if (row.status !== 'active' || row.lock_token !== lease.token || String(row.claim_generation) !== lease.generation) deny('The service lease is no longer current.');
-    const [live] = await tx.executeRaw<{ live: boolean }>('SELECT lock_until>now() AS live FROM minion_jobs WHERE id=$1', [row.id]);
+    const [live] = await tx.executeRaw<{ live: boolean }>('SELECT lock_until>clock_timestamp() AS live FROM minion_jobs WHERE id=$1', [row.id]);
     if (!live?.live) deny('The service lease expired.');
     return row;
   };
@@ -115,7 +115,11 @@ export function createAutopilotControlService(engine: BrainEngine, options: {
       await tx.executeRaw("SELECT set_config('synchronous_commit','on',true)");
       const previous = await retained(tx, v, lease.jobId);
       const claimDigest = digest(lease);
-      if (['completed', 'failed'].includes(previous.status) && previous.result?.claimDigest === claimDigest) return view(previous);
+      if (['completed', 'failed'].includes(previous.status) && previous.result?.claimDigest === claimDigest) {
+        if (previous.status === 'completed' && failure === undefined
+          || previous.status === 'failed' && failure === previous.result.failure) return view(previous);
+        throw new OperationError('idempotency_conflict', 'This terminal task cannot be rebound to a different completion or failure.');
+      }
       const row = await leased(tx, v, lease);
       const a = row.submission_authority;
       if (!failure) {
@@ -186,14 +190,14 @@ export function createAutopilotControlService(engine: BrainEngine, options: {
       return engine.transaction(async tx => {
         await lockService(tx, v);
         const [candidate] = await tx.executeRaw<Row>(`SELECT * FROM minion_jobs WHERE queue=$1
-          AND submission_authority->>'clientId'=$2 AND (status='waiting' OR status='active' AND lock_until<=now())
+          AND submission_authority->>'clientId'=$2 AND (status='waiting' OR status='active' AND lock_until<=clock_timestamp())
           ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1`, [QUEUE, v.clientId]);
         if (!candidate) return null;
         const a = authority(candidate, v);
         const incarnation = await lockService(tx, v, a.policy, a.publications);
         if (incarnation !== a.sourceIncarnation) deny('The task source incarnation changed.');
         const [row] = await tx.executeRaw<Row>(`UPDATE minion_jobs SET status='active',claim_generation=claim_generation+1,
-          lock_token=$2,lock_until=now()+($3::double precision*interval '1 millisecond'),attempts_started=attempts_started+1,
+          lock_token=$2,lock_until=clock_timestamp()+($3::double precision*interval '1 millisecond'),attempts_started=attempts_started+1,
           started_at=COALESCE(started_at,now()),updated_at=now() WHERE id=$1 RETURNING *`, [candidate.id, randomUUID(), leaseMs]);
         return view(row, true);
       });
@@ -202,7 +206,7 @@ export function createAutopilotControlService(engine: BrainEngine, options: {
       const v = await authenticated(bearer, 'worker');
       return engine.transaction(async tx => {
         const row = await leased(tx, v, lease);
-        const [updated] = await tx.executeRaw<Row>(`UPDATE minion_jobs SET lock_until=now()+($2::double precision*interval '1 millisecond'),updated_at=now() WHERE id=$1 RETURNING *`, [row.id, leaseMs]);
+        const [updated] = await tx.executeRaw<Row>(`UPDATE minion_jobs SET lock_until=clock_timestamp()+($2::double precision*interval '1 millisecond'),updated_at=now() WHERE id=$1 RETURNING *`, [row.id, leaseMs]);
         return view(updated, true);
       });
     },

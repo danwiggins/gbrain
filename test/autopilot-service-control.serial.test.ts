@@ -35,11 +35,11 @@ beforeEach(async () => {
       { name: 'publish', requiresPublication: true, publicationOperations: ['put_page'] }] };
   service = createAutopilotControlService(engine, { enabled: true, approvals: [approval] });
   [ { incarnation } ] = await engine.executeRaw<{ incarnation: string }>('SELECT incarnation FROM sources WHERE id=$1', ['default']);
-});
+}, 60_000);
 afterEach(async () => {
   await disposePersistenceConsumer(engine);
   await engine.disconnect();
-});
+}, 60_000);
 
 const probe = (requestId = randomUUID()) => ({ requestId, task: 'probe', input: { original: 'synthetic' }, publications: [] });
 function publication(content = 'Original synthetic service publication') {
@@ -98,6 +98,50 @@ test('expired claim is fenced by generation and original task is reclaimed', asy
     () => service.progress(bearer, old, { stale: true })]) await expect(action()).rejects.toMatchObject({ code: 'permission_denied' });
   expect((await service.fail(bearer, next, 'handler_failed')).state).toBe('failed');
   expect((await service.fail(bearer, next, 'handler_failed')).state).toBe('failed');
+});
+
+test.each(['completed', 'failed'] as const)('terminal %s cannot be rebound by the same lease to a different intent', async state => {
+  await service.schedule(bearer, probe());
+  const lease = (await service.claim(bearer))!.lease!;
+  if (state === 'completed') await service.complete(bearer, lease);
+  else await service.fail(bearer, lease, 'handler_failed');
+  const before = await engine.executeRaw('SELECT * FROM minion_jobs');
+  await expect(state === 'completed' ? service.fail(bearer, lease, 'handler_failed') : service.complete(bearer, lease))
+    .rejects.toMatchObject({ code: 'idempotency_conflict' });
+  if (state === 'failed') await expect(service.fail(bearer, lease, 'deadline')).rejects.toMatchObject({ code: 'idempotency_conflict' });
+  expect((await (state === 'completed' ? service.complete(bearer, lease) : service.fail(bearer, lease, 'handler_failed'))).state).toBe(state);
+  expect(await engine.executeRaw('SELECT * FROM minion_jobs')).toEqual(before);
+});
+
+test.each(['claim', 'renew', 'complete'] as const)('lease deadline uses live clock after transaction wait: %s', async action => {
+  await service.schedule(bearer, probe());
+  const lease = (await service.claim(bearer))!.lease!;
+  await engine.executeRaw("UPDATE minion_jobs SET lock_until=clock_timestamp()+interval '1.2 seconds' WHERE id=$1", [lease.jobId]);
+  const before = await engine.executeRaw('SELECT * FROM minion_jobs');
+  const transaction = engine.transaction.bind(engine);
+  let crossed = false;
+  engine.transaction = async function<T>(fn: (tx: BrainEngine) => Promise<T>): Promise<T> {
+    return transaction(async tx => {
+      const [deadline] = await tx.executeRaw<{ remaining: number; transaction_live: boolean }>(
+        'SELECT EXTRACT(EPOCH FROM(lock_until-clock_timestamp())) AS remaining,lock_until>now() AS transaction_live FROM minion_jobs WHERE id=$1', [lease.jobId]);
+      expect(deadline.transaction_live).toBe(true);
+      expect(Number(deadline.remaining)).toBeGreaterThan(0);
+      // Real transaction has started while the lease is live. Waiting here
+      // models a blocked grant/job lock; now() remains that old start time.
+      await Bun.sleep(Math.ceil(Number(deadline.remaining) * 1000) + 50);
+      crossed = true;
+      return fn(tx);
+    });
+  };
+  try {
+    if (action === 'claim') {
+      const next = await service.claim(bearer);
+      expect(next?.lease?.generation).toBe('2'); expect(next?.lease?.token).not.toBe(lease.token);
+    } else await expect(action === 'renew' ? service.renew(bearer, lease) : service.complete(bearer, lease))
+      .rejects.toMatchObject({ code: 'permission_denied' });
+  } finally { engine.transaction = transaction; }
+  expect(crossed).toBe(true);
+  if (action !== 'claim') expect(await engine.executeRaw('SELECT * FROM minion_jobs')).toEqual(before);
 });
 
 test('publication task cannot complete until exact own original native receipt commits', async () => {
@@ -238,4 +282,4 @@ test('ordinary factory control SQL and canonical writes remain denied', async ()
     await expect(ordinary.executeRaw("INSERT INTO minion_jobs(name,submission_authority) VALUES('nope','{}')")).rejects.toBeDefined();
     await expect(ordinary.putPage('nope', { type: 'note', title: 'Nope', compiled_truth: 'No bypass' }, { sourceId: 'default' })).rejects.toMatchObject({ code: 'writer_coordinator_required' });
   } finally { await ordinary.disconnect(); }
-});
+}, 60_000);
