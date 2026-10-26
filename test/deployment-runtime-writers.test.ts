@@ -1,3 +1,4 @@
+import { assertDeploymentOperation } from '../src/core/persistence/deployment-policy.ts';
 import { awaitPendingLastRetrievedWrites } from '../src/core/last-retrieved.ts';
 import { upsertSessionContextState, getSessionContextState, appendCheckpointManifest, getCheckpointManifest } from '../src/core/context/session-state.ts';
 import { afterAll, beforeAll, expect, test } from 'bun:test';
@@ -170,4 +171,17 @@ test('runtime reads retain retrieval telemetry and scoped session/checkpoint con
     await expect(engine.executeRaw("UPDATE session_context_state SET client_id='forged'")).rejects.toBeDefined();
     expect((await engine.getPage('runtime/example', { sourceId: 'default' }))?.compiled_truth.trim()).toBe('second');
   }
+});
+
+test('admin-scoped read diagnostics retain their authority semantics without enabling admin mutations', async () => {
+  for (const name of ['get_stats','get_health','run_doctor','quarantine_list','get_usage','get_status_snapshot','search_stats','search_tune','cache_stats','get_job','list_jobs','get_job_progress','get_job_stats','file_list','file_url','reload_schema_pack']) {
+    expect(() => assertDeploymentOperation(operationsByName[name]!, {}), name).not.toThrow();
+  }
+  for (engine of engines) {
+    const stats = await operationsByName.get_stats!.handler(ctx(), {}) as { page_count: number };
+    expect(Number(stats.page_count)).toBe(1);
+    expect(await operationsByName.get_health!.handler(ctx(), {})).toBeDefined();
+  }
+  expect(() => assertDeploymentOperation(operationsByName.purge_deleted_pages!, {})).toThrow();
+  expect(() => assertDeploymentOperation(operationsByName.schema_apply_mutations!, {})).toThrow();
 });

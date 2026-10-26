@@ -39,8 +39,18 @@ export function denyUncoordinatedUpload(): never {
     'Use put_page or capture with a retained request_id and the revision actually edited.');
 }
 
+// Authority scopes also label diagnostics. Their existing admin/localOnly/source
+// gates stay authoritative; a scope label alone is not a content mutation.
+const DIAGNOSTICS = new Set([
+  'get_stats', 'get_health', 'run_doctor', 'quarantine_list', 'get_usage',
+  'get_status_snapshot', 'search_stats', 'search_tune', 'cache_stats',
+  'get_job', 'list_jobs', 'get_job_progress', 'get_job_stats', 'file_list', 'file_url',
+  'reload_schema_pack',
+]);
+
 /** All registry callers, including unrestricted OAuth clients and local agents. */
 export function assertDeploymentOperation(operation: { name: string; scope?: string; mutating?: boolean }, params: Record<string, unknown>): void {
+  if (DIAGNOSTICS.has(operation.name) && operation.mutating !== true) return;
   if (operation.name === 'request_tools' && params.surface !== undefined) {
     throw new OperationError('permission_denied', 'Dynamic mutation-surface enrollment is disabled by deployment policy.');
   }
