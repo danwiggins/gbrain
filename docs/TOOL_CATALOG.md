@@ -108,12 +108,12 @@ Every non-localOnly operation on the MCP surface: 125 tools across 23 areas. **S
 
 | Tool | Description | Scope | Starter | Gate |
 |---|---|---|---|---|
-| `add_link` | Create link between pages | write |  |  |
+| `add_link` | Conditionally create or update one same-source manual/custom link. | write |  |  |
 | `find_orphans` | Find disconnected pages. | read |  |  |
 | `get_backlinks` | List incoming links to a page | read | yes |  |
 | `get_links` | List outgoing links from a page | read |  |  |
 | `list_link_sources` | List distinct link_source provenances in the brain with edge counts (e.g. | read | yes |  |
-| `remove_link` | Remove link between pages | write |  |  |
+| `remove_link` | Conditionally remove one same-source manual/custom link. | write |  |  |
 | `traverse_graph` | Traverse link graph from a page. | read | yes |  |
 
 ## loops
