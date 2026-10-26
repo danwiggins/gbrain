@@ -33,8 +33,10 @@ source identities. Its custom `origin-probe` relationship has a real origin page
 and origin field. This arrangement proves no ordinary authority and injects no
 `AuthInfo` or OAuth response.
 
-Over HTTP, the default-only principal cannot read that foreign-origin edge; the
-federated principal can read its exact origin source. Both principals' direct
+Over HTTP, the default-only principal sees the authorized same-source edge and
+context with `origin_slug`/`origin_source_id` redacted to null; the federated
+principal can resolve its exact foreign origin identity. Both outgoing and
+incoming reads verify that established contract. Both principals' direct
 add/remove attempts must fail. The visible edge, outgoing revision and foreign
 origin revision must remain unchanged. After revocation and HTTP shutdown, a
 read-only native audit checks the three committed link receipts with their actual
@@ -63,3 +65,17 @@ artifact and the separately qualified package-only Python/OpenSSL/Git image.
 They need a validated read-only raw wrapper archive mounted at `/wrapper`; no
 production credentials or Docker socket enter the runtime. Earlier PGLite
 Python results and native-only PostgreSQL results remain historical scope.
+
+## Origin-visibility fixture correction
+
+The first expanded HTTP run exposed an incorrect new fixture expectation: it
+expected the entire authorized edge to disappear when only its origin lay
+outside the principal's source grant. Existing F1 regression coverage in
+`test/get-page-federated-scope.test.ts`, engine-parity coverage and the public
+`Link.origin_source_id` type explicitly preserve that edge while redacting its
+origin identity. The fixture now verifies both exact authorized endpoints and
+context, null foreign origin fields for the restricted principal, full identity
+for the federated principal, and identical outgoing/incoming observations after
+both principals' protected-edge mutation refusals. No runtime visibility policy
+was changed. Fresh actual HTTP verification remains required on the corrected
+combined artifact.

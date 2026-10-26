@@ -122,17 +122,32 @@ export async function qualifyAuthenticatedHttpLinks(call: Call, a: string, b: st
     await denied(b, operation, { ...base, to: 'qualification/neighbor', link_type: '', link_source: 'manual', request_id: randomUUID() }, 'permission_denied');
     await denied(b, operation, { ...base, source_id: 'neighboring', link_type: '', link_source: 'manual', request_id: randomUUID() }, 'permission_denied');
   }
-  // A can read neither the foreign origin nor its edge; B's federated grant can.
+  // The authorized edge remains visible; A's foreign origin identity is redacted, while B's federated grant resolves it.
   const originBefore = await successful(b, 'get_page', { slug: originOwner });
   const fromBefore = await successful(b, 'get_page', { slug: originFrom });
-  expect(await successful(a, 'get_links', { slug: originFrom })).toHaveLength(0);
+  const redacted = await successful(a, 'get_links', { slug: originFrom });
+  expect(redacted).toHaveLength(1);
+  expect(redacted[0]).toMatchObject({ from_slug: originFrom, from_source_id: 'default', to_slug: originTo, to_source_id: 'default', link_source: protectedSource, context: originContext });
+  expect(redacted[0].origin_slug ?? null).toBeNull();
+  expect(redacted[0].origin_source_id ?? null).toBeNull();
+  const redactedIncoming = await successful(a, 'get_backlinks', { slug: originTo });
+  expect(redactedIncoming).toHaveLength(1);
+  expect(redactedIncoming[0]).toMatchObject({ from_slug: originFrom, from_source_id: 'default', to_slug: originTo, to_source_id: 'default', context: originContext });
+  expect(redactedIncoming[0].origin_slug ?? null).toBeNull();
+  expect(redactedIncoming[0].origin_source_id ?? null).toBeNull();
   const protectedBefore = await successful(b, 'get_links', { slug: originFrom });
   expect(protectedBefore).toHaveLength(1);
   expect(protectedBefore[0]).toMatchObject({ link_source: protectedSource, origin_slug: originOwner, origin_source_id: 'neighboring', context: originContext });
+  const protectedIncoming = await successful(b, 'get_backlinks', { slug: originTo });
+  expect(protectedIncoming).toHaveLength(1);
+  expect(protectedIncoming[0]).toMatchObject({ origin_slug: originOwner, origin_source_id: 'neighboring', context: originContext });
   for (const token of [a, b]) for (const operation of ['add_link', 'remove_link']) {
     await denied(token, operation, { from: originFrom, to: originTo, link_type: '', link_source: protectedSource, expected_revision: fromBefore.revision, request_id: randomUUID() }, 'invalid_params');
   }
   expect(await successful(b, 'get_links', { slug: originFrom })).toEqual(protectedBefore);
+  expect(await successful(a, 'get_links', { slug: originFrom })).toEqual(redacted);
+  expect(await successful(a, 'get_backlinks', { slug: originTo })).toEqual(redactedIncoming);
+  expect(await successful(b, 'get_backlinks', { slug: originTo })).toEqual(protectedIncoming);
   expect((await successful(b, 'get_page', { slug: originFrom })).revision).toBe(fromBefore.revision);
   expect((await successful(b, 'get_page', { slug: originOwner })).revision).toBe(originBefore.revision);
   expect((await successful(b, 'get_page', { slug: from })).revision).toBe(removed.revision);
