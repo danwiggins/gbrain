@@ -1,4 +1,4 @@
-﻿import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { createEngine } from '../src/core/engine-factory.ts';
@@ -280,3 +280,23 @@ test('outgoing revision changes after preparation conflict, and foreign-source r
     from: row.slug, to: 'to', expected_revision: randomUUID(), source_id: 'foreign-probe', request_id: randomUUID(),
   } })).rejects.toMatchObject({ code: 'permission_denied' });
 });
+
+test('self-links and concurrent reciprocal links retain exact outgoing identities without lock recursion', async () => {
+  await put(runtime, 'default', 'pair/a', 'Page A');
+  await put(runtime, 'default', 'pair/b', 'Page B');
+  const ctx = context(runtime, 'default');
+  const a = (await runtime.readPageSnapshot('pair/a', { sourceId: 'default' }))!;
+  const b = (await runtime.readPageSnapshot('pair/b', { sourceId: 'default' }))!;
+  const [forward, backward] = await Promise.all([
+    operationsByName.add_link!.handler(ctx, { from: 'pair/a', to: 'pair/b', context: 'A to B', expected_revision: a.revision, request_id: randomUUID() }),
+    operationsByName.add_link!.handler(ctx, { from: 'pair/b', to: 'pair/a', context: 'B to A', expected_revision: b.revision, request_id: randomUUID() }),
+  ]) as Record<string, any>[];
+  expect(forward.state).toBe('committed'); expect(backward.state).toBe('committed');
+  expect((await runtime.getLinks('pair/a', { sourceId: 'default' }))[0].to_slug).toBe('pair/b');
+  expect((await runtime.getLinks('pair/b', { sourceId: 'default' }))[0].to_slug).toBe('pair/a');
+  const self = await operationsByName.add_link!.handler(ctx, { from: 'pair/a', to: 'pair/a', expected_revision: forward.revision, request_id: randomUUID() }) as Record<string, any>;
+  expect(self.state).toBe('committed'); expect(self.relationship.from_page_id).toBe(self.relationship.to_page_id);
+  const removed = await operationsByName.remove_link!.handler(ctx, { from: 'pair/a', to: 'pair/a', link_type: '', link_source: 'manual', expected_revision: self.revision, request_id: randomUUID() }) as Record<string, any>;
+  expect(removed.removed).toBe(1);
+  expect(await runtime.getLinks('pair/a', { sourceId: 'default' })).toHaveLength(1);
+}, 15_000);

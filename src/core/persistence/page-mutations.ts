@@ -109,7 +109,8 @@ export async function submitPageMutation(ctx: OperationContext,
   const configuredWriteThrough = !/^(false|0|off|no)$/i.test(await ctx.engine.getConfig('sync.write_through') ?? 'true');
   const writeThrough = configuredWriteThrough && !sandbox;
   const root = source.local_path || (sourceId === 'default' ? await ctx.engine.getConfig('sync.repo_path') : null);
-  if (sandbox) authority.databaseOnlyReason = 'subagent_sandbox';
+  if (isDirectLinkMutation(input.operation)) authority.databaseOnlyReason = 'relational_state';
+  else if (sandbox) authority.databaseOnlyReason = 'subagent_sandbox';
   else if (!configuredWriteThrough) authority.databaseOnlyReason = 'disabled_by_config';
   else if (!root && !binding) authority.databaseOnlyReason = 'no_repo_configured';
   if (p.local_dir !== undefined) {

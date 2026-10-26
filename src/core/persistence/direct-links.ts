@@ -1,4 +1,4 @@
-﻿import { sanitizeForJsonb } from '../batch-rows.ts';
+import { sanitizeForJsonb } from '../batch-rows.ts';
 import type { BrainEngine } from '../engine.ts';
 import type { OperationContext } from '../ops/contract.ts';
 import { OperationError } from '../ops/contract.ts';
