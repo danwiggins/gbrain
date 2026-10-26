@@ -242,6 +242,32 @@ test.each(['snapshot', 'plan', 'child'] as const)('missing or damaged %s latches
   expect(calls).toBe(priorCalls); expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
 });
 
+test('empty-plan integrity latch retains original plan and claim references without adopting them as completion', async () => {
+  const empty = make(async () => ({ ok: true, completion: 'provider', facts: [] }));
+  const job = await empty.start(bearer, request()); const lease = (await empty.claim(bearer))!.lease!;
+  await empty.discover(bearer, lease);
+  const [before] = await engine.executeRaw<{ result: Record<string, unknown> }>('SELECT result FROM minion_jobs WHERE id=$1', [job.id]);
+  await engine.executeRaw('DELETE FROM minion_attachments WHERE job_id=$1 AND filename=$2', [job.id, PLAN_FILE]);
+  await expect(empty.discover(bearer, lease)).rejects.toMatchObject({ code: 'extraction_integrity' });
+  expect((await engine.executeRaw<{ result: Record<string, unknown> }>('SELECT result FROM minion_jobs WHERE id=$1', [job.id]))[0].result)
+    .toEqual({ ...before.result, integrityFailure: true });
+  await expect(empty.status(bearer, job.requestId)).rejects.toMatchObject({ code: 'extraction_integrity' });
+  expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
+});
+
+test('malformed latch metadata is dropped; validated references remain and never bypass refusal', async () => {
+  const job = await service.start(bearer, request()); const lease = (await service.claim(bearer))!.lease!;
+  const goodHash = 'a'.repeat(64);
+  await engine.executeRaw('UPDATE minion_jobs SET result=$2::text::jsonb WHERE id=$1', [job.id,
+    JSON.stringify({ planDigest: ['not-a-hash'], claimDigest: goodHash, providerClaim: { nested: 'not-a-hash' }, privateBody: 'DO_NOT_RETAIN' })]);
+  await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'extraction_integrity' });
+  expect((await engine.executeRaw<{ result: Record<string, unknown> }>('SELECT result FROM minion_jobs WHERE id=$1', [job.id]))[0].result)
+    .toEqual({ claimDigest: goodHash, integrityFailure: true });
+  await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'extraction_integrity' });
+  expect(calls).toBe(0);
+  expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
+});
+
 test('legacy attachments and prune cannot replace or remove original snapshot, plan or child lineage', async () => {
   const job = await service.start(bearer, request()); const lease = (await service.claim(bearer))!.lease!; await service.discover(bearer, lease);
   const queue = new MinionQueue(engine);

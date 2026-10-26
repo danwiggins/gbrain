@@ -201,9 +201,16 @@ export function createExtractionProducer(engine: BrainEngine, options: {
       engine: policyRead, abortSignal: signal });
   });
   const latch = async (tx: BrainEngine, row: Row) => {
+    const retained: Record<string, string | boolean> = { integrityFailure: true };
+    // Keep original recovery references, including empty plans with no child
+    // pointer. A retained hash never authorizes replay past this latched fault.
+    for (const key of ['planDigest', 'claimDigest', 'providerClaim'] as const) {
+      const value = row.result?.[key];
+      if (typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)) retained[key] = value;
+    }
     await tx.executeRaw(`UPDATE minion_jobs SET status='failed',error_text='extraction_integrity',
       result=$2::text::jsonb,lock_token=NULL,lock_until=NULL,updated_at=clock_timestamp() WHERE id=$1`,
-      [row.id, JSON.stringify({ integrityFailure: true })]);
+      [row.id, JSON.stringify(retained)]);
   };
   const checked = async <T>(v: VerifiedService, a: ExtractionApproval, jobId: number, fn: (tx: BrainEngine, row: Row, snap: ExtractionSnapshot) => Promise<T>): Promise<T> => {
     const result = await engine.transaction(async tx => {
