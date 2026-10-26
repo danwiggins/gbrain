@@ -19,6 +19,8 @@ import { queuePublicationEffects } from './effect-journal.ts';
 import { authorizePageVisibility } from './page-visibility.ts';
 import { withNoRepoWriteThroughWarning } from '../write-through.ts';
 import { assertRecoveryStagingAbsent, cleanupRecoveryStaging, recoveryStagingFile, upgradeRecoveryStaging } from './staging.ts';
+import { PageRevisionConflictError } from '../page-state/types.ts';
+import { readRevisionConflictEvidence, type RevisionConflictEvidence } from './revision-evidence.ts';
 import { assertDeploymentStoredMutation } from './deployment-policy.ts';
 
 export interface PreparedMutation {
@@ -59,8 +61,17 @@ function publishFile(file: NonNullable<PreparedMutation['file']>, stagingPath?: 
 // Effect recovery uses the same confined durable publication primitive, under
 // its own recovery record and native root capability.
 export { fileHash as persistenceFileHash, publishFile as publishPersistenceFile };
-function requestError(error: unknown): { code: string; message: string } {
-  if (error instanceof OperationError) return { code: error.code, message: error.message };
+interface RequestFailure { code: string; message: string; revision_conflict?: RevisionConflictEvidence; }
+function failureOutcome(failure: RequestFailure): Record<string, unknown> {
+  const pair = failure.code === 'revision_conflict' ? readRevisionConflictEvidence(failure.revision_conflict) : undefined;
+  return pair ? { revision_conflict: pair } : {};
+}
+function requestError(error: unknown): RequestFailure {
+  if (error instanceof OperationError || error instanceof PageRevisionConflictError) {
+    const pair = error.code === 'revision_conflict' ? readRevisionConflictEvidence({
+      expected_revision: error.expectedRevision, current_revision: error.currentRevision }) : undefined;
+    return { code: error.code, message: error.message, ...(pair ? { revision_conflict: pair } : {}) };
+  }
   const code = (error as { code?: string })?.code;
   if (code === 'revision_conflict') return { code, message: 'The page changed after the supplied revision was read.' };
   return { code: 'storage_error', message: `Publication failed${code ? ` (${code})` : ''}. Inspect owner diagnostics.` };
@@ -76,7 +87,7 @@ export async function finishUnpublishedFailure(engine: BrainEngine, row: WriteRe
     await releaseUnpublishedClaim(engine, row, transientDatabaseFailure(error) ? 'database_contention' : 'revision_changed_repreparing');
     return (await getWriteRequestById(engine, row.id))!;
   }
-  return engine.transaction(tx => completeWrite(tx, row, conflictCode(failure.code) ? 'conflict' : 'failed', {}, failure));
+  return engine.transaction(tx => completeWrite(tx, row, conflictCode(failure.code) ? 'conflict' : 'failed', failureOutcome(failure), failure));
 }
 
 /**
@@ -159,7 +170,7 @@ export async function publishMutation(engine: BrainEngine, row: WriteRequest, pr
       const snapshot = await tx.readPageSnapshot(row.slug, { sourceId: row.source_id, includeDeleted: true });
       await authorizePageVisibility(tx, row.authority, row.slug);
       if ((snapshot?.page.id ?? null) !== row.page_id) throw new OperationError('page_identity_changed', 'The accepted page was deleted or recreated.');
-      if ((snapshot?.revision ?? null) !== prepared.observedRevision) throw new OperationError('revision_conflict', 'The page changed during preparation.', 'Read its current revision and submit the updated intent with a new request_id.');
+      if ((snapshot?.revision ?? null) !== prepared.observedRevision) throw new PageRevisionConflictError(prepared.observedRevision, snapshot?.revision ?? null);
       await prepared.validate?.(tx);
       if (recovery && prepared.file) {
         if (fileHash(recovery.path) !== recovery.beforeHash) throw new OperationError('source_changed', 'The canonical file changed during preparation.');
@@ -211,7 +222,7 @@ export async function publishMutation(engine: BrainEngine, row: WriteRequest, pr
 }
 
 export async function recoverPublication(engine: BrainEngine, id: string, hostId = localHostId(), alreadyLocked = false,
-  terminalError?: { code: string; message: string }, capacityAlreadyHeld = false): Promise<WriteRequest> {
+  terminalError?: RequestFailure, capacityAlreadyHeld = false): Promise<WriteRequest> {
   let row = await getWriteRequestById(engine, id);
   if (!row) throw new OperationError('not_found', 'Write request not found.');
   if (!row.recovery) return row;
@@ -266,8 +277,9 @@ export async function recoverPublication(engine: BrainEngine, id: string, hostId
       }
       // Withdrawal is authoritative DB state and is never rolled back here.
       assertRecoveryStagingAbsent(record);
-      const failure = policyFailure ?? terminalError ?? (current.error_code ? {code:current.error_code,message:current.error_message ?? 'Publication failed before database completion.'} : undefined);
-      if (failure) return completeWrite(tx, current, conflictCode(failure.code) ? 'conflict' : 'failed', {}, failure);
+      const failure = policyFailure ?? terminalError ?? (current.error_code ? {code:current.error_code,message:current.error_message ?? 'Publication failed before database completion.',
+        ...(current.error_code === 'revision_conflict' ? { revision_conflict: readRevisionConflictEvidence(current.outcome?.revision_conflict) } : {})} : undefined);
+      if (failure) return completeWrite(tx, current, conflictCode(failure.code) ? 'conflict' : 'failed', failureOutcome(failure), failure);
       for (const key of ['brain', `worktree:${current.worktree_id}`]) await tx.executeRaw('UPDATE persistence_counters SET recovery_bytes=recovery_bytes-$2 WHERE key=$1', [key, Number(current.recovery_bytes)]);
       const [queued] = await tx.executeRaw<WriteRequest>(`UPDATE persistence_requests SET state='queued',execution_token=NULL,
         claim_expires_at=NULL,recovery=NULL,recovery_bytes=0,publication_started=false,blocked_reason=NULL,updated_at=now()

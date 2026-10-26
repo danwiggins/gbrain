@@ -7,6 +7,7 @@ import { digest, jsonBytes, requireUuid } from './digest.ts';
 import { authorizeWrite } from './authority.ts';
 import { readJournalLimits } from './limits.ts';
 import { retryWriteAdmission } from './admission-retry.ts';
+import { readRevisionConflictEvidence, type RevisionConflictEvidence } from './revision-evidence.ts';
 import { assertDeploymentMutation, assertDeploymentStoredMutation } from './deployment-policy.ts';
 import {
   isTerminal, principalKey, requestPrincipal,
@@ -238,7 +239,8 @@ export async function clearResolvedRecovery(engine: BrainEngine, id: string): Pr
 }
 export async function markRecovering(engine: SqlEngine, row: WriteRequest, reason: string, failure?: {code:string;message:string}): Promise<void> {
   await engine.executeRaw(`UPDATE persistence_requests SET state='recovering',blocked_reason=$3,updated_at=now(),
-    error_code=COALESCE(error_code,$4),error_message=COALESCE(error_message,$5)
+    error_code=COALESCE(error_code,$4),error_message=COALESCE(error_message,$5),
+    outcome=CASE WHEN $6::text::jsonb IS NULL THEN outcome ELSE $6::text::jsonb END
     WHERE id=$1::uuid AND execution_token=$2::uuid AND state IN ('running','recovering')`, [row.id, row.execution_token, reason, failure?.code ?? null, failure?.message ?? null]);
 }
 export async function compactWriteReceipts(engine: BrainEngine, retentionDays = 30): Promise<number> {

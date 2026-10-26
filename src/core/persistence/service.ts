@@ -9,6 +9,7 @@ import { isDirectLinkMutation, prepareDirectLinkMutation } from './direct-links.
 import { getWriteRequestById, receiptFor } from './journal.ts';
 import { isTerminal, type WriteRequest } from './model.ts';
 import { isWriteErrorCode, type WriteReceipt } from './types.ts';
+import { copyRevisionConflictEvidence } from './revision-evidence.ts';
 import { registerPgliteReopen } from '../pglite-lifecycle.ts';
 
 interface Service { consumer: PersistenceConsumer; stopping: boolean; unregisterStop?: () => void; unregisterReopen?: () => void; }
@@ -105,6 +106,7 @@ export function writeResponse(row: WriteRequest): Record<string, unknown> {
     : row.error_message ?? 'The write did not commit.', !isTerminal(row)
       ? 'Repeat the same operation, arguments, and request_id, or inspect get_write_request.'
       : 'Inspect this receipt before submitting a new request_id.');
+  copyRevisionConflictEvidence(error, row.outcome?.revision_conflict);
   error.writeRequest = receipt as WriteReceipt;
   error.writeError = isWriteErrorCode(reason) ? reason : reason === 'page_identity_changed' ? 'source_changed' : 'storage_error';
   throw error;

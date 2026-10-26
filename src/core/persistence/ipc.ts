@@ -1,3 +1,4 @@
+import { copyRevisionConflictEvidence } from './revision-evidence.ts';
 /** Dedicated, bounded local persistence transport. Hook IPC keeps its own small frame budget. */
 import net, { type Server, type Socket } from 'node:net';
 import { chmodSync, lstatSync, unlinkSync } from 'node:fs';
@@ -280,6 +281,7 @@ function remoteOperationError(value: unknown): OperationError {
   if (typeof value.protocol_version === 'number') error.protocolVersion = value.protocol_version;
   if (isWriteReceipt(value.write_request)) error.writeRequest = publicWriteReceipt(value.write_request);
   if (isWriteErrorCode(value.write_error)) error.writeError = value.write_error;
+  copyRevisionConflictEvidence(error, value);
   return error;
 }
 

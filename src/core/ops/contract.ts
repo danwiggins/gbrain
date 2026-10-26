@@ -56,6 +56,8 @@ export class OperationError extends Error {
    * (undefined keys drop out of JSON.stringify).
    */
   public detail?: string;
+  public expectedRevision?: string | null;
+  public currentRevision?: string | null;
   public protocolVersion?: number;
   public writeRequest?: WriteReceipt;
   public writeError?: WriteErrorCode;
@@ -77,6 +79,8 @@ export class OperationError extends Error {
       suggestion: this.suggestion,
       docs: this.docs,
       detail: this.detail,
+      ...(this.code === 'revision_conflict' && this.expectedRevision !== undefined && this.currentRevision !== undefined
+        ? { expected_revision: this.expectedRevision, current_revision: this.currentRevision } : {}),
       protocol_version: this.protocolVersion,
       ...(this.writeRequest ? { write_request: publicWriteReceipt(this.writeRequest) } : {}),
       ...(this.writeError ? { write_error: this.writeError } : {}),

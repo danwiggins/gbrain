@@ -9,6 +9,7 @@ import { parseMutationPrecondition, engineMutationPrecondition } from './precond
 import type { PreparedMutation } from './coordinator.ts';
 import type { SqlEngine, WriteAuthority, WriteRequest } from './model.ts';
 import { digest, jsonBytes } from './digest.ts';
+import { copyRevisionConflictEvidence } from './revision-evidence.ts';
 import { authorizePageVisibility } from './page-visibility.ts';
 import { loadActivePackForWriteVocabulary, packDeclaresLinkType, undeclaredLinkTypeMessage, undeclaredLinkTypeSuggestion } from '../schema-pack/write-vocabulary.ts';
 
@@ -20,25 +21,15 @@ interface EdgeState { context: string; link_type: string; link_source: string; o
 interface EdgeRow extends EdgeState { origin_page_id: number | null; resolution_type: string | null; }
 export function isDirectLinkMutation(operation: string): boolean { return operation === 'add_link' || operation === 'remove_link'; }
 
-/** Pre-admission engine conflicts must retain their typed public operation envelope. */
-class DirectLinkRevisionConflict extends OperationError {
-  readonly expectedRevision: string | null;
-  readonly currentRevision: string | null;
-  constructor(conflict: PageRevisionConflictError) {
-    super(conflict.code, conflict.message, 'Read the current outgoing page and reconcile the link intent before submitting a new request_id.');
-    this.expectedRevision = conflict.expectedRevision;
-    this.currentRevision = conflict.currentRevision;
-    this.detail = JSON.stringify({ expected_revision: this.expectedRevision, current_revision: this.currentRevision });
-  }
-  override toJSON() {
-    return { ...super.toJSON(), expected_revision: this.expectedRevision, current_revision: this.currentRevision };
-  }
-}
+/** Translate only the known engine conflict; every other failure stays unchanged. */
 function assertDirectLinkRevision(snapshot: PageSnapshot, p: Record<string, unknown>): void {
   try { assertPageRevision(snapshot, engineMutationPrecondition(parseMutationPrecondition(p))); }
   catch (error) {
-    if (error instanceof PageRevisionConflictError) throw new DirectLinkRevisionConflict(error);
-    throw error;
+    if (!(error instanceof PageRevisionConflictError)) throw error;
+    const translated = new OperationError(error.code, error.message,
+      'Read the current outgoing page and reconcile the link intent before submitting a new request_id.');
+    copyRevisionConflictEvidence(translated, { expected_revision: error.expectedRevision, current_revision: error.currentRevision });
+    throw translated;
   }
 }
 

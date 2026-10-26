@@ -1,3 +1,4 @@
+import { readRevisionConflictEvidence } from './persistence/revision-evidence.ts';
 /**
  * Outbound HTTP MCP client for thin-client mode (multi-topology v1, Tier B).
  *
@@ -83,6 +84,8 @@ export interface RemoteMcpErrorDetail {
   suggestion?: string;
   protocol_version?: 1;
   server_detail?: string;
+  expected_revision?: string | null;
+  current_revision?: string | null;
   docs?: string;
 }
 
@@ -111,6 +114,7 @@ export class RemoteMcpError extends Error {
         : 'Inspect the remote connection before retrying.'),
       ...(detail?.protocol_version === 1 ? { protocol_version: 1 } : {}),
       ...(detail?.docs ? { docs: detail.docs } : {}),
+      ...(detail?.code === 'revision_conflict' ? readRevisionConflictEvidence(detail) : {}),
       ...(detail?.write_request ? { write_request: publicWriteReceipt(detail.write_request) } : {}),
       ...(detail?.write_error ? { write_error: detail.write_error } : {}),
     };
@@ -204,6 +208,8 @@ export function extractToolErrorDetail(message: string): RemoteMcpErrorDetail {
     if (envelope.protocol_version === 1) detail.protocol_version = 1;
     if (typeof envelope.detail === 'string') detail.server_detail = envelope.detail;
     if (typeof envelope.docs === 'string') detail.docs = envelope.docs;
+    const revisions = code === 'revision_conflict' ? readRevisionConflictEvidence(envelope) : undefined;
+    if (revisions) Object.assign(detail, revisions);
     if (isWriteReceipt(envelope.write_request)) detail.write_request = publicWriteReceipt(envelope.write_request);
     if (isWriteErrorCode(envelope.write_error)) detail.write_error = envelope.write_error;
   } catch { /* Older servers can return plain text; preserve existing code extraction. */ }
