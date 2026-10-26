@@ -5,6 +5,12 @@ The owner supplies its private control connection and protected service approval
 the constructor never unwraps an ordinary engine. Schedulers and workers receive
 only the frozen typed API. Real native OAuth verification is repeated on every
 request; source and current client grant are locked and checked during writes.
+The individual live access-token row is then locked in that same transaction.
+That check is the write's authorization point: prior token revocation is seen,
+and later deletion waits until the admitted control transaction completes.
+Expiry is evaluated using the database clock at that authorization point.
+Status instead uses one enforced read-only snapshot to revalidate source
+incarnation/archive, grant and individual token before exposing retained input.
 
 The existing `minion_jobs` JSON authority and claim-generation columns hold the
 original task and its source incarnation. This adds no schema. It never changes

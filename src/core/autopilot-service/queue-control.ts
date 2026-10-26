@@ -16,7 +16,7 @@ interface Authority {
   requestId: string;
   inputDigest: string;
   policy: TaskPolicy;
-  publications: RequiredPublication[];
+  publications: readonly RequiredPublication[];
 }
 interface Row {
   id: number; name: string; status: string; data: Record<string, unknown>;
@@ -211,10 +211,16 @@ export function createAutopilotControlService(engine: BrainEngine, options: {
     async status(bearer: string, requestId: string) {
       const v = await authenticated(bearer, 'read');
       // Read-only: no registration, transition, lease renewal or publication.
-      const [row] = await engine.executeRaw<Row>('SELECT * FROM minion_jobs WHERE queue=$1 AND idempotency_key=$2', [QUEUE, `${QUEUE}:${v.clientId}:${uuid(requestId)}`]);
-      if (!row) return null;
-      authority(row, v);
-      return view(row);
+      return engine.transaction(async tx => {
+        await tx.executeRaw('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
+        await tx.executeRaw('SELECT 1');
+        const [row] = await tx.executeRaw<Row>('SELECT * FROM minion_jobs WHERE queue=$1 AND idempotency_key=$2', [QUEUE, `${QUEUE}:${v.clientId}:${uuid(requestId)}`]);
+        if (!row) return null;
+        const a = authority(row, v);
+        const incarnation = await lockService(tx, v, a.policy, a.publications, true);
+        if (incarnation !== a.sourceIncarnation) deny('The retained task source is no longer accessible.');
+        return view(row);
+      });
     },
   });
 }

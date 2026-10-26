@@ -11,6 +11,7 @@ import { submitPageMutation } from '../src/core/persistence/page-mutations.ts';
 import { intentDigest } from '../src/core/persistence/journal.ts';
 import type { AuthInfo, OperationContext } from '../src/core/ops/contract.ts';
 import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
+import { hashToken } from '../src/core/utils.ts';
 
 let engine: BrainEngine;
 let provider: GBrainOAuthProvider;
@@ -51,7 +52,7 @@ function publication(content = 'Original synthetic service publication') {
 async function publish(params: Record<string, unknown>) {
   const auth = await provider.verifyAccessToken(bearer) as unknown as AuthInfo;
   const ctx: OperationContext = { engine, config: { engine: 'pglite', embedding_disabled: true }, auth,
-    sourceId: 'default', remote: true, dryRun: false, transport: 'oauth',
+    sourceId: 'default', remote: true, dryRun: false, transport: 'http',
     logger: { info() {}, warn() {}, error() {} } };
   return submitPageMutation(ctx, { operation: 'put_page', params });
 }
@@ -156,9 +157,45 @@ test('source rescope and publication prefix narrowing cannot complete accepted w
 
 test('publication roster and ordinary JSON are validated without silent input normalization', async () => {
   for (const input of [{ ...probe(), task: 'publish' }, { ...probe(), input: { invalid: undefined } },
-    { ...probe(), input: { invalid: NaN } }, { ...probe(), input: new Date() },
+    { ...probe(), input: { invalid: NaN } }, { ...probe(), input: { invalid: new Date() } },
     { ...probe(), authority: 'application' }]) await expect(service.schedule(bearer, input)).rejects.toBeDefined();
   expect(await engine.executeRaw('SELECT id FROM minion_jobs')).toHaveLength(0);
+});
+
+test.each(['incarnation', 'archive'] as const)('status refuses changed %s without queue mutations', async kind => {
+  const input = probe();
+  await service.schedule(bearer, input);
+  if (kind === 'incarnation') await engine.executeRaw('UPDATE sources SET incarnation=$1::uuid WHERE id=$2', [randomUUID(), 'default']);
+  else await engine.executeRaw('UPDATE sources SET archived=true WHERE id=$1', ['default']);
+  const before = await engine.executeRaw('SELECT * FROM minion_jobs');
+  await expect(service.status(bearer, input.requestId)).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(await engine.executeRaw('SELECT * FROM minion_jobs')).toEqual(before);
+});
+
+test.each(['claim', 'complete'] as const)('individual token revoked after verification cannot %s', async action => {
+  await service.schedule(bearer, probe());
+  const lease = action === 'complete' ? (await service.claim(bearer))!.lease! : undefined;
+  const before = await engine.executeRaw('SELECT * FROM minion_jobs');
+  const client = await provider.clientsStore.getClient(approval.clientId);
+  const transaction = engine.transaction.bind(engine);
+  let crossed = false;
+  engine.transaction = async function<T>(fn: (tx: BrainEngine) => Promise<T>): Promise<T> {
+    if (!crossed) {
+      crossed = true;
+      // Native verifier has returned; revoke only this bearer before the
+      // control transaction obtains its credential lock. Client stays live.
+      await provider.revokeToken(client!, { token: bearer });
+    }
+    return transaction(fn);
+  };
+  try {
+    await expect(action === 'claim' ? service.claim(bearer) : service.complete(bearer, lease!))
+      .rejects.toMatchObject({ code: 'permission_denied' });
+  } finally { engine.transaction = transaction; }
+  expect(crossed).toBe(true);
+  expect(await engine.executeRaw('SELECT * FROM minion_jobs')).toEqual(before);
+  expect((await engine.executeRaw<{ deleted_at: unknown }>('SELECT deleted_at FROM oauth_clients WHERE client_id=$1', [approval.clientId]))[0].deleted_at).toBeNull();
+  expect(await engine.executeRaw('SELECT token_hash FROM oauth_tokens WHERE token_hash=$1', [hashToken(bearer)])).toHaveLength(0);
 });
 
 test('ordinary factory control SQL and canonical writes remain denied', async () => {
