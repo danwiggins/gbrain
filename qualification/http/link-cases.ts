@@ -1,4 +1,4 @@
-﻿/** Actual HTTP link cases; bootstrap is explicitly separate operator fixture work. */
+/** Actual HTTP link cases; bootstrap is explicitly separate operator fixture work. */
 import { expect } from 'bun:test';
 import { join, resolve, sep } from 'node:path';
 import { createOperatorEngine } from '../../src/core/engine-factory.ts';
@@ -63,8 +63,13 @@ export async function qualifyAuthenticatedHttpLinks(call: Call, a: string, b: st
   const refused: string[] = [];
   const denied = async (token: string, operation: string, args: Record<string, unknown>, code: string) => {
     const result = await call(token, operation, args);
+    const body = payload(result);
+    if (result.isError !== true || body.error !== code) {
+      console.error('HTTP_LINK_UNEXPECTED_ERROR', JSON.stringify({ operation, expected_error: code, actual_error: body.error,
+        message: typeof body.message === 'string' ? body.message.slice(0, 500) : undefined }));
+    }
     expect(result.isError).toBe(true);
-    expect(payload(result).error).toBe(code);
+    expect(body.error).toBe(code);
     if (typeof args.request_id === 'string') refused.push(args.request_id);
   };
   const from = 'qualification/link-from';
