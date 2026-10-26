@@ -46,6 +46,9 @@ claimed to be protected by row triggers. A DB owner remains an operator.
 Managed filesystem activation is still explicit and requires quiescence, verified
 native ownership, durable root markers and the existing activation transaction.
 The factory does not silently set the activation flag or claim worktree migration.
+It registers refusal-only filesystem roots (including the default sync.repo_path
+fallback and selected PGLite datastore) independently of that flag. These markers
+conservatively prohibit legacy writes; they grant no ownership or publication authority.
 `managedPersistenceEnabled` treats the ordinary runtime as requiring managed
 routing even before activation, and `assertUnmanagedCanonicalWriter` refuses its
 legacy paths before provider, Git or filesystem work. Missing managed roots cannot
@@ -83,6 +86,7 @@ No adapter fresh-reads a revision to authorize an old replacement body.
 | Sources/admin/schema/connector/doctor/skillopt mutating operations | respective registry handlers | Ordinary mutations denied. Explicit local operator lifecycle is separate and cannot be requested through OAuth scope/body/config. |
 | Background synthesis/drift/chronicle/receipt/output/enrichment writers | `cycle/*`, `chronicle/extract-events.ts`, `extract/receipt-writer.ts`, `output/writer.ts`, `enrichment-service.ts`, `think/index.ts` | Ordinary facade rejects primitive writes. Existing early-refusal sites refuse before filesystem/providers; remaining SQL-only writers cannot publish canonical changes. No success receipt is manufactured. |
 | Extraction/reconciliation/sweep/minion/transcript writers | `commands/extract*.ts`, `reconcile-links.ts`, `core/sweep.ts`, `core/minions/*`, `transcripts/ingest.ts` | Unqualified canonical effects denied. Derived projection/embedding workers run through the private reviewed consumer capability. |
+| Read telemetry/session continuity | `last-retrieved.ts:bumpLastRetrievedAt`, `context/session-state.ts:upsertSessionContextState/appendCheckpointManifest` | Fixed internal metadata updaters retain their original scoped parameterized SQL through a private capability. Ordinary raw metadata writes remain denied; telemetry never grants content/revision authority. |
 | Pending recovery, projections and effects | `service.ts`, `consumer.ts`, `coordinator.ts`, `effects.ts` | Private engine capability retained by the reviewed runtime. Stored policy rechecked before publication; historical terminal receipts remain immutable. |
 | Retention and irreversible purge | `retention-maintenance.ts`, deployment retention policy | Operator hold by default; no public primitive purge escape. Synthetic approval alone does not grant coordinator authority. |
 

@@ -1,3 +1,4 @@
+import { persistenceEngine } from './persistence/deployment-runtime.ts';
 /**
  * v0.37.0 — `pages.last_retrieved_at` write-back for the LSD stale-page signal.
  *
@@ -171,6 +172,7 @@ export function _resetTrackRetrievalCacheForTests(): void {
  *   or the single id returned by get_page).
  */
 export function bumpLastRetrievedAt(engine: BrainEngine, pageIds: number[]): void {
+  engine = persistenceEngine(engine); // Fixed operational timestamp update, never caller SQL.
   if (pageIds.length === 0) return;
   // Fire-and-forget on purpose for callers (MCP, internal). The CLI
   // path awaits the drain helper below before disconnecting, which

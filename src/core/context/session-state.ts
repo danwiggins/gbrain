@@ -1,3 +1,4 @@
+import { persistenceEngine } from '../persistence/deployment-runtime.ts';
 /**
  * v0.45.7 ambient recall (issue #1) — per-session cursor + boundary-tie dedup
  * for the `delta` verb and the heartbeat runtime.
@@ -133,6 +134,7 @@ export async function upsertSessionContextState(
   sessionId: string,
   patch: SessionContextPatch,
 ): Promise<void> {
+  engine = persistenceEngine(engine); // Fixed scoped session metadata SQL only.
   try {
     const replaceStanding = Array.isArray(patch.standingEntities);
     const replaceCursorSlug = typeof patch.cursorSlug === 'string';
@@ -256,6 +258,7 @@ export async function appendCheckpointManifest(
   links: Array<{ slug: string; title: string }>,
   meta: { seg: string; n: number; at?: string },
 ): Promise<boolean> {
+  engine = persistenceEngine(engine); // Fixed scoped session metadata SQL only.
   if (!links.length) return true;
   try {
     const existing = await getCheckpointManifest(engine, sourceId, clientId, sessionId);

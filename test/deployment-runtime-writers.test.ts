@@ -1,3 +1,5 @@
+import { drainLastRetrievedWrites } from '../src/core/last-retrieved.ts';
+import { upsertSessionContextState, getSessionContextState, appendCheckpointManifest, getCheckpointManifest } from '../src/core/context/session-state.ts';
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import { isolatedPersistencePostgres } from './helpers/persistence-postgres.ts';
@@ -147,5 +149,25 @@ test('read-scoped conditional mutations are rejected before provider work', asyn
   await expect(operationsByName.think!.handler(ctx(), { save: true })).rejects.toMatchObject({ code: 'permission_denied' });
   await expect(operationsByName.think!.handler(ctx(), { take: true })).rejects.toMatchObject({ code: 'permission_denied' });
   await expect(operationsByName.request_tools!.handler(ctx(), { surface: 'full' })).rejects.toMatchObject({ code: 'permission_denied' });
+  }
+});
+
+test('runtime reads retain retrieval telemetry and scoped session/checkpoint continuity', async () => {
+  for (engine of engines) {
+    await operationsByName.get_page!.handler(ctx(), { slug: 'runtime/example' });
+    await drainLastRetrievedWrites();
+    const [row] = await engine.executeRaw<{ tracked: boolean }>("SELECT last_retrieved_at IS NOT NULL AS tracked FROM pages WHERE slug='runtime/example'");
+    expect(row?.tracked).toBe(true);
+    const session = randomUUID();
+    await upsertSessionContextState(engine, 'default', 'client-example', session, { standingEntities: ['runtime/example'], lastWakeAt: '2026-10-25T12:00:00.123456Z', cursorSlug: 'runtime/example' });
+    const state = await getSessionContextState(engine, 'default', 'client-example', session);
+    expect(state?.standing_entities).toEqual(['runtime/example']);
+    expect(state?.surfaced_slugs).toEqual(['runtime/example']);
+    expect(state?.last_wake_at).toBe('2026-10-25T12:00:00.123456Z');
+    expect(await getSessionContextState(engine, 'default', 'other-client', session)).toBeNull();
+    expect(await appendCheckpointManifest(engine, 'default', 'client-example', session, [{ slug: 'runtime/example', title: 'Example' }], { seg: 'segment-example', n: 1 })).toBe(true);
+    expect((await getCheckpointManifest(engine, 'default', 'client-example', session))?.[0]).toMatchObject({ slug: 'runtime/example', seg: 'segment-example', n: 1 });
+    await expect(engine.executeRaw("UPDATE session_context_state SET client_id='forged'")).rejects.toBeDefined();
+    expect((await engine.getPage('runtime/example', { sourceId: 'default' }))?.compiled_truth.trim()).toBe('second');
   }
 });
