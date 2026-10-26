@@ -227,7 +227,8 @@ test.each(['fail_parent', 'remove_dep', 'ignore', 'continue'] as const)('legacy 
   const claimed = await queue.claim('fixture-lock', 60_000, 'default', ['fixture-policy-child']);
   expect(claimed?.id).toBe(child);
   expect(claimed?.attempts_started).toBe(1);
-  expect(claimed?.claim_generation).toBe(1);
+  const [generation] = await engine.executeRaw<{ claim_generation: number }>('SELECT claim_generation FROM minion_jobs WHERE id=$1', [child]);
+  expect(generation.claim_generation).toBe(1);
   await engine.executeRaw("UPDATE minion_jobs SET lock_token=NULL,lock_until=NULL WHERE id=$1", [parent]);
   expect((await queue.failJob(child, 'fixture-lock', 'fixture failure', 'failed'))?.status).toBe('failed');
   expect(await engine.executeRaw('SELECT status FROM minion_jobs WHERE id=$1', [parent])).toEqual([{ status: policy === 'fail_parent' ? 'failed' : 'waiting' }]);
@@ -244,7 +245,8 @@ test('owner child admission preserves terminal unreviewed history while keeping 
   const claimed = await queue.claim('fixture-lock', 60_000, 'default', ['fixture-child']);
   expect(claimed?.id).toBe(child.id);
   expect(claimed?.attempts_started).toBe(1);
-  expect(claimed?.claim_generation).toBe(1);
+  const [generation] = await engine.executeRaw<{ claim_generation: number }>('SELECT claim_generation FROM minion_jobs WHERE id=$1', [child.id]);
+  expect(generation.claim_generation).toBe(1);
   expect((await queue.completeJob(child.id, 'fixture-lock'))?.status).toBe('completed');
   expect(await engine.executeRaw('SELECT status,submission_authority FROM minion_jobs WHERE id=$1', [parent])).toEqual([{ status: 'completed', submission_authority: null }]);
 });
