@@ -29,7 +29,7 @@ function selection(argv: string[]): Selection {
   return { fixture, sha256, declaredCount: Number(count) };
 }
 function sha256(path: string): string { return createHash('sha256').update(readFileSync(path)).digest('hex'); }
-interface CoverageCase { spec: PackPageType; slug: string; owner: number; declared: boolean; content: string; }
+interface CoverageCase { spec: PackPageType; slug: string; owner: number; declared: boolean; content: string; marker: string; title: string; }
 
 export async function qualifySelectedPack(argv: string[]): Promise<void> {
   let phase = 'select committed wrapper fixture';
@@ -112,11 +112,13 @@ export async function qualifySelectedPack(argv: string[]): Promise<void> {
       for (let owner = 0; owner < clients.length; owner++) {
         const slug = `${spec.path_prefixes[0]}qualification-${runId}-${typeIndex}-${owner}`;
         validatePageSlug(slug);
+        const marker = `qualdiscover${runId}type${typeIndex}owner${owner}`;
+        const title = `Qualification ${typeIndex}-${owner}`;
         const controls = typeIndex === 0 && owner === 0 ? '\nschema_pack: qualification-content-must-not-activate\nadmin: true\nscopes: [admin]\npersistence.enabled: false' : '';
-        const content = `---\ntype: ${JSON.stringify(spec.name)}\ntitle: Qualification ${typeIndex}-${owner}${controls}\n---\nSynthetic content ${runId}, type ${typeIndex}, contributor ${owner}.\n`;
+        const content = `---\ntype: ${JSON.stringify(spec.name)}\ntitle: ${title}${controls}\n---\nSynthetic content ${runId}, type ${typeIndex}, contributor ${owner}.\nDiscovery marker ${marker}.\n`;
         const committed = await native.write(clients[owner], 'put_page', { slug, content });
         assert.equal(committed.state, 'committed');
-        cases.push({ spec, slug, owner, declared: declaredNames.has(spec.name), content });
+        cases.push({ spec, slug, owner, declared: declaredNames.has(spec.name), content, marker, title });
       }
     }
     phase = 'cross-cofounder original-revision update, semantic tag and durable declared-vocabulary link';
@@ -148,6 +150,43 @@ export async function qualifySelectedPack(argv: string[]): Promise<void> {
       assert(links.some((edge: any) => edge.to_slug === target.slug && edge.link_type === verbs[index % verbs.length] && edge.link_source === 'qualification-manual'));
       assert.equal((await native.read(tagger, 'get_write_request', { request_id: tagged.request_id })).state, 'committed');
     }
+    phase = 'bounded cross-principal keyword discovery and full-content readback';
+    const discovery = { keyword_search_requests: 0, successful_searches: 0, full_content_readbacks: 0,
+      per_query_limit: 5, vector_enabled: false, expansion_applied: false };
+    for (const item of cases) for (const client of clients) {
+      let hit: any;
+      const deadline = performance.now() + 5000;
+      // Only projection readiness may be polled. Every query stays scoped to a
+      // unique body token, exact type and fixed page limit; no corpus scan.
+      for (let attempt = 0; attempt < 20 && performance.now() < deadline; attempt++) {
+        const found = await native.call(client, 'search', { query: item.marker, types: [item.spec.name],
+          source_id: 'default', limit: discovery.per_query_limit, snippet_chars: 0 });
+        discovery.keyword_search_requests++;
+        assert.notEqual(found.result.isError, true, `Native keyword search: ${JSON.stringify(found.body)}`);
+        assert(Array.isArray(found.body), 'Native search did not return its actual result array');
+        assert(found.body.length <= discovery.per_query_limit);
+        const retrieval = found.result._meta?.retrieval;
+        assert.equal(retrieval?.vector_enabled, false, 'Keyless keyword discovery unexpectedly enabled vector retrieval');
+        assert.equal(retrieval?.expansion_applied, false, 'Keyword discovery unexpectedly expanded its query');
+        hit = found.body.find((candidate: any) => candidate.slug === item.slug);
+        if (hit) break;
+        await Bun.sleep(100);
+      }
+      assert(hit, `Native keyword search did not discover ${item.slug} within the bounded projection wait`);
+      assert.equal(hit.type, item.spec.name); assert.equal(hit.title, item.title);
+      assert.equal(hit.keyword_hit, true, 'Discovery must be an actual lexical hit, not an alias/title-only substitute');
+      assert.equal(typeof hit.chunk_text, 'string'); assert(hit.chunk_text.includes(item.marker));
+      assert(hit.chunk_text.includes('Conditional update by a second contributor.'), 'Search returned stale pre-update body text');
+      discovery.successful_searches++;
+      const page = await native.read(client, 'get_page', { slug: hit.slug, source_id: 'default', include_content: true });
+      discovery.full_content_readbacks++;
+      assert.equal(page.type, hit.type); assert.equal(page.title, hit.title);
+      assert(page.compiled_truth.includes(item.marker));
+      assert(page.compiled_truth.includes('Conditional update by a second contributor.'));
+      assert(page.content.includes(item.marker));
+    }
+    assert.equal(discovery.successful_searches, cases.length * clients.length);
+    assert.equal(discovery.full_content_readbacks, cases.length * clients.length);
     phase = 'declared vocabulary is actually enforced';
     const vocabularyEditor = clients[0];
     const vocabularyPage = await native.read(vocabularyEditor, 'get_page', { slug: cases[0].slug });
@@ -185,7 +224,7 @@ export async function qualifySelectedPack(argv: string[]): Promise<void> {
         fixture_sha256: selected.sha256, pack_identity: activeIdentities[0], declared_types: raw.page_types.map(type => ({ name: type.name, primitive: type.primitive })),
         inherited_primitive_cases: extras.map(type => ({ name: type.name, primitive: type.primitive })),
         active_resolved_type_count: active.page_types.length, cofounder_principals: clients.map(client => client.id),
-        cases: cases.length, committed_operations: native.committed.length, authenticated_receipts: rows.length,
+        discovery, cases: cases.length, committed_operations: native.committed.length, authenticated_receipts: rows.length,
         operations_per_case: ['put_page:create', 'put_page:conditional-update', 'add_tag', 'add_link'],
         declared_link_verbs: [...new Set(cases.map((_, index) => verbs[index % verbs.length]))],
         vocabulary_denials: 2, settings_denials: clients.length * 3, effective_pack_and_operator_files_unchanged: true,

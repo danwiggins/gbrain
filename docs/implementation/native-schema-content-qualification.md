@@ -59,7 +59,16 @@ Every mutating delivery first appends and fsyncs its caller UUID and exact
 original arguments to a private client journal. Pending responses use bounded
 same-principal receipt polling. No stale body receives a freshly substituted
 revision. Readback verifies exact stored type, content, tag, relationship and
-revision. After server shutdown, a read-only ordinary factory engine verifies
+revision. Each principal also finds every authored case through actual HTTP
+`search`, using a unique body-only token, exact type filter and limit five. The
+keyless/no-embedding fixture must report vector retrieval and query expansion
+disabled, with an actual lexical-hit flag. Search type/title/updated body must
+match an independent full-content `get_page` read. Missing projection readiness
+gets at most twenty attempts within five seconds; stale or missing discoveries
+fail. Search attempts, successful discoveries and readbacks are recorded
+separately from content mutation counts.
+
+After server shutdown, a read-only ordinary factory engine verifies
 authenticated principal, source, operation, slug and revision for every commit.
 
 Two negative vocabulary probes show that writer validation actually loaded the
