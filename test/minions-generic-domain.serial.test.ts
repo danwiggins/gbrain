@@ -524,7 +524,7 @@ test('delegated replay retains a live grant positive and refuses revocation befo
   const sourceBefore = await snapshot(original.id);
   const live = await queue.replayJob(original.id);
   expect(live?.id).not.toBe(original.id);
-  expect(live?.data).toEqual(data);
+  expect(live?.data).toEqual(original.data);
   expect(await snapshot(original.id)).toEqual(sourceBefore);
   const before = await graphSnapshot();
   const raced = beforeAdmission(async () => {
