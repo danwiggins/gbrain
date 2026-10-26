@@ -6,7 +6,7 @@
  * preserved from the dispatch layer: `normalizeOptionalParams` FIRST (absent
  * idioms become truly absent), THEN `validateParams` (types + enums), THEN
  * `findUnknownParams` (strict/warn unknown-key detection on the normalized
- * object — so a null/'' optional idiom is never mistaken for an unknown key).
+ * object â€” so a null/'' optional idiom is never mistaken for an unknown key).
  *
  * dispatch.ts re-exports `normalizeOptionalParams` and `validateParams` so
  * existing imports keep working.
@@ -36,7 +36,7 @@ export function validateParams(op: Operation, params: Record<string, unknown>): 
       if (expected === 'object' && (typeof val !== 'object' || Array.isArray(val))) return `Parameter "${key}" must be an object`;
       if (expected === 'array' && !Array.isArray(val)) return `Parameter "${key}" must be an array`;
       // WP3: enum membership is a TYPE error, enforced in BOTH strict modes
-      // (warn and reject). The message names the declared values only — the
+      // (warn and reject). The message names the declared values only â€” the
       // caller's raw value is never echoed (it can land in persistent logs
       // via the error_message column; declared values are safe by definition).
       if (def.enum && typeof val === 'string' && !def.enum.includes(val)) {
@@ -54,7 +54,7 @@ export function validateParams(op: Operation, params: Record<string, unknown>): 
  *
  * Why: non-Claude models routinely fill optional params with `""` or `null`
  * instead of omitting them. `validateParams` already reads null as absent
- * for the required-param check (see above); handlers do not — some guard
+ * for the required-param check (see above); handlers do not â€” some guard
  * with `typeof p.x === 'string' && p.x.length > 0` (entity / session_id in
  * `recall`), others with `p.x !== undefined` (since in `recall`), so
  * `recall {since: ""}` silently returned zero facts where the same call
@@ -63,10 +63,10 @@ export function validateParams(op: Operation, params: Record<string, unknown>): 
  * per-handler guards.
  *
  * Deliberately narrow:
- *   - Required params are untouched — null on a required param still fails
+ *   - Required params are untouched â€” null on a required param still fails
  *     validation loudly, and `''` on a required string still reaches the
  *     handler exactly as before.
- *   - Type-mismatched junk is untouched — `limit: ""` keeps its loud
+ *   - Type-mismatched junk is untouched â€” `limit: ""` keeps its loud
  *     "must be a number" error rather than silently succeeding.
  *   - Undeclared keys are untouched (they were already ignored).
  * Copy-on-write: callers' param objects are never mutated.
@@ -76,7 +76,11 @@ export function normalizeOptionalParams(op: Operation, params: Record<string, un
   for (const [key, def] of Object.entries(op.params)) {
     // Preconditions are never absent idioms: a malformed force must not be
     // silently removed before the deployment admission policy can inspect it.
-    if (def.required || key === 'force') continue;
+    const conditionalTagBinding = (op.name === 'add_tag' || op.name === 'remove_tag')
+      && (key === 'source_id' || key === 'expected_revision');
+    // These tag bindings are additive: actual omission preserves the old
+    // semantic API, but null/empty input must reach the handler and reject.
+    if (def.required || key === 'force' || conditionalTagBinding) continue;
     const val = params[key];
     const isAbsentIdiom = val === null || (val === '' && def.type === 'string');
     if (!isAbsentIdiom) continue;
@@ -87,7 +91,7 @@ export function normalizeOptionalParams(op: Operation, params: Record<string, un
 }
 
 // ---------------------------------------------------------------------------
-// WP3 — strict/warn unknown-argument validation
+// WP3 â€” strict/warn unknown-argument validation
 // ---------------------------------------------------------------------------
 
 /**
@@ -100,7 +104,7 @@ export function normalizeOptionalParams(op: Operation, params: Record<string, un
 export const UNKNOWN_PARAM_ALLOWLIST: ReadonlySet<string> = new Set(['_meta', 'dry_run']);
 
 /**
- * `_meta.warnings` entry shape (amendment 13) — documented in
+ * `_meta.warnings` entry shape (amendment 13) â€” documented in
  * docs/protocol/MCP_META_CHANNELS.md. `suggestion` is the nearest DECLARED
  * param name when one is within edit distance; the candidates are ONLY the
  * op's declared params, so a suggestion can never leak another op's surface.
@@ -118,7 +122,7 @@ export interface UnknownParamWarning {
  *
  * Privacy note (amendment 11 / C8 class): the raw unknown key names returned
  * here reach the CALLER (warn block, `_meta.warnings`, reject `suggestion`)
- * but must NEVER be written to `mcp_request_log` — the redacted summarizer
+ * but must NEVER be written to `mcp_request_log` â€” the redacted summarizer
  * counts unknown keys without naming them, and the reject-mode envelope keeps
  * the raw key out of `message` (the one field serve-http persists to
  * error_message).
@@ -137,14 +141,14 @@ export function findUnknownParams(op: Operation, params: Record<string, unknown>
 
 /**
  * Render the model-visible warn-mode notice lines (one per unknown key) that
- * dispatch appends as an extra text content block on the RESULT — the same
+ * dispatch appends as an extra text content block on the RESULT â€” the same
  * D8 second-block mechanism that carries empty-retrieval loudness, so the
  * grace period actually corrects clients instead of warning into a void.
  */
 export function buildUnknownParamWarnBlock(warnings: UnknownParamWarning[]): string {
   return warnings
     .map(w => w.suggestion
-      ? `warning: unknown parameter "${w.param}" ignored — did you mean "${w.suggestion}"? A future release rejects unknown parameters.`
+      ? `warning: unknown parameter "${w.param}" ignored â€” did you mean "${w.suggestion}"? A future release rejects unknown parameters.`
       : `warning: unknown parameter "${w.param}" ignored. A future release rejects unknown parameters.`)
     .join('\n');
 }
@@ -161,12 +165,12 @@ export function parseStrictParamsMode(v: unknown): StrictParamsMode | null {
  * wins, file plane (`config.mcp.strict_params`) is the fallback, absent or
  * unparseable on both = 'warn' (the grace-period default). A failed DB read
  * holds the LAST successfully resolved DB mode (per process) before falling
- * to the file plane — a transient config outage on a reject-mode server must
+ * to the file plane â€” a transient config outage on a reject-mode server must
  * not silently re-open the warn-mode grace period. Validation posture never
  * takes a tool call down. Resolved once per dispatch (amendment 12);
  * serve-http's tools/list also reads it per request so `gbrain config set
  * mcp.strict_params reject` flips the advertised schema without a restart
- * (stdio + the legacy bearer transport resolve once at startup — restart to
+ * (stdio + the legacy bearer transport resolve once at startup â€” restart to
  * flip there, deliberate).
  */
 let lastKnownDbStrictMode: StrictParamsMode | null = null;

@@ -6,7 +6,7 @@
  * `gbrain query --source X` against a remote brain silently searched unscoped
  * (the server op ignores the unknown `source` key).
  *
- * applyThinClientSourceScope runs the engine-free tiers (flag → env → dotfile)
+ * applyThinClientSourceScope runs the engine-free tiers (flag â†’ env â†’ dotfile)
  * and maps the result onto the op's `source_id` wire param. These tests fail
  * without the fix (params.source_id stays undefined / params.source leaks).
  */
@@ -78,19 +78,33 @@ describe('applyThinClientSourceScope (#2098)', () => {
 
   test('--source on an op with no source_id wire param errors instead of silently dropping', async () => {
     await withEnv({ GBRAIN_SOURCE: undefined }, () => {
-      const op = operationsByName.add_tag;
+      const op = operationsByName.get_tags;
       expect('source_id' in op.params).toBe(false);
-      const params = { slug: 'x', tag: 'y', source: 'wiki' };
+      const params = { slug: 'x', source: 'wiki' };
       expect(() => applyThinClientSourceScope(op, params, '/')).toThrow(/--source/);
     });
   });
 
   test('ambient env scope on an op with no source_id wire param is ignored (no throw)', async () => {
     await withEnv({ GBRAIN_SOURCE: 'wiki' }, () => {
-      const op = operationsByName.add_tag;
-      const params: Record<string, unknown> = { slug: 'x', tag: 'y' };
+      const op = operationsByName.get_tags;
+      const params: Record<string, unknown> = { slug: 'x' };
       applyThinClientSourceScope(op, params, '/');
       expect(params.source_id).toBeUndefined();
+    });
+  });
+
+  test('tag mutations carry explicit source and the original revision to the wire', async () => {
+    await withEnv({ GBRAIN_SOURCE: undefined }, () => {
+      for (const name of ['add_tag', 'remove_tag'] as const) {
+        const op = operationsByName[name];
+        const revision = '11111111-1111-4111-8111-111111111111';
+        const params: Record<string, unknown> = { slug: 'x', tag: 'y', source: 'wiki', expected_revision: revision };
+        applyThinClientSourceScope(op, params, '/');
+        expect(params.source_id).toBe('wiki');
+        expect(params.expected_revision).toBe(revision);
+        expect(params.source).toBeUndefined();
+      }
     });
   });
 
@@ -111,7 +125,7 @@ describe('applyThinClientSourceScope (#2098)', () => {
       expect('source_id' in op.params).toBe(true); // has the param, but it is a mode switch
       const params: Record<string, unknown> = { name: 'ingest' };
       applyThinClientSourceScope(op, params, '/');
-      expect(params.source_id).toBeUndefined(); // would flip host catalog → brain-pack lookup
+      expect(params.source_id).toBeUndefined(); // would flip host catalog â†’ brain-pack lookup
     });
   });
 
