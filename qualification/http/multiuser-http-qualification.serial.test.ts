@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { operations } from '../../src/core/operations.ts';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
-import { keylessBrainEnv } from '../helpers/provider-env.ts';
+import { keylessBrainEnv } from '../../test/helpers/provider-env.ts';
 
 const BASE = 'http://127.0.0.1:19871';
 const BOOTSTRAP = 'synthetic-qualification-admin-only-0123456789abcdef';

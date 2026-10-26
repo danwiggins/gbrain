@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { once } from 'node:events';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { VERSION } from '../../src/version.ts';
-import { keylessBrainEnv } from '../helpers/provider-env.ts';
+import { keylessBrainEnv } from '../../test/helpers/provider-env.ts';
 
 const PORT = 19872;
 const BOOTSTRAP = 'synthetic-crossstack-admin-only-0123456789abcdef';

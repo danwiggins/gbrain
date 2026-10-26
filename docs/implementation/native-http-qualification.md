@@ -1,4 +1,4 @@
-﻿# Native HTTP and actual wrapper qualification
+# Native HTTP and actual wrapper qualification
 
 These synthetic tests execute the native CLI, native client registration, actual
 `serve --http`, `/token` client-credentials grant and authenticated `/mcp` calls.
@@ -25,7 +25,7 @@ historical receipts; they are not successful qualifications.
 
 ## Native authorization coverage
 
-`test/e2e/multiuser-http-qualification.serial.test.ts` registers two distinct
+`qualification/http/multiuser-http-qualification.serial.test.ts` registers two distinct
 content principals, a separate synthetic operator and a separate four-operation
 service principal through native CLI commands before service startup. It then
 mints every token over the real `/token` endpoint.
@@ -50,7 +50,7 @@ source, operation, target and revision attribution for three committed requests.
 
 ## Actual Python/native integration
 
-`test/e2e/multiuser-http-crossstack.serial.test.ts` requires the read-only
+`qualification/http/multiuser-http-crossstack.serial.test.ts` requires the read-only
 `/wrapper` mount supplied by the launcher. Absence fails the test; it is never a
 skip. The wrapper fixture is
 `ops/qualification/native_http_client.py` in the wrapper repository.
@@ -82,13 +82,17 @@ remain after revocation.
 
 ## Repeat
 
+These suites live outside ordinary unit/E2E discovery because they require the
+mandatory isolated launcher. They are explicitly invoked and contain no skip
+gates. A missing wrapper mount fails cross-stack qualification before startup.
+
 Read the wrapper repository's `ops/qualification/README.md`. Export both selected
 committed repositories with `stage_engine_source.py --committed`; that exports
 raw Git blobs rather than newline-transformed Windows checkout bytes. Run only
 through the mandatory private Bun 1.3.14/bubblewrap launcher:
 
 ```powershell
-wsl -d Ubuntu -- python3 /mnt/c/Users/Dan/org-brain-multiuser-impl/ops/qualification/engine_sandbox.py --source /mnt/c/Users/Dan/gbrain-http-qualification --archive /mnt/c/Users/Dan/scratchpad/gbrain-http-qualification.tar --wrapper-archive /mnt/c/Users/Dan/scratchpad/org-brain-crossstack.tar -- /toolchain/bun test test/e2e/multiuser-http-qualification.serial.test.ts test/e2e/multiuser-http-crossstack.serial.test.ts
+wsl -d Ubuntu -- python3 /mnt/c/Users/Dan/org-brain-multiuser-impl/ops/qualification/engine_sandbox.py --source /mnt/c/Users/Dan/gbrain-http-qualification --archive /mnt/c/Users/Dan/scratchpad/gbrain-http-qualification.tar --wrapper-archive /mnt/c/Users/Dan/scratchpad/org-brain-crossstack.tar -- /toolchain/bun test qualification/http/multiuser-http-qualification.serial.test.ts qualification/http/multiuser-http-crossstack.serial.test.ts
 ```
 
 Dependency preparation and the isolation probe are separate commands; do not
