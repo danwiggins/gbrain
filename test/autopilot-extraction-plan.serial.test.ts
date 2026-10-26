@@ -78,6 +78,20 @@ test('status never prepares or runs provider; original-key replay retains snapsh
   expect(calls).toBe(0);
 });
 
+test('exact request, lease and recipe fields reject unsupported data before preparation', async () => {
+  const hostile = new Proxy(request(), { ownKeys() { throw new Error('Untrusted trap'); } });
+  await expect(service.start(bearer, hostile)).rejects.toMatchObject({ code: 'invalid_params' });
+  expect(() => make(facts, { ...approval, recipe: { ...approval.recipe, api_key: 'NOT_A_REAL_SECRET' } } as never))
+    .toThrow(expect.objectContaining({ code: 'invalid_params' }));
+  await service.start(bearer, request()); const lease = (await service.claim(bearer))!.lease!;
+  for (const malformed of [{ ...lease, extra: 'field' }, { ...lease, generation: '01' },
+    new Proxy(lease, { getOwnPropertyDescriptor() { throw new Error('Untrusted trap'); } })]) {
+    await expect(service.discover(bearer, malformed)).rejects.toMatchObject({ code: 'invalid_params' });
+  }
+  expect(calls).toBe(0);
+  expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE filename=$1', [PLAN_FILE])).toHaveLength(0);
+});
+
 test('fact plan freezes once with semantic fields and stable child reservations, never publishes', async () => {
   const input = request(); await service.start(bearer, input);
   const lease = (await service.claim(bearer))!.lease!;

@@ -29,30 +29,36 @@ interface Row {
 }
 const invalid = (): never => { throw new OperationError('invalid_params', 'Invalid original extraction request.'); };
 function originalInput(raw: ExtractionStart): ExtractionStart {
-  if (!raw || typeof raw !== 'object') return invalid();
-  const keys = Reflect.ownKeys(raw);
-  if (keys.some(k => typeof k !== 'string') || keys.sort().join(',') !== 'requestId,slug,task') return invalid();
-  const values = Object.getOwnPropertyDescriptors(raw);
-  for (const v of Object.values(values)) if (!v.enumerable || !('value' in v) || typeof v.value !== 'string') return invalid();
-  const requestId = requireUuid(values.requestId.value);
-  const slug = extractionScalar(values.slug.value, 255);
-  validatePageSlug(slug);
-  if (slug !== slug.toLowerCase()) return invalid();
-  return { requestId, slug, task: extractionScalar(values.task.value, 80) };
+  try {
+    if (!raw || typeof raw !== 'object') return invalid();
+    const keys = Reflect.ownKeys(raw);
+    if (keys.length !== 3 || keys.some(k => typeof k !== 'string') || keys.sort().join(',') !== 'requestId,slug,task') return invalid();
+    const values = Object.getOwnPropertyDescriptors(raw);
+    for (const v of Object.values(values)) if (!v.enumerable || !('value' in v) || typeof v.value !== 'string') return invalid();
+    const requestId = requireUuid(extractionScalar(values.requestId.value, 36));
+    const slug = extractionScalar(values.slug.value, 255);
+    validatePageSlug(slug);
+    if (slug !== slug.toLowerCase()) return invalid();
+    return { requestId, slug, task: extractionScalar(values.task.value, 80) };
+  } catch (error) { if (error instanceof OperationError) throw error; return invalid(); }
 }
 function originalLease(raw: Lease): Lease {
-  if (!raw || typeof raw !== 'object') return invalid();
-  const keys = Reflect.ownKeys(raw);
-  if (keys.some(k => typeof k !== 'string') || keys.sort().join(',') !== 'generation,jobId,token') return invalid();
-  const fields = Object.getOwnPropertyDescriptors(raw);
-  if (Object.values(fields).some(v => !v.enumerable || !('value' in v))) return invalid();
-  const jobId: unknown = fields.jobId.value;
-  const generation: unknown = fields.generation.value;
-  if (typeof jobId !== 'number' || !Number.isSafeInteger(jobId) || jobId <= 0
-    || typeof generation !== 'string' || !/^[1-9][0-9]{0,18}$/.test(generation)) return invalid();
-  return { jobId, generation, token: requireUuid(fields.token.value) };
+  try {
+    if (!raw || typeof raw !== 'object') return invalid();
+    const keys = Reflect.ownKeys(raw);
+    if (keys.length !== 3 || keys.some(k => typeof k !== 'string') || keys.sort().join(',') !== 'generation,jobId,token') return invalid();
+    const fields = Object.getOwnPropertyDescriptors(raw);
+    if (Object.values(fields).some(v => !v.enumerable || !('value' in v))) return invalid();
+    const jobId: unknown = fields.jobId.value;
+    const generation: unknown = fields.generation.value;
+    if (typeof jobId !== 'number' || !Number.isSafeInteger(jobId) || jobId <= 0
+      || typeof generation !== 'string' || !/^[1-9][0-9]{0,18}$/.test(generation)) return invalid();
+    return { jobId, generation, token: requireUuid(extractionScalar(fields.token.value, 36)) };
+  } catch (error) { if (error instanceof OperationError) throw error; return invalid(); }
 }
 function validateApproval(a: ExtractionApproval): void {
+  if (!a || Object.keys(a).sort().join(',') !== 'clientId,inputPrefixes,recipe,roles,sourceId,task'
+    || !a.recipe || Object.keys(a.recipe).sort().join(',') !== 'junkFilter,maxFacts,maxTokens,model,notability,promptAppendix,provenance,version,visibility') return invalid();
   const p = a.recipe;
   if (!a.inputPrefixes.length || a.inputPrefixes.some(v => typeof v !== 'string' || !v.endsWith('/') || v.includes('..'))
     || p.version !== 1 || !p.model || !p.provenance || !['private', 'world'].includes(p.visibility)
