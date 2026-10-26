@@ -168,7 +168,13 @@ scheduler or production phase is enabled here. Actual realtime baseline
 restoration still requires native receipt-gated publication/tombstones and
 separate scheduling, recovery, retention and backend qualification.
 
-## Native origin ownership and private quarantine checkpoint
+## Historical bounded-scan ownership checkpoint (through f3)
+
+The following bounded-scan description records the earlier qualified checkpoint.
+The new indexed-only producer below supersedes its candidate/history scan, not
+its immutable original intent or denial rules. Tests retain this old validator
+directly; its candidate-count/aggregate-byte thresholds are not presented as
+limits or guarantees of the indexed path.
 
 Each native failure has at most one retained discovery owner for its source
 incarnation, across approved clients. Source/client guards precede the exact
@@ -291,9 +297,56 @@ qualified bounded lifecycle; no row is silently ignored.
 
 The new owner queue/kind and event/domain key prefixes are shared constants for
 the root-owned B2 guard work. Those generic read/mutation/attachment/retention/key
-guards remain a prerequisite before any wiring. This checkpoint implements ONLY
-the domain initializer: event index + immutable gate presence + parent + snapshot
-creation, restart consistency and mandatory indexed-only v2 cutover remain the
-next source checkpoint. The existing bounded producer is still an unqualified
-default-off component; an initialized gate alone authorizes no provider, canonical
-fact, native receipt or recovery tombstone. No production activation is claimed.
+guards remain a prerequisite before any wiring. The initializer alone authorizes
+no provider, canonical fact, native receipt or recovery tombstone.
+
+## Default-off exact event index source checkpoint
+
+The realtime v2 producer requires protected `ownerDomains` configuration and its
+matching measured gate. It has no unindexed fallback. Generic v1 snapshots and
+behavior stay unchanged. Historical unindexed v2 jobs are retained without byte
+rewrites: mutation refuses pending explicit protected reconciliation; authenticated
+read-only status labels `ownership_domain_unqualified` and may report their
+genuine historical plan. This is not an upgrade or publication permission.
+
+Within the source/client/page/native-event transaction, the unique event key is
+the source incarnation plus native failure ID, globally across approved clients.
+The event index, original parent, original snapshot BYTEA and immutable presence
+attachment on the domain gate commit together before any provider runs. Native
+sequence identities may have rollback gaps; collisions never replace rows or
+adopt a foreign owner. The original caller UUID, snapshot bytes and child UUID
+domain remain unchanged. No terminal state implicitly releases event ownership;
+explicit failed-attempt replacement is still a separate required slice.
+
+Each lookup verifies the exact gate, event index, presence and current parent
+header; it does not scan unrelated generic v1 bodies. Control metadata reads cap
+actual JSONB/proof bytes at64KiB and the current original snapshot retains its
+existing4MiB encoded limit. First attempts have no history links; bounded retry
+links are not implemented or claimed here. The total lock order remains source,
+client/token, existing same-client parent if any, original page, native event,
+then control/new rows. Foreign parent headers are read without row locks; no
+different existing parent is locked after page/event guards.
+
+An index without presence, presence without index, or changed binding is an
+explicit integrity refusal, never permission to reconstruct an owner. Existing
+UUID replay with both records missing also refuses using its retained binding.
+Coordinated deletion/restoration of BOTH control records followed by a new UUID
+is outside this typed-API integrity proof; absence does not establish a general
+restore/reconciliation guarantee. The measured bootstrap and stopped old binaries
+are mandatory. A nonempty legacy domain cannot be silently initialized or ignored.
+
+Before provider work, verified control faults refuse without changing intact
+original work. After paid work, only verified origin/control faults with a still
+current actor/source/lease can retain the existing bounded private quarantine;
+SQL/auth/own-snapshot faults do not become custody authorization. The quarantine
+is never an accepted plan, child receipt, recovery acknowledgment or source-CAS
+refresh. Read-only status verifies coherent indexed controls without repairing
+them. Corrupt oldest indexed jobs can block claims and require explicit bounded
+operator disposition/backoff; scheduler fairness and repair are not restored.
+
+This source checkpoint is unqualified until its exact tests and review finish.
+It adds no DDL, ordinary operation permission, raw-engine escape, canonical apply
+or daemon activation. Full PostgreSQL/pooler concurrency/scale, protected legacy
+reconciliation, explicit retry, trusted private input, fresh committed-write
+origin, receipt-gated publication/acknowledgment, extract_atoms, backfill and the
+actual configured production worker remain mandatory functionality gates.
