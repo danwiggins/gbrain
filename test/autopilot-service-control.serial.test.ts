@@ -12,6 +12,9 @@ import { intentDigest } from '../src/core/persistence/journal.ts';
 import type { AuthInfo, OperationContext } from '../src/core/ops/contract.ts';
 import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
 import { hashToken } from '../src/core/utils.ts';
+import { digest } from '../src/core/persistence/digest.ts';
+import { MinionQueue } from '../src/core/minions/queue.ts';
+import { assertNoUnreviewedJobs } from '../src/core/minions/submission-authority.ts';
 
 let engine: BrainEngine;
 let provider: GBrainOAuthProvider;
@@ -234,6 +237,90 @@ test('sparse arrays, custom keys, symbols and accessors reject without evaluatin
   }
   expect(invoked).toBe(false);
   expect(await engine.executeRaw('SELECT id FROM minion_jobs')).toHaveLength(0);
+});
+
+test('shared graphs, node budget and invalid scalar strings reject before queue serialization', async () => {
+  let dag: unknown = { leaf: 'small' };
+  for (let depth = 0; depth < 6; depth++) dag = { left: dag, right: dag };
+  const nulKey = Object.create(null); nulKey['bad\x00key'] = 'value';
+  for (const value of [dag, Array.from({ length: 4097 }, (_, i) => i), 'bad\x00value', '\ud800', '\udc00', nulKey]) {
+    await expect(service.schedule(bearer, { ...probe(), input: { value } })).rejects.toMatchObject({ code: 'invalid_params' });
+  }
+  expect(await engine.executeRaw('SELECT id FROM minion_jobs')).toHaveLength(0);
+});
+
+test('serialization uses sanitized descriptors, preserves __proto__ data and valid surrogate pairs', async () => {
+  let gets = 0;
+  const descriptorInput = Object.create(null);
+  Object.defineProperty(descriptorInput, '__proto__', { value: 'ordinary data', enumerable: true });
+  Object.defineProperty(descriptorInput, 'scalar', { value: '\ud83e\uddec', enumerable: true });
+  const proxy = new Proxy(descriptorInput, { get() { gets++; throw new Error('Original Proxy getters must not be serialized'); } });
+  const result = await service.schedule(bearer, { ...probe(), input: proxy });
+  expect(gets).toBe(0);
+  expect(Object.hasOwn(result.input, '__proto__')).toBe(true);
+  expect(result.input.__proto__).toBe('ordinary data');
+  expect(result.input.scalar).toBe('\ud83e\uddec');
+});
+
+test('foreign and missing job identities have the same tenant-filtered lock denial', async () => {
+  await service.schedule(bearer, probe());
+  const lease = (await service.claim(bearer))!.lease!;
+  const other = await provider.registerClientManual('synthetic-other-control', ['client_credentials'],
+    'read write', [], 'default', ['default'], 'client_secret_post');
+  const otherBearer = (await provider.exchangeClientCredentials(other.clientId, other.clientSecret!, 'read write')).access_token;
+  const both = createAutopilotControlService(engine, { enabled: true,
+    approvals: [approval, { ...approval, clientId: other.clientId }] });
+  const error = async (jobId: number) => {
+    try { await both.renew(otherBearer, { ...lease, jobId }); throw new Error('Foreign job became accessible'); }
+    catch (e) { return { code: (e as { code?: string }).code, message: (e as Error).message }; }
+  };
+  const before = await engine.executeRaw('SELECT * FROM minion_jobs');
+  const foreign = await error(lease.jobId); const missing = await error(2147483647);
+  expect(foreign.code).toBe('permission_denied'); expect(foreign).toEqual(missing);
+  expect(await engine.executeRaw('SELECT * FROM minion_jobs')).toEqual(before);
+});
+
+test('queue-domain key collision is explicit and does not adopt another queue row', async () => {
+  const input = probe();
+  await engine.executeRaw(`INSERT INTO minion_jobs(name,queue,submission_authority,idempotency_key)
+    VALUES('noop','legacy-queue',$1::text::jsonb,$2)`, [JSON.stringify({ version: 1, kind: 'application' }),
+    `autopilot-service-v1:${approval.clientId}:${input.requestId}`]);
+  const before = await engine.executeRaw('SELECT * FROM minion_jobs');
+  await expect(service.schedule(bearer, input)).rejects.toMatchObject({ code: 'idempotency_conflict' });
+  expect(await engine.executeRaw('SELECT * FROM minion_jobs')).toEqual(before);
+});
+
+test('task name must agree with its original protected policy even if retained metadata is damaged', async () => {
+  await service.schedule(bearer, probe());
+  const [row] = await engine.executeRaw<{ id: number; data: Record<string, unknown>; submission_authority: Record<string, unknown> }>('SELECT id,data,submission_authority FROM minion_jobs');
+  const damaged = { ...row.submission_authority, inputDigest: digest({ task: 'publish', input: row.data, publications: [] }) };
+  await engine.executeRaw('UPDATE minion_jobs SET name=$2,submission_authority=$3::text::jsonb WHERE id=$1', [row.id, 'publish', JSON.stringify(damaged)]);
+  await expect(service.claim(bearer)).rejects.toMatchObject({ code: 'permission_denied' });
+});
+
+test('malformed failure category is an asynchronous rejection', async () => {
+  await service.schedule(bearer, probe());
+  const lease = (await service.claim(bearer))!.lease!;
+  let pending: Promise<unknown> | undefined;
+  expect(() => { pending = Reflect.apply(service.fail, service, [bearer, lease, 'malformed']); }).not.toThrow();
+  expect(pending).toBeInstanceOf(Promise);
+  await expect(pending).rejects.toMatchObject({ code: 'invalid_params' });
+});
+
+test('native legacy startup and claim remain globally blocked by the new unreviewed authority', async () => {
+  await service.schedule(bearer, probe());
+  await engine.executeRaw(`INSERT INTO minion_jobs(name,queue,submission_authority)
+    VALUES('noop','default',$1::text::jsonb)`, [JSON.stringify({ version: 1, kind: 'application' })]);
+  const before = await engine.executeRaw('SELECT * FROM minion_jobs');
+  await expect(assertNoUnreviewedJobs(engine)).rejects.toMatchObject({ code: 'permission_denied' });
+  await expect(new MinionQueue(engine).claim(randomUUID(), 30000, 'default', ['noop'])).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(await engine.executeRaw('SELECT * FROM minion_jobs')).toEqual(before);
+});
+
+test('original-key digest is stable across ordinary object key order', async () => {
+  const input = { ...probe(), input: { alpha: 1, beta: 2 } };
+  const first = await service.schedule(bearer, input);
+  expect((await service.schedule(bearer, { ...input, input: { beta: 2, alpha: 1 } })).id).toBe(first.id);
 });
 
 test.each(['incarnation', 'archive'] as const)('status refuses changed %s without queue mutations', async kind => {

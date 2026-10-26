@@ -5,6 +5,9 @@ The owner supplies its private control connection and protected service approval
 the constructor never unwraps an ordinary engine. Schedulers and workers receive
 only the frozen typed API. Real native OAuth verification is repeated on every
 request; source and current client grant are locked and checked during writes.
+Protected service approvals are immutable constructor snapshots; changing them
+requires controlled reconstruction/restart. OAuth grant/token revocation remains
+live and is not a callback that can race against protected configuration reads.
 The individual live access-token row is then locked in that same transaction.
 That check is the write's authorization point: prior token revocation is seen,
 and later deletion waits until the admitted control transaction completes.
@@ -20,7 +23,10 @@ The existing `minion_jobs` JSON authority and claim-generation columns hold the
 original task and its source incarnation. This adds no schema. It never changes
 legacy jobs or calls their application authority trusted. The private
 `autopilot-service-v1` queue uses a distinct authority kind; old generic workers
-must continue to refuse unknown authority rather than claim it. No existing
+must continue to refuse unknown authority rather than claim it. Their current
+startup/claim guard scans **all** nonterminal jobs, so a pending experimental
+service task blocks legacy workers even on other queues. Coexistence is a
+remaining integration blocker, not restored legacy operation. No existing
 daemon, public operation, factory policy or SQL guard is activated or relaxed.
 
 The first path supports schedule, idempotent original-key replay, claim, lease
@@ -39,6 +45,10 @@ The component is disabled unless its trusted owner explicitly enables it. Actual
 owner wiring, worker integration, cancellation/retry/backoff/dependencies,
 budgets/inbox/attachments, cycle leases/stamps, retention, and all required phase
 publishers still need their own complete implementations and native tests.
+Exclusive per-client control serialization prevents competing child identity
+reservations. Bounded lock-wait policy and its real PostgreSQL concurrency proof
+remain required before activation. Native receipt completion has focused page
+publication coverage; other operation families require their own proofs.
 
 Production restoration targets the actual `d22ed454` fork and configured behavior,
 not all registered candidate features. In particular, its default-on

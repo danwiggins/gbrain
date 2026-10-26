@@ -26,35 +26,62 @@ interface Row {
 }
 const boundedJson = <T>(value: T): T => {
   const seen = new Set<object>();
-  const check = (item: unknown, depth = 0): void => {
-    if (item === null || typeof item === 'string' || typeof item === 'boolean') return;
-    if (typeof item === 'number' && Number.isFinite(item)) return;
-    if (!item || typeof item !== 'object' || seen.has(item) || depth > 64
-      || !Array.isArray(item) && Object.getPrototypeOf(item) !== Object.prototype && Object.getPrototypeOf(item) !== null) {
-      throw new OperationError('invalid_params', 'Control input must contain only ordinary finite JSON values.');
+  let nodes = 0;
+  let bytes = 0;
+  const invalid = (): never => { throw new OperationError('invalid_params', 'Control input exceeds its finite scalar JSON contract.'); };
+  const spend = (amount: number) => { bytes += amount; if (bytes > 65536) invalid(); };
+  const scalar = (text: string): string => {
+    if (text.length > 65536) invalid();
+    for (let i = 0; i < text.length; i++) {
+      const c = text.charCodeAt(i);
+      if (c === 0) invalid();
+      if (c >= 0xd800 && c <= 0xdbff) {
+        const next = text.charCodeAt(++i);
+        if (!(next >= 0xdc00 && next <= 0xdfff)) invalid();
+      } else if (c >= 0xdc00 && c <= 0xdfff) invalid();
     }
+    spend(Buffer.byteLength(text) + 2);
+    return text;
+  };
+  const sanitize = (item: unknown, depth = 0): unknown => {
+    if (++nodes > 4096 || depth > 32) invalid();
+    if (typeof item === 'string') return scalar(item);
+    if (item === null || typeof item === 'boolean' || typeof item === 'number' && Number.isFinite(item)) {
+      spend(8); return item;
+    }
+    if (!item || typeof item !== 'object' || seen.has(item)
+      || !Array.isArray(item) && Object.getPrototypeOf(item) !== Object.prototype && Object.getPrototypeOf(item) !== null) {
+      return invalid();
+    }
+    // Global visited, not ancestor-only: a shared DAG must not expand during
+    // serialization after passing a cheap depth/path check.
     seen.add(item);
     const keys = Reflect.ownKeys(item);
-    const inspect = (key: string | symbol) => {
-      const descriptor = Object.getOwnPropertyDescriptor(item, key)!;
-      if (typeof key !== 'string' || !descriptor.enumerable || !('value' in descriptor)) {
-        throw new OperationError('invalid_params', 'Control input must not contain hidden or accessor JSON fields.');
-      }
-      check(descriptor.value, depth + 1);
+    if (keys.length > 4096) invalid();
+    spend(2);
+    const inspect = (key: string): unknown => {
+      const descriptor = Object.getOwnPropertyDescriptor(item, key);
+      if (!descriptor || !descriptor.enumerable || !('value' in descriptor)) return invalid();
+      return sanitize(descriptor.value, depth + 1);
     };
     if (Array.isArray(item)) {
-      if (item.length > 65536 || keys.length !== item.length + 1) {
-        throw new OperationError('invalid_params', 'Control arrays must contain only bounded consecutive indices.');
-      }
-      for (let index = 0; index < item.length; index++) {
-        if (!Object.hasOwn(item, index)) throw new OperationError('invalid_params', 'Sparse control arrays are not JSON inputs.');
-        inspect(String(index));
-      }
-    } else for (const key of keys) inspect(key);
-    seen.delete(item);
+      const length = Object.getOwnPropertyDescriptor(item, 'length')?.value;
+      if (!Number.isSafeInteger(length) || length < 0 || length > 4096 || keys.length !== length + 1) return invalid();
+      const result: unknown[] = [];
+      for (let index = 0; index < length; index++) { spend(1); result.push(inspect(String(index))); }
+      return result;
+    }
+    const result: Record<string, unknown> = Object.create(null);
+    for (const key of keys) {
+      if (typeof key !== 'string') return invalid();
+      scalar(key); spend(2);
+      Object.defineProperty(result, key, { value: inspect(key), enumerable: true });
+    }
+    return result;
   };
-  check(value);
-  const encoded = JSON.stringify(value);
+  // Never invoke toJSON/property-get traps on the supplied object. Only the
+  // fresh descriptor-value snapshot reaches the native JSON serializer.
+  const encoded = JSON.stringify(sanitize(value));
   if (!encoded || Buffer.byteLength(encoded) > 65536) throw new OperationError('invalid_params', 'Control input exceeds its JSON bound.');
   return JSON.parse(encoded);
 };
@@ -65,7 +92,7 @@ function uuid(value: string): string {
 function authority(row: Row, v: VerifiedService): Authority {
   const a = row.submission_authority;
   if (a?.version !== 1 || a.kind !== 'autopilot_service' || a.clientId !== v.clientId
-    || a.sourceId !== v.sourceId || !v.approval.tasks.some(t => digest(t) === digest(a.policy))
+    || a.sourceId !== v.sourceId || a.policy?.name !== row.name || !v.approval.tasks.some(t => digest(t) === digest(a.policy))
     || a.inputDigest !== digest({ task: row.name, input: row.data, publications: a.publications })) deny('The retained service task authority differs from its original input.');
   return a;
 }
@@ -95,7 +122,9 @@ export function createAutopilotControlService(engine: BrainEngine, options: {
   const retained = async (tx: BrainEngine, v: VerifiedService, id: number) => {
     if (!Number.isSafeInteger(id) || id <= 0) throw new OperationError('invalid_params', 'Invalid job identity.');
     await lockService(tx, v);
-    const [row] = await tx.executeRaw<Row>('SELECT * FROM minion_jobs WHERE id=$1 AND queue=$2 FOR UPDATE', [id, QUEUE]);
+    const [row] = await tx.executeRaw<Row>(`SELECT * FROM minion_jobs WHERE id=$1 AND queue=$2
+      AND submission_authority->>'clientId'=$3 AND submission_authority->>'sourceId'=$4 FOR UPDATE`,
+      [id, QUEUE, v.clientId, v.sourceId]);
     if (!row) deny('The service job is not accessible.');
     const a = authority(row, v);
     const incarnation = await lockService(tx, v, a.policy, a.publications);
@@ -152,6 +181,7 @@ export function createAutopilotControlService(engine: BrainEngine, options: {
       const ids = new Set<string>();
       for (const p of input.publications) {
         if (!p || Object.keys(p).sort().join(',') !== 'intentDigest,operation,requestId,slug,sourceIncarnation') deny('Unexpected required publication fields.');
+        if (typeof p.slug !== 'string' || typeof p.operation !== 'string' || typeof p.intentDigest !== 'string') throw new OperationError('invalid_params', 'Required publication scalar fields must be strings.');
         p.requestId = uuid(p.requestId); p.sourceIncarnation = uuid(p.sourceIncarnation);
         validatePageSlug(p.slug);
         if (p.slug !== p.slug.toLowerCase() || ids.has(p.requestId) || !policy.publicationOperations.includes(p.operation)
@@ -180,7 +210,10 @@ export function createAutopilotControlService(engine: BrainEngine, options: {
             AND p->>'requestId'=ANY($4::text[]) LIMIT 1`, [QUEUE, inserted[0].id, v.clientId, [...ids]]);
           if (existing.length || reserved.length) deny('A required publication identity was already admitted or reserved.');
         }
-        const [row] = await tx.executeRaw<Row>('SELECT * FROM minion_jobs WHERE idempotency_key=$1 FOR UPDATE', [key]);
+        const [row] = await tx.executeRaw<Row>(`SELECT * FROM minion_jobs WHERE idempotency_key=$1 AND queue=$2
+          AND submission_authority->>'clientId'=$3 AND submission_authority->>'sourceId'=$4 FOR UPDATE`,
+          [key, QUEUE, v.clientId, v.sourceId]);
+        if (!row) throw new OperationError('idempotency_conflict', 'This task key is held by another queue or authority domain.');
         if (digest(authority(row, v)) !== digest(a)) throw new OperationError('idempotency_conflict', 'This retained task key names different original input.');
         return view(row);
       });
@@ -220,7 +253,7 @@ export function createAutopilotControlService(engine: BrainEngine, options: {
       });
     },
     complete: (bearer: string, lease: Lease) => finish(bearer, lease),
-    fail(bearer: string, lease: Lease, code: 'handler_failed' | 'deadline' | 'cancelled') {
+    async fail(bearer: string, lease: Lease, code: 'handler_failed' | 'deadline' | 'cancelled') {
       if (!['handler_failed', 'deadline', 'cancelled'].includes(code)) throw new OperationError('invalid_params', 'Invalid task failure category.');
       return finish(bearer, lease, code);
     },
