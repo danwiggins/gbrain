@@ -93,6 +93,8 @@ test/cycle-patterns.test.ts	patterns phase wiring	9	readFileSync
 test/cycle-patterns.test.ts	patterns scope filter	7	readFileSync
 test/cycle-phase-deadline-drift.test.ts	propose_takes deadline < job timeout (#4168)	4	readFileSync
 test/cycle/cycle-lock-ttl.test.ts	cycle lock TTL (T2 regression pin)	1	readFileSync
+test/deployment-http-ingress-policy.test.ts	(file-level)	2	readFileSync
+test/deployment-runtime-surface.test.ts	(file-level)	2	readFileSync
 test/destructive-guard.test.ts	FK-RESTRICT lifecycle (clientsReferencingSource + purge skip)	9	readFileSync
 test/destructive-guard.test.ts	assessDestructiveImpact	5	readFileSync
 test/destructive-guard.test.ts	formatters (display helpers)	4	readFileSync
