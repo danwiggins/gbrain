@@ -365,13 +365,13 @@ export async function runApplyMigrations(args: string[]): Promise<void> {
     try {
       const { runMigrations } = await import('../core/migrate.ts');
       const { loadConfig: lc, toEngineConfig } = await import('../core/config.ts');
-      const { createEngine } = await import('../core/engine-factory.ts');
+      const { createOperatorEngine } = await import('../core/engine-factory.ts');
       const cfg = lc();
       if (!cfg) {
         console.error('No brain configured for --force-schema.');
         process.exit(2);
       }
-      const eng = await createEngine(toEngineConfig(cfg));
+      const eng = await createOperatorEngine(toEngineConfig(cfg));
       await eng.connect(toEngineConfig(cfg));
       console.log('Running schema migrations from current config.version...');
       const result = await runMigrations(eng);
@@ -396,7 +396,7 @@ export async function runApplyMigrations(args: string[]): Promise<void> {
   try {
     const { LATEST_VERSION } = await import('../core/migrate.ts');
     const { loadConfig: lc, toEngineConfig } = await import('../core/config.ts');
-    const { createEngine } = await import('../core/engine-factory.ts');
+    const { createOperatorEngine } = await import('../core/engine-factory.ts');
     const cfg = lc();
     if (cfg) {
       // v0.36.x #1100: skip the pre-flight warning on PGLite. The probe
@@ -410,7 +410,7 @@ export async function runApplyMigrations(args: string[]): Promise<void> {
       if (skipPreflight) {
         dbProbe = { status: 'skipped', reason: 'pglite manages schema in-process' };
       } else {
-        const eng = await createEngine(toEngineConfig(cfg));
+        const eng = await createOperatorEngine(toEngineConfig(cfg));
         await eng.connect(toEngineConfig(cfg));
         const verStr = await eng.getConfig('version');
         const schemaVer = parseInt(verStr || '1', 10);

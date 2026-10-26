@@ -46,7 +46,7 @@ async function installGuard(engine: BrainEngine): Promise<void> {
 /** Compiled ordinary-runtime membrane, applied by every application factory. */
 export function deploymentRuntime(engine: BrainEngine): BrainEngine {
   const clones = new WeakMap<BrainEngine, BrainEngine>();
-  function wrap(target: BrainEngine): BrainEngine {
+  function wrap(target: BrainEngine, readOnly = false): BrainEngine {
     const prior = clones.get(target); if (prior) return prior;
     const proxy = new Proxy(Object.create(null) as BrainEngine, { get(_facade, key) {
       const actual = target;
@@ -66,6 +66,7 @@ export function deploymentRuntime(engine: BrainEngine): BrainEngine {
         if (opts?.signal?.aborted) throw new DOMException('aborted', 'AbortError');
         // No SQL parser heuristics: PostgreSQL/PGLite enforce the actual statement.
         // The first read fixes READ ONLY before any caller-controlled SQL runs.
+        if (readOnly) return actual.executeRaw(sql, params, opts);
         return actual.transaction(async tx => {
           await tx.executeRaw("SET TRANSACTION READ ONLY");
           await tx.executeRaw('SELECT 1');
@@ -73,7 +74,10 @@ export function deploymentRuntime(engine: BrainEngine): BrainEngine {
         });
       };
       if (key === 'transaction' || key === 'transactionDirect') return <T>(fn: (tx: BrainEngine) => Promise<T>) =>
-        actual[key](tx => fn(wrap(tx)));
+        actual[key](async tx => {
+          if (!readOnly) { await tx.executeRaw('SET TRANSACTION READ ONLY'); await tx.executeRaw('SELECT 1'); }
+          return fn(wrap(tx, true));
+        });
       if (key === 'withReservedConnection') return async <T>(fn: (connection: { executeRaw: BrainEngine['executeRaw'] }) => Promise<T>) =>
         fn({ executeRaw: proxy.executeRaw.bind(proxy) });
       if (typeof key === 'string' && (DEPLOYMENT_READ_METHODS.has(key) || ['registerBeforeDisconnect'].includes(key))) {

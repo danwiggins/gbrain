@@ -21,7 +21,7 @@
  */
 import { createHash } from 'crypto';
 import { loadConfig, toEngineConfig } from '../core/config.ts';
-import { createEngine } from '../core/engine-factory.ts';
+import { createOperatorEngine } from '../core/engine-factory.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { assertAllowedScopes } from '../core/scope.ts';
 import { generateToken, isUndefinedColumnError, isUndefinedTableError } from '../core/utils.ts';
@@ -50,8 +50,8 @@ async function withConfiguredSql<T>(
     process.exit(1);
   }
   const engineConfig = toEngineConfig(config);
-  const engine = await createEngine(engineConfig);
-  // v0.32: createEngine returns a disconnected instance. PostgresEngine's `sql`
+  const engine = await createOperatorEngine(engineConfig);
+  // v0.32: createOperatorEngine returns a disconnected instance. PostgresEngine's `sql`
   // getter falls back to `db.getConnection()` (the module-level singleton)
   // when `_sql` is unset, which throws "connect() has not been called" when
   // db.connect() was never invoked either. Auth commands never go through

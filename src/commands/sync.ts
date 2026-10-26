@@ -3471,7 +3471,8 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
           // already-connected engines on any one failure.
           for (let i = 0; i < workerCount; i++) {
             const eng = await createEngine({ engine: 'postgres' });
-            await eng.connect({ database_url: databaseUrl, poolSize: workerPoolSize });
+            const workerConfig = { database_url: databaseUrl, poolSize: workerPoolSize };
+            await eng.connect(workerConfig);
             workerEngines.push(eng);
           }
 

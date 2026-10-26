@@ -1,3 +1,4 @@
+import { persistenceEngine } from '../core/persistence/deployment-runtime.ts';
 /**
  * GBrain HTTP MCP server with OAuth 2.1.
  *
@@ -762,7 +763,7 @@ export interface AgentClientSpend {
 }
 
 export async function queryAgentClientSpend(engine: BrainEngine): Promise<AgentClientSpend[]> {
-  const sql = sqlQueryForEngine(engine);
+  const sql = sqlQueryForEngine(persistenceEngine(engine));
   const rows = await sql`
     SELECT
       c.client_id,
@@ -945,7 +946,7 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
   // a postgres.js singleton, so `gbrain serve --http` works against PGLite
   // brains too. The narrow SqlQuery contract is scalar-binds-only; JSONB
   // writes use executeRawJsonb (see mcp_request_log INSERT sites below).
-  const sql = sqlQueryForEngine(engine);
+  const sql = sqlQueryForEngine(persistenceEngine(engine));
 
   // Initialize OAuth provider. F12 cleanup: DCR-disable now flips a
   // constructor option instead of monkey-patching `_clientsStore` after
@@ -981,7 +982,7 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
 
   const oauthProvider = new GBrainOAuthProvider({
     sql,
-    transaction: fn => engine.transaction(tx => fn(sqlQueryForEngine(tx))),
+    transaction: fn => persistenceEngine(engine).transaction(tx => fn(sqlQueryForEngine(tx))),
     tokenTtl,
     dcrDisabled: !enableDcr,
     allowClientCredentialsDcr: enableDcrInsecure === true,
@@ -2006,7 +2007,7 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
       // preflight-decided (no in-tx 42703 retry).
       let dupClientId: string | null = null;
       let registered: RegisteredClient | undefined;
-      await engine.transaction(async (tx) => {
+      await persistenceEngine(engine).transaction(async (tx) => {
         await tx.executeRaw(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, [registerClientNameLockKey(name)]);
         const txSql = sqlQueryForEngine(tx);
         const dupRows = columns.has('deleted_at')
@@ -2418,7 +2419,7 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
       const latency = Date.now() - startTime;
       try {
         await executeRawJsonb(
-          engine,
+          persistenceEngine(engine),
           `INSERT INTO mcp_request_log (token_name, agent_name, operation, latency_ms, status, params)
            VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
           [authInfo.clientId, agentName, 'tools/list', latency, 'success'],
@@ -2446,7 +2447,7 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
         const latency = Date.now() - startTime;
         try {
           await executeRawJsonb(
-            engine,
+            persistenceEngine(engine),
             `INSERT INTO mcp_request_log (token_name, agent_name, operation, latency_ms, status, error_message, params)
              VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
             [authInfo.clientId, agentName, name, latency, 'error', `unknown_operation: ${name}`],
@@ -2487,7 +2488,7 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
         const latency = Date.now() - startTime;
         try {
           await executeRawJsonb(
-            engine,
+            persistenceEngine(engine),
             `INSERT INTO mcp_request_log (token_name, agent_name, operation, latency_ms, status, error_message, params)
              VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
             [authInfo.clientId, agentName, name, latency, 'denied_after_list', `insufficient_scope: requires '${requiredScope}'`],
@@ -2612,7 +2613,7 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
         const errorPayload = serializeError(e);
         try {
           await executeRawJsonb(
-            engine,
+            persistenceEngine(engine),
             `INSERT INTO mcp_request_log (token_name, agent_name, operation, latency_ms, status, error_message, params)
              VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
             [authInfo.clientId, agentName, name, latency, 'error', errorPayload.message],
@@ -2651,7 +2652,7 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
         const errStatus = requestLogStatusForResult(toolResult);
         try {
           await executeRawJsonb(
-            engine,
+            persistenceEngine(engine),
             `INSERT INTO mcp_request_log (token_name, agent_name, operation, latency_ms, status, error_message, params)
              VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
             [authInfo.clientId, agentName, name, latency, errStatus, errMsg],
@@ -2678,7 +2679,7 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
       const successStatus = requestLogStatusForResult(toolResult);
       try {
         await executeRawJsonb(
-          engine,
+          persistenceEngine(engine),
           `INSERT INTO mcp_request_log (token_name, agent_name, operation, latency_ms, status, params)
            VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
           [authInfo.clientId, agentName, name, latency, successStatus],
@@ -2962,7 +2963,7 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
         const latency = Date.now() - startTime;
         try {
           await executeRawJsonb(
-            engine,
+            persistenceEngine(engine),
             `INSERT INTO mcp_request_log (token_name, agent_name, operation, latency_ms, status, params)
              VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
             [authInfo.clientId, agentName, 'webhook_ingest', latency, 'success'],

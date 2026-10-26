@@ -7,7 +7,7 @@ import { registerChatUsageSink, makeEngineChatUsageSink } from './ai/chat-usage.
  * Create an engine instance based on config.
  * Uses dynamic imports so PGLite WASM is never loaded for Postgres users.
  */
-export async function createEngine(config: EngineConfig): Promise<BrainEngine> {
+async function createOperatorEngineInternal(config: EngineConfig): Promise<BrainEngine> {
   const engineType = config.engine || 'postgres';
 
   const engine = await (async (): Promise<BrainEngine> => {
@@ -44,5 +44,14 @@ export async function createEngine(config: EngineConfig): Promise<BrainEngine> {
     await origDisconnect();
   };
 
-  return deploymentRuntime(engine);
+  return engine;
+}
+
+/** Ordinary application runtime: compiled policy cannot be selected by config. */
+export async function createEngine(config: EngineConfig): Promise<BrainEngine> {
+  return deploymentRuntime(await createOperatorEngineInternal(config));
+}
+/** Explicit isolated schema/bootstrap lifecycle. Never pass to ordinary handlers. */
+export async function createOperatorEngine(config: EngineConfig): Promise<BrainEngine> {
+  return createOperatorEngineInternal(config);
 }

@@ -40,9 +40,14 @@ export function denyUncoordinatedUpload(): never {
 }
 
 /** All registry callers, including unrestricted OAuth clients and local agents. */
-export function assertDeploymentOperation(operation: { name: string; scope?: string }, params: Record<string, unknown>): void {
-  if (operation.name === 'request_tools' && params.mutating === true) {
+export function assertDeploymentOperation(operation: { name: string; scope?: string; mutating?: boolean }, params: Record<string, unknown>): void {
+  if (operation.name === 'request_tools' && params.surface !== undefined) {
     throw new OperationError('permission_denied', 'Dynamic mutation-surface enrollment is disabled by deployment policy.');
+  }
+  if (operation.name === 'think' && !params.save && !params.take) return;
+  if (operation.name === 'request_tools' && params.surface === undefined) return;
+  if (operation.mutating === true && !PAGE_MUTATIONS.has(operation.name)) {
+    throw new OperationError('permission_denied', 'This mutating operation has no reviewed durable persistence contract.');
   }
   if (operation.scope !== 'read' && operation.scope !== undefined && !PAGE_MUTATIONS.has(operation.name)) {
     throw new OperationError('permission_denied', 'This operation is disabled pending a reviewed durable persistence contract.');

@@ -24,7 +24,7 @@
 import { execSync } from 'child_process';
 
 import { loadConfig, toEngineConfig } from '../../core/config.ts';
-import { createEngine } from '../../core/engine-factory.ts';
+import { createOperatorEngine } from '../../core/engine-factory.ts';
 
 /** Default wall-clock guard for in-process initSchema. Matches the 600s cap
  *  the old `execSync('gbrain init --migrate-only', { timeout: 600_000 })` used,
@@ -52,7 +52,7 @@ export class MigrateOnlyError extends Error {
 /**
  * Bring the configured brain's schema to head, in-process. Mirrors what
  * `gbrain init --migrate-only` did via subprocess: configureGateway →
- * createEngine → connect → initSchema → disconnect. Idempotent (initSchema is
+ * createOperatorEngine → connect → initSchema → disconnect. Idempotent (initSchema is
  * a no-op when already at head). Throws `MigrateOnlyError` on no-config or
  * timeout so callers report a failed phase rather than hanging.
  */
@@ -77,7 +77,7 @@ export async function runMigrateOnlyCore(opts?: { timeoutMs?: number }): Promise
   });
 
   const timeoutMs = opts?.timeoutMs ?? MIGRATE_ONLY_TIMEOUT_MS;
-  const engine = await createEngine(toEngineConfig(config));
+  const engine = await createOperatorEngine(toEngineConfig(config));
   try {
     await engine.connect(toEngineConfig(config));
     const { runInitSchemaWithRetry } = await import('../../core/init-schema-retry.ts');

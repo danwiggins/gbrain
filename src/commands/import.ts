@@ -743,7 +743,8 @@ export async function runImport(
           for (let i = 0; i < actualWorkers; i++) {
             if (signal?.aborted) break;
             const eng = await createEngine({ engine: 'postgres' });
-            await eng.connect({ database_url: databaseUrl, poolSize: workerPoolSize });
+            const workerConfig = { database_url: databaseUrl, poolSize: workerPoolSize };
+            await eng.connect(workerConfig);
             workerEngines.push(eng);
           }
 

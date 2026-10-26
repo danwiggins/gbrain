@@ -1,3 +1,4 @@
+import { persistenceEngine } from '../core/persistence/deployment-runtime.ts';
 /**
  * HTTP transport for `gbrain serve --http` (legacy bearer-auth path).
  *
@@ -172,7 +173,7 @@ export async function startHttpTransport(opts: HttpTransportOptions) {
   // and PGLite carry access_tokens + mcp_request_log in their schemas
   // (pglite-schema.ts:478,495 and schema.sql), so the legacy bearer-auth
   // path works on either engine without a postgres.js singleton.
-  const sql = sqlQueryForEngine(engine);
+  const sql = sqlQueryForEngine(persistenceEngine(engine));
 
   // Classified reason for the /health degraded payload — read-only on the
   // stored startup error, wrapped so a classifier bug degrades to a generic
