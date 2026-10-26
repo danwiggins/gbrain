@@ -93,9 +93,9 @@ test('all existing generic leaf transitions remain positive alongside private wo
 
 // A JSONB string containing serialized JSON is malformed durable authority,
 // distinct from an adapter returning a JSON object's textual representation.
-test('malformed scalar authority cannot pass generic leaf mutation or the legacy inventory gate', async () => {
+test.each(['autopilot_extraction', 'application'])('malformed JSONB scalar %s authority cannot pass mutation or the inventory gate', async kind => {
   const id = await seed('default', 'application');
-  const encodedPrivate = JSON.stringify({ version: 1, kind: 'autopilot_extraction' });
+  const encodedPrivate = JSON.stringify({ version: 1, kind });
   await engine.executeRaw('UPDATE minion_jobs SET submission_authority=to_jsonb($1::text) WHERE id=$2', [encodedPrivate, id]);
   const [type] = await engine.executeRaw<{ authority_type: string }>(
     'SELECT jsonb_typeof(submission_authority) AS authority_type FROM minion_jobs WHERE id=$1', [id]);
