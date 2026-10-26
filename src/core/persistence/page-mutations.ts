@@ -16,7 +16,9 @@ import { parseMutationPrecondition } from './preconditions.ts';
 import { assertPurgeParams } from './purge-params.ts';
 import type { Principal } from './model.ts';
 import { normalizeSubagentPageInput } from './page-input.ts';
+import { jsonBytes } from './digest.ts';
 import { assertDeploymentMutation } from './deployment-policy.ts';
+import { isDirectLinkMutation, normalizeDirectLinkIntent, DIRECT_LINK_TERMINAL_BYTES } from './direct-links.ts';
 
 export async function requestPrincipalForContext(ctx: OperationContext): Promise<Principal> {
   if (ctx.auth?.principal) return { ...ctx.auth.principal };
@@ -63,7 +65,8 @@ export async function submitPageMutation(ctx: OperationContext,
   const [source] = await ctx.engine.executeRaw<{ incarnation: string; archived: boolean; local_path: string | null }>(
     'SELECT incarnation,archived,local_path FROM sources WHERE id=$1', [sourceId]);
   if (!source || source.archived) throw new OperationError('source_changed', 'The write source is not active.');
-  let slug = typeof p.slug === 'string' ? p.slug.toLowerCase() : '';
+  const slugParam = isDirectLinkMutation(input.operation) ? p.from : p.slug;
+  let slug = typeof slugParam === 'string' ? slugParam.toLowerCase() : '';
   const intent = ['takes_add','takes_update','takes_supersede','takes_resolve'].includes(input.operation)
     ? await (await import('./takes-prepare.ts')).normalizeTakesIntent(ctx,p) : { ...p };
   delete intent.request_id;
@@ -97,6 +100,10 @@ export async function submitPageMutation(ctx: OperationContext,
   if (ctx.remote !== false) Object.assign(intent, { source_kind: `mcp:${input.operation}`, source_uri: null, ingested_via: `mcp:${input.operation}` });
   const authority = await submissionAuthority(ctx, input.operation, sourceId, source.incarnation, slug);
   const snapshot = await ctx.engine.readPageSnapshot(slug, { sourceId, includeDeleted: true });
+  if (isDirectLinkMutation(input.operation)) {
+    const target = await normalizeDirectLinkIntent({ ...ctx, sourceId }, input.operation, intent, snapshot, authority);
+    authority.directLinkTarget = target;
+  }
   let binding = await getWorktreeBinding(ctx.engine, sourceId);
   const sandbox = ctx.viaSubagent === true && !(ctx.allowedSlugPrefixes?.length);
   const configuredWriteThrough = !/^(false|0|off|no)$/i.test(await ctx.engine.getConfig('sync.write_through') ?? 'true');
@@ -123,6 +130,7 @@ export async function submitPageMutation(ctx: OperationContext,
   }
   const row = await admitWrite(ctx.engine, { principal, operation: input.operation, sourceId, sourceIncarnation: source.incarnation,
     slug, pageId: snapshot?.page.id ?? null, requestId, callerIntent, intent, authority,
+    ...(isDirectLinkMutation(input.operation) ? { terminalReservation: DIRECT_LINK_TERMINAL_BYTES + jsonBytes(authority) } : {}),
     worktreeId: writeThrough ? binding?.worktree_id : null, topologyGeneration: writeThrough ? binding?.topology_generation : null });
   return writeResponse(await waitForWrite(ctx.engine, row, ctx.config, input.waitMs));
 }

@@ -15,6 +15,7 @@ export function assertDeploymentForce(force: unknown): void {
 const PAGE_MUTATIONS = new Set([
   'put_page', 'capture', 'delete_page', 'restore_page', 'revert_version',
   'add_tag', 'remove_tag', 'add_timeline_entry', 'remember', 'forget', 'forget_fact',
+  'add_link', 'remove_link',
   'takes_add', 'takes_update', 'takes_supersede', 'takes_resolve',
 ]);
 const SYNC_KINDS = new Set(['managed_sync_import', 'managed_sync_delete', 'managed_sync_checkpoint']);

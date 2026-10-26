@@ -5,6 +5,7 @@ import { OperationError } from '../ops/contract.ts';
 import { PersistenceConsumer, type PrepareMutation } from './consumer.ts';
 import { preparePageMutation } from './page-prepare.ts';
 import { prepareSemanticPageMutation } from './semantic-pages.ts';
+import { isDirectLinkMutation, prepareDirectLinkMutation } from './direct-links.ts';
 import { getWriteRequestById, receiptFor } from './journal.ts';
 import { isTerminal, type WriteRequest } from './model.ts';
 import { isWriteErrorCode, type WriteReceipt } from './types.ts';
@@ -22,6 +23,7 @@ export function startPersistenceConsumer(engine: BrainEngine, config: GBrainConf
     return prior.consumer;
   }
   const consumer = new PersistenceConsumer(engine, config, async (e, row, cfg) => {
+    if (isDirectLinkMutation(row.operation)) return prepareDirectLinkMutation(e, row);
     const registered = preparers.get(row.operation);
     if (registered) return registered(e, row, cfg);
     if (row.operation === 'submit_job' && String(row.intent?.kind).startsWith('managed_sync_')) return (await import('./sync-prepare.ts')).prepareManagedSyncMutation(e, row, cfg);

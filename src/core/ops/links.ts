@@ -1,4 +1,6 @@
-import { assertUnmanagedCanonicalWriter } from '../persistence/maintenance.ts';
+import { submitPageMutation } from '../persistence/page-mutations.ts';
+import { PAGE_MUTATION_PARAMS } from '../persistence/params.ts';
+import { MANAGED_LINK_SOURCES, validateDirectLinkParams } from '../persistence/direct-links.ts';
 /**
  * Links + graph operation cluster — pure move from operations.ts (v0.46.x
  * tranche 1). MANAGED_LINK_SOURCES stays exported (test suite + operations.ts
@@ -8,27 +10,16 @@ import { assertUnmanagedCanonicalWriter } from '../persistence/maintenance.ts';
  * '../operations.ts' here (cycle).
  */
 
-import { OperationError, type Operation } from './contract.ts';
+import { type Operation } from './contract.ts';
 import {
   enforceClientSlugFence,
   linkReadScopeOpts,
   readPolicyOpts,
-  reclassifyMutationTimePageMiss,
-  requireWritablePage,
   sourceScopeOpts,
 } from './context.ts';
-import { PageMissingError } from '../engine-errors.ts';
 import { TRAVERSE_PATH_ROW_CAP } from '../engine-constants.ts';
 // #4224: flag-gated cross-source identity union for the link read ops.
 import { unionLinksAcrossIdentity } from '../entity-identity.ts';
-// #4655: write-time pack vocabulary enforcement for explicit link verbs.
-import {
-  loadActivePackForWriteVocabulary,
-  packDeclaresLinkType,
-  undeclaredLinkTypeMessage,
-  undeclaredLinkTypeSuggestion,
-} from '../schema-pack/write-vocabulary.ts';
-
 // --- Links ---
 
 /**
@@ -41,12 +32,13 @@ import {
  * never cleans (see src/schema.sql). `manual` is intentionally absent — it IS
  * the user-facing provenance and the default for omitted link_source.
  */
-export const MANAGED_LINK_SOURCES = ['markdown', 'frontmatter', 'mentions', 'wikilink-resolved'];
+export { MANAGED_LINK_SOURCES };
 
 const add_link: Operation = {
   name: 'add_link',
-  description: 'Create link between pages',
+  description: 'Conditionally create or update one same-source manual/custom link. The outgoing page revision is required; the target is a reference.',
   params: {
+    ...PAGE_MUTATION_PARAMS,
     from: { type: 'string', required: true, description: "Slug of the page the link originates from (the edge renders on this page), e.g. 'people/alice-example'. These are page slugs — there is no `source`/`target` pair." },
     to: { type: 'string', required: true, description: "Slug of the page the link points to, e.g. 'companies/acme-example'." },
     link_type: { type: 'string', description: 'Link type (e.g., invested_in, works_at). When the active schema pack declares a link vocabulary, an explicit link_type must be one of its declared verbs (undeclared verbs are rejected, also under dry_run). Omitted = untyped edge.' },
@@ -56,94 +48,31 @@ const add_link: Operation = {
   mutating: true,
   scope: 'write',
   handler: async (ctx, p) => {
-    // Client fence on the `from` endpoint only: the edge originates from
-    // (and renders on) the from page; linking TO a page outside the
-    // binding is a reference, not a mutation of the target.
     enforceClientSlugFence(ctx, p.from as string, 'add_link');
-    // #4655: an EXPLICIT link verb must be declared by the active pack (when
-    // one resolves — best-effort, no pack means no vocabulary to enforce).
-    // Runs before the dry-run return so a dry run previews the rejection.
-    // Omitted/empty link_type stays unchecked (the untyped-edge default).
-    const linkType = typeof p.link_type === 'string' ? p.link_type : '';
-    if (linkType.length > 0) {
-      const activePack = await loadActivePackForWriteVocabulary(ctx);
-      if (activePack && !packDeclaresLinkType(activePack, linkType)) {
-        throw new OperationError(
-          'invalid_params',
-          undeclaredLinkTypeMessage(linkType, activePack, 'add_link'),
-          undeclaredLinkTypeSuggestion(activePack),
-        );
-      }
-    }
+    validateDirectLinkParams('add_link', p);
     if (ctx.dryRun) return { dry_run: true, action: 'add_link', from: p.from, to: p.to };
-    await assertUnmanagedCanonicalWriter(ctx.engine, 'add_link');
-    // v114 (#1941): default omitted provenance to 'manual' (NOT the engine's
-    // 'markdown' default) so hand/tool-created CLI edges are honestly manual,
-    // and forbid forging the reconciliation-managed built-ins.
-    const linkSource = ((p.link_source as string) || 'manual').trim();
-    if (MANAGED_LINK_SOURCES.includes(linkSource)) {
-      throw new Error(
-        `link_source '${linkSource}' is reconciliation-managed and cannot be set manually; ` +
-        `use 'manual' (the default) or a custom kebab tag like 'citation-graph'`,
-      );
-    }
-    // v0.31.8 (D7): single ctx.sourceId scopes both endpoints + origin. Cross-
-    // source link creation is out of scope for this wave; use the engine API
-    // directly for that edge case.
-    const linkOpts = ctx.sourceId
-      ? { fromSourceId: ctx.sourceId, toSourceId: ctx.sourceId, originSourceId: ctx.sourceId }
-      : undefined;
-    // #4109: per-endpoint source-boundary diagnostics before the mutation.
-    await requireWritablePage(ctx, p.from as string, 'add_link', 'from');
-    await requireWritablePage(ctx, p.to as string, 'add_link', 'to');
-    try {
-      await ctx.engine.addLink( // gbrain-allow-direct-insert: add_link MCP op is the explicit canonical surface for manual link creation; auto-link reconciliation runs separately via auto_link post-hook
-        p.from as string, p.to as string,
-        (p.context as string) || '', linkType,
-        linkSource, undefined, undefined,
-        linkOpts,
-      );
-    } catch (error) {
-      // An endpoint hard-deleted between preflight and mutation: reclassify
-      // the typed engine miss instead of surfacing it as internal_error.
-      if (error instanceof PageMissingError) {
-        return reclassifyMutationTimePageMiss(ctx, error.slug, 'add_link', error.endpoint);
-      }
-      throw error;
-    }
-    return { status: 'ok' };
+    return submitPageMutation(ctx, { operation: 'add_link', params: p });
   },
   cliHints: { name: 'link', aliases: ['link-add'], positional: ['from', 'to'] },
 };
 
 const remove_link: Operation = {
   name: 'remove_link',
-  description: 'Remove link between pages',
+  description: 'Conditionally remove one same-source manual/custom link. Explicit link_type (empty for untyped), link_source and outgoing page revision are required. Managed/wildcard removal is disabled.',
   params: {
+    ...PAGE_MUTATION_PARAMS,
     from: { type: 'string', required: true, description: 'Slug of the page the link originates from (same endpoint order as add_link).' },
     to: { type: 'string', required: true, description: 'Slug of the page the link points to.' },
-    link_type: { type: 'string', description: 'Only remove edges of this link type (omit = all types)' },
-    link_source: { type: 'string', description: 'Only remove edges of this provenance (e.g. citation-graph); omit = any provenance' },
+    link_type: { type: 'string', required: true, description: 'Exact link type; pass an empty string for an untyped edge. Wildcards are disabled.' },
+    link_source: { type: 'string', required: true, description: 'Exact manual/custom provenance. Managed provenance and wildcard removal are disabled; edit the origin page content instead.' },
   },
   mutating: true,
   scope: 'write',
   handler: async (ctx, p) => {
     enforceClientSlugFence(ctx, p.from as string, 'remove_link');
+    validateDirectLinkParams('remove_link', p);
     if (ctx.dryRun) return { dry_run: true, action: 'remove_link', from: p.from, to: p.to };
-    await assertUnmanagedCanonicalWriter(ctx.engine, 'remove_link');
-    const linkOpts = ctx.sourceId
-      ? { fromSourceId: ctx.sourceId, toSourceId: ctx.sourceId }
-      : undefined;
-    // #4527: report how many edges actually died — an unconditional
-    // `{ status: 'ok' }` made a zero-match delete (typo'd slug, wrong
-    // link_type, already removed) indistinguishable from a real removal.
-    const removed = await ctx.engine.removeLink(
-      p.from as string, p.to as string,
-      (p.link_type as string) || undefined,
-      (p.link_source as string) || undefined,
-      linkOpts,
-    );
-    return { status: 'ok', removed };
+    return submitPageMutation(ctx, { operation: 'remove_link', params: p });
   },
   cliHints: { name: 'unlink', aliases: ['link-rm'], positional: ['from', 'to'] },
 };

@@ -94,6 +94,12 @@ export async function authorizeStoredRequest(engine: SqlEngine, row: WriteReques
   if (!source || source.archived || source.incarnation !== row.source_incarnation) throw new OperationError('source_changed', 'The accepted source is no longer active.');
   await authorizeWrite(engine, row.authority, row.operation, row.slug, lock);
   await authorizePageVisibility(engine, row.authority, row.slug);
+  if (row.operation === 'add_link' || row.operation === 'remove_link') {
+    const target = row.authority.directLinkTarget;
+    if (!target || typeof target.slug !== 'string' || !Number.isSafeInteger(target.pageId)) deny('The link receipt lost its retained target authority.');
+    // Referencing a target does not mutate it or require its write prefix.
+    await authorizePageVisibility(engine, row.authority, target.slug);
+  }
   if (row.authority.remote && ['takes_add', 'takes_update', 'takes_resolve', 'takes_supersede'].includes(row.operation)) {
     await authorizeStoredTakeHolders(engine, row);
   }
