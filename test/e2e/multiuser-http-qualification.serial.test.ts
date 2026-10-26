@@ -202,9 +202,10 @@ test('native client_credentials HTTP contract, authorization, attribution and re
       expect(forced.isError).toBe(true);
       expect(decoded(forced).error).toBe('permission_denied');
     }
-    const foreign = await call(b, 'get_write_request', { request_id: create.request_id });
+    const foreign = await call(a, 'get_write_request', { request_id: update.request_id });
     expect(foreign.isError).toBe(true);
     expect(decoded(foreign).error).toBe('not_found');
+    expect(decoded(await call(b, 'get_write_request', { request_id: create.request_id })).slug).toBe('qualification/b-same-key');
     expect(decoded(await call(a, 'get_write_request', { request_id: create.request_id })).state).toBe('committed');
     const versions = decoded(await call(b, 'get_versions', { slug: create.slug }));
     expect(versions.some((v: any) => v.compiled_truth === 'First shared body')).toBe(true);
