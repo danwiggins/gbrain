@@ -125,12 +125,20 @@ export async function qualifyAuthenticatedHttpLinks(call: Call, a: string, b: st
   // The authorized edge remains visible; A's foreign origin identity is redacted, while B's federated grant resolves it.
   const originBefore = await successful(b, 'get_page', { slug: originOwner });
   const fromBefore = await successful(b, 'get_page', { slug: originFrom });
-  const redacted = await successful(a, 'get_links', { slug: originFrom });
+  const redactedReply = await call(a, 'get_links', { slug: originFrom });
+  expect(redactedReply.isError).not.toBe(true);
+  expect(JSON.stringify(redactedReply)).not.toContain(originOwner);
+  expect(JSON.stringify(redactedReply)).not.toContain('neighboring');
+  const redacted = payload(redactedReply);
   expect(redacted).toHaveLength(1);
   expect(redacted[0]).toMatchObject({ from_slug: originFrom, from_source_id: 'default', to_slug: originTo, to_source_id: 'default', link_source: protectedSource, context: originContext });
   expect(redacted[0].origin_slug ?? null).toBeNull();
   expect(redacted[0].origin_source_id ?? null).toBeNull();
-  const redactedIncoming = await successful(a, 'get_backlinks', { slug: originTo });
+  const redactedIncomingReply = await call(a, 'get_backlinks', { slug: originTo });
+  expect(redactedIncomingReply.isError).not.toBe(true);
+  expect(JSON.stringify(redactedIncomingReply)).not.toContain(originOwner);
+  expect(JSON.stringify(redactedIncomingReply)).not.toContain('neighboring');
+  const redactedIncoming = payload(redactedIncomingReply);
   expect(redactedIncoming).toHaveLength(1);
   expect(redactedIncoming[0]).toMatchObject({ from_slug: originFrom, from_source_id: 'default', to_slug: originTo, to_source_id: 'default', context: originContext });
   expect(redactedIncoming[0].origin_slug ?? null).toBeNull();
