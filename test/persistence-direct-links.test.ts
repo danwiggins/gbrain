@@ -1,0 +1,149 @@
+﻿import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { randomUUID } from 'node:crypto';
+import { PGLiteEngine } from '../src/core/pglite-engine.ts';
+import { createEngine } from '../src/core/engine-factory.ts';
+import type { BrainEngine } from '../src/core/engine.ts';
+import type { OperationContext } from '../src/core/ops/contract.ts';
+import { operationsByName } from '../src/core/operations.ts';
+import { submitPageMutation } from '../src/core/persistence/page-mutations.ts';
+import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
+
+// Executable gap evidence, not qualification of the legacy link writer. The
+// unwrapped engine below exists only as an isolated in-memory fixture.
+let fixture: PGLiteEngine;
+let runtime: BrainEngine;
+const scope = { sourceId: 'link-probe' };
+const endpoints = { fromSourceId: scope.sourceId, toSourceId: scope.sourceId, originSourceId: scope.sourceId };
+const context = (engine: BrainEngine, sourceId = scope.sourceId): OperationContext => ({
+  engine, sourceId, remote: false, dryRun: false, config: { engine: 'pglite' },
+  logger: { info() {}, warn() {}, error() {} },
+});
+const put = (engine: BrainEngine, sourceId: string, slug: string, content: string, expected_revision?: string) =>
+  submitPageMutation(context(engine, sourceId), { operation: 'put_page', params: {
+    slug, content: `---\ntype: note\ntitle: Link probe\n---\n${content}`, request_id: randomUUID(),
+    ...(expected_revision ? { expected_revision } : {}),
+  } });
+
+beforeAll(async () => {
+  fixture = new PGLiteEngine();
+  await fixture.connect({}); await fixture.initSchema();
+  await fixture.executeRaw("INSERT INTO sources(id,name) VALUES('link-probe','Link probe'),('foreign-probe','Foreign probe')");
+  await fixture.setConfig('sync.write_through', 'false');
+  for (const sourceId of ['link-probe', 'foreign-probe']) {
+    for (const slug of ['from', 'to', 'origin']) {
+      await fixture.putPage(slug, { title: 'Link probe', type: 'note', compiled_truth: 'Original body' }, { sourceId });
+    }
+  }
+  runtime = await createEngine({ engine: 'pglite' });
+  await runtime.connect({ engine: 'pglite' }); await runtime.initSchema();
+  await put(runtime, 'default', 'from', 'Origin body');
+  await put(runtime, 'default', 'to', 'Target body');
+}, 120_000);
+
+afterAll(async () => {
+  for (const engine of [fixture, runtime]) {
+    if (engine) { await disposePersistenceConsumer(engine); await engine.disconnect(); }
+  }
+});
+
+test('candidate primitives deduplicate a row but stale context replacement has no relationship revision or history', async () => {
+  const from = (await fixture.readPageSnapshot('from', scope))!;
+  const target = (await fixture.readPageSnapshot('to', scope))!;
+  await fixture.addLink('from', 'to', 'First context', 'related', 'manual', undefined, undefined, endpoints);
+  const version = await fixture.createVersion('from', scope);
+  await fixture.addLink('from', 'to', 'First context', 'related', 'manual', undefined, undefined, endpoints);
+  expect(await fixture.getLinks('from', scope)).toHaveLength(1);
+  // A stale caller still holds the same advertised page revision. Upsert can
+  // replace context without any CAS input, new revision, or retained old context.
+  await fixture.addLink('from', 'to', 'Stale replacement', 'related', 'manual', undefined, undefined, endpoints);
+  expect((await fixture.getLinks('from', scope))[0].context).toBe('Stale replacement');
+  expect((await fixture.readPageSnapshot('from', scope))!.revision).toBe(from.revision);
+  expect((await fixture.readPageSnapshot('to', scope))!.revision).toBe(target.revision);
+  expect(JSON.stringify(version)).not.toContain('First context');
+  expect(await fixture.executeRaw("SELECT id FROM persistence_requests WHERE operation IN ('add_link','remove_link')")).toHaveLength(0);
+  expect(await fixture.removeLink('from', 'to', 'related', 'manual', endpoints)).toBe(1);
+  expect((await fixture.readPageSnapshot('from', scope))!.revision).toBe(from.revision);
+});
+
+test('page-version revert cannot recover a removed direct relationship', async () => {
+  await fixture.addLink('from', 'to', 'Retain this relationship', 'restore-probe', 'manual', undefined, undefined, endpoints);
+  const before = (await fixture.readPageSnapshot('from', scope))!;
+  const version = await fixture.createVersion('from', scope);
+  await fixture.removeLink('from', 'to', 'restore-probe', 'manual', endpoints);
+  const edited = await put(fixture, scope.sourceId, 'from', 'Replacement body', before.revision);
+  const result = await submitPageMutation(context(fixture), { operation: 'revert_version', params: {
+    slug: 'from', version_id: version.id, expected_revision: edited.revision, request_id: randomUUID(),
+  } });
+  expect(result.state).toBe('committed');
+  expect((await fixture.readPageSnapshot('from', scope))!.page.compiled_truth).toBe(before.page.compiled_truth);
+  expect((await fixture.getLinks('from', scope)).some(link => link.link_type === 'restore-probe')).toBe(false);
+});
+
+test('wildcard remove includes managed provenance and foreign-origin edges while scalar endpoint scope stays exact', async () => {
+  await fixture.addLink('from', 'to', 'Manual', 'wildcard-probe', 'manual', undefined, undefined, endpoints);
+  await fixture.addLink('from', 'to', 'Managed origin', 'wildcard-probe', 'frontmatter', 'origin', 'related', endpoints);
+  await fixture.addLink('from', 'to', 'Foreign origin', 'wildcard-probe', 'frontmatter', 'origin', 'related', {
+    ...endpoints, originSourceId: 'foreign-probe',
+  });
+  await fixture.addLink('from', 'to', 'Foreign endpoints', 'wildcard-probe', 'manual', undefined, undefined, {
+    fromSourceId: 'foreign-probe', toSourceId: 'foreign-probe',
+  });
+  const from = (await fixture.readPageSnapshot('from', scope))!;
+  const target = (await fixture.readPageSnapshot('to', scope))!;
+  expect(await fixture.removeLink('from', 'to', undefined, undefined, endpoints)).toBe(3);
+  expect(await fixture.getLinks('from', scope)).toHaveLength(0);
+  expect(await fixture.getLinks('from', { sourceId: 'foreign-probe' })).toHaveLength(1);
+  expect((await fixture.readPageSnapshot('from', scope))!.revision).toBe(from.revision);
+  expect((await fixture.readPageSnapshot('to', scope))!.revision).toBe(target.revision);
+});
+
+test('factory direct-link requests commit one edge, advance only outgoing revision and replay original identity', async () => {
+  const ctx = context(runtime, 'default');
+  const from = (await runtime.readPageSnapshot('from', { sourceId: 'default' }))!;
+  const target = (await runtime.readPageSnapshot('to', { sourceId: 'default' }))!;
+  const params = { from: 'from', to: 'to', context: 'Original context', request_id: randomUUID(), expected_revision: from.revision };
+  const committed = await operationsByName.add_link!.handler(ctx, params) as Record<string, any>;
+  expect(committed.state).toBe('committed');
+  expect(committed.revision).not.toBe(from.revision);
+  expect(committed.relationship).toMatchObject({ from_page_id: from.page.id, to_page_id: target.page.id, before: null, after: { context: 'Original context', link_source: 'manual', link_type: '' } });
+  expect((await runtime.readPageSnapshot('to', { sourceId: 'default' }))!.revision).toBe(target.revision);
+  await disposePersistenceConsumer(runtime);
+  const replay = await operationsByName.add_link!.handler(ctx, params) as Record<string, unknown>;
+  expect(replay.request_id).toBe(params.request_id); expect(replay.revision).toBe(committed.revision);
+  expect(await runtime.getLinks('from', { sourceId: 'default' })).toHaveLength(1);
+  await expect(operationsByName.add_link!.handler(ctx, { ...params, context: 'Changed intent' })).rejects.toMatchObject({ code: 'idempotency_conflict' });
+  await expect(operationsByName.add_link!.handler(ctx, { ...params, request_id: randomUUID(), context: 'Stale replacement' })).rejects.toMatchObject({ code: 'revision_conflict' });
+  const removal = { from: 'from', to: 'to', link_source: 'manual', link_type: '', request_id: randomUUID(), expected_revision: committed.revision };
+  const removed = await operationsByName.remove_link!.handler(ctx, removal) as Record<string, any>;
+  expect(removed.removed).toBe(1); expect(removed.relationship.before.context).toBe('Original context'); expect(removed.relationship.after).toBeNull();
+  expect((await operationsByName.remove_link!.handler(ctx, removal) as Record<string, unknown>).revision).toBe(removed.revision);
+  expect(await runtime.getLinks('from', { sourceId: 'default' })).toHaveLength(0);
+  // An inverse is a new conditional request, using retained history rather than
+  // silently replaying an old add over intervening content.
+  const recovered = await operationsByName.add_link!.handler(ctx, { from: 'from', to: 'to',
+    context: removed.relationship.before.context, link_source: 'manual', link_type: '',
+    expected_revision: removed.revision, request_id: randomUUID() }) as Record<string, any>;
+  expect(recovered.state).toBe('committed');
+  expect((await runtime.getLinks('from', { sourceId: 'default' }))[0].context).toBe('Original context');
+});
+
+test('missing revision, wildcards, managed provenance and oversize requests refuse before admission', async () => {
+  const ctx = context(runtime, 'default');
+  const from = (await runtime.readPageSnapshot('from', { sourceId: 'default' }))!;
+  const before = await runtime.executeRaw('SELECT id,state,digest FROM persistence_requests ORDER BY sequence');
+  const base = { from: 'from', to: 'to', expected_revision: from.revision, request_id: randomUUID() };
+  for (const [operation, params, code] of [
+    ['add_link', { from: 'from', to: 'to' }, 'revision_required'],
+    ['remove_link', base, 'invalid_params'],
+    ['remove_link', { ...base, link_source: 'manual' }, 'invalid_params'],
+    ['add_link', { ...base, link_source: 'frontmatter' }, 'invalid_params'],
+    ['remove_link', { ...base, link_source: 'markdown', link_type: '' }, 'invalid_params'],
+    ['add_link', { ...base, context: 'x'.repeat(8192) }, 'request_too_large'],
+  ] as const) await expect(operationsByName[operation]!.handler(ctx, params)).rejects.toMatchObject({ code });
+  // A generic journal caller cannot bypass the same shape, bounds or policy.
+  await expect(submitPageMutation(ctx, { operation: 'remove_link', params: base })).rejects.toMatchObject({ code: 'invalid_params' });
+  await expect(runtime.addLink('from', 'to', 'No bypass', 'related', 'manual')).rejects.toMatchObject({ code: 'writer_coordinator_required' });
+  await expect(runtime.removeLink('from', 'to')).rejects.toMatchObject({ code: 'writer_coordinator_required' });
+  expect(await runtime.executeRaw('SELECT id,state,digest FROM persistence_requests ORDER BY sequence')).toEqual(before);
+  expect((await runtime.readPageSnapshot('from', { sourceId: 'default' }))!.revision).toBe(from.revision);
+});

@@ -115,7 +115,7 @@ test('runtime policy cannot be relaxed by config and SQL triggers protect truste
 
 test('all registry callers deny unsupported semantic writers before provider or job work', async () => {
   for (engine of engines) {
-  for (const name of ['extract_entities','extract_facts','ontology_propose','log_ingest','add_link','remove_link',
+  for (const name of ['extract_entities','extract_facts','ontology_propose','log_ingest',
     'loops_close','loops_mute','loops_unmute','submit_job','submit_agent','file_upload','put_raw_data']) {
     const op = operationsByName[name]; expect(op, name).toBeDefined();
     await expect(op!.handler(ctx(), {})).rejects.toMatchObject({ code: 'permission_denied' });
