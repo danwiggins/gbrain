@@ -1,8 +1,6 @@
 import { persistenceEngine } from '../core/persistence/deployment-runtime.ts';
 /**
- * GBrain HTTP MCP server with OAuth 2.1.
- *
- * Combines:
+ * GBrain HTTP MCP server with OAuth 2.1:
  * - MCP SDK's mcpAuthRouter (OAuth endpoints: /authorize, /token, /register, /revoke)
  * - Custom client_credentials handler (SDK doesn't support CC grant)
  * - MCP tool calls at /mcp with bearer auth + scope enforcement
