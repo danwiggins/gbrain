@@ -1,5 +1,8 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { createEngine } from '../src/core/engine-factory.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
@@ -327,3 +330,29 @@ test('custom provenance cannot erase a foreign origin-owned edge', async () => {
   expect(await fixture.executeRaw('SELECT id FROM persistence_requests')).toEqual(before);
   expect((await fixture.getLinks('from', scope)).find(link => link.link_source === 'origin-probe')!.context).toBe('Foreign canonical ownership');
 });
+
+test('disk-backed PGLite reopen preserves the original link receipt and rejects stale new identities', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gbrain-direct-links-reopen-'));
+  const config = { engine: 'pglite' as const, database_path: join(dir, 'brain') };
+  let persistent = await createEngine(config);
+  try {
+    await persistent.connect(config); await persistent.initSchema();
+    const from = await put(persistent, 'default', 'persist/from', 'Persisted origin');
+    await put(persistent, 'default', 'persist/to', 'Persisted target');
+    const original = { from: 'persist/from', to: 'persist/to', context: 'Persisted edge context', expected_revision: from.revision, request_id: randomUUID() };
+    const committed = await operationsByName.add_link!.handler(context(persistent, 'default'), original) as Record<string, any>;
+    expect(committed.state).toBe('committed');
+    await disposePersistenceConsumer(persistent); await persistent.disconnect();
+    persistent = await createEngine(config); await persistent.connect(config);
+    const ctx = context(persistent, 'default');
+    const recovered = await operationsByName.add_link!.handler(ctx, original) as Record<string, any>;
+    expect(recovered.request_id).toBe(original.request_id); expect(recovered.revision).toBe(committed.revision);
+    expect(recovered.relationship).toEqual(committed.relationship);
+    expect(await persistent.getLinks('persist/from', { sourceId: 'default' })).toHaveLength(1);
+    await expect(operationsByName.add_link!.handler(ctx, { ...original, context: 'Changed after restart' })).rejects.toMatchObject({ code: 'idempotency_conflict' });
+    await expect(operationsByName.add_link!.handler(ctx, { ...original, request_id: randomUUID(), context: 'Stale after restart' })).rejects.toMatchObject({ code: 'revision_conflict' });
+  } finally {
+    await disposePersistenceConsumer(persistent); await persistent.disconnect();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 120_000);

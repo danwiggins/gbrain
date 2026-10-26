@@ -68,7 +68,7 @@ manual/custom provenance. Managed-origin changes retain their page-content path.
 `test/persistence-direct-links.test.ts` uses actual PGLite and factory-created
 ordinary engines. It covers commit/replay, changed-intent UUID conflict, stale
 revisions, exact empty-type removal, bounded history, original/current authority,
-foreign source refusal, target recreation, privacy after retained-input
+foreign source refusal, target recreation, disk-backed engine reopen, privacy after retained-input
 compaction, inverse recovery, reciprocal links and self-links. Separate legacy
 fixture probes demonstrate why primitive upsert/delete and page-version restore
 cannot supply this contract. Retention-window qualification uses only the
