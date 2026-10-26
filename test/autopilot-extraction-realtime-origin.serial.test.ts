@@ -166,6 +166,7 @@ test('generic v1 byte/child identities stay original and cannot be adopted as re
   const started = await generic.start(bearer, input()); const lease = (await generic.claim(bearer))!.lease!;
   const ready = await generic.discover(bearer, lease); const snap = await artifact(started.id, SNAPSHOT_FILE); const plan = await artifact(started.id, PLAN_FILE);
   expect(snap.version).toBe(1); expect(snap.origin).toBeUndefined(); expect(plan.version).toBe(1);
+  if (typeof ready.planDigest !== 'string') throw new Error('Expected actual frozen plan digest');
   expect(digest(buildExtractionPlan(snap, plan.outcome))).toBe(ready.planDigest);
   const bodyDigest = digest({ version: 1, snapshotDigest: digest(snap), outcome: plan.outcome });
   const hex = sha256(`autopilot-extraction-child-v1:${requestId}:${bodyDigest}:0`).slice(0, 32).split('');
