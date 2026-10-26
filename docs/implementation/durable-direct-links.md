@@ -7,7 +7,8 @@ canonical SQL, and unqualified transaction callbacks.
 
 ## Request and publication
 
-Both verbs require the UUID revision of the outgoing `from` page actually edited.
+Both verbs require a caller-generated request UUID persisted before delivery and
+the UUID revision of the outgoing `from` page actually edited.
 The source is selected through the existing scalar write-source resolver; readable
 foreign sources never become write authority. The target is a reference: it may
 be outside the outgoing page's slug-prefix grant, and no target-page revision or

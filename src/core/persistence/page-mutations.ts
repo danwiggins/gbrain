@@ -18,7 +18,7 @@ import type { Principal } from './model.ts';
 import { normalizeSubagentPageInput } from './page-input.ts';
 import { jsonBytes } from './digest.ts';
 import { assertDeploymentMutation } from './deployment-policy.ts';
-import { isDirectLinkMutation, normalizeDirectLinkIntent, DIRECT_LINK_TERMINAL_BYTES } from './direct-links.ts';
+import { isDirectLinkMutation, normalizeDirectLinkIntent, validateDirectLinkParams, DIRECT_LINK_TERMINAL_BYTES } from './direct-links.ts';
 
 export async function requestPrincipalForContext(ctx: OperationContext): Promise<Principal> {
   if (ctx.auth?.principal) return { ...ctx.auth.principal };
@@ -46,6 +46,7 @@ export async function submitPageMutation(ctx: OperationContext,
   ctx = { ...ctx, engine: persistenceEngine(ctx.engine) };
   assertPersistenceAccepting(ctx.engine);
   const p: Record<string, unknown> = { ...input.params, ...parseMutationPrecondition(input.params) };
+  if (isDirectLinkMutation(input.operation)) validateDirectLinkParams(input.operation, p);
   const requestId = typeof p.request_id === 'string' ? p.request_id : randomUUID();
   const sourceId = pageMutationSource(ctx, p, input.operation);
   await initializeLocalPersistence(ctx);

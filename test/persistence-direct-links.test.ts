@@ -141,7 +141,9 @@ test('missing revision, wildcards, managed provenance and oversize requests refu
   const before = await runtime.executeRaw('SELECT id,state,digest FROM persistence_requests ORDER BY sequence');
   const base = { from: 'from', to: 'to', expected_revision: from.revision, request_id: randomUUID() };
   for (const [operation, params, code] of [
-    ['add_link', { from: 'from', to: 'to' }, 'revision_required'],
+    ['add_link', { from: 'from', to: 'to', request_id: randomUUID() }, 'revision_required'],
+    ['add_link', { from: 'from', to: 'to', expected_revision: from.revision }, 'invalid_params'],
+    ['remove_link', { from: 'from', to: 'to', expected_revision: from.revision, link_source: 'manual', link_type: '' }, 'invalid_params'],
     ['remove_link', base, 'invalid_params'],
     ['remove_link', { ...base, link_source: 'manual' }, 'invalid_params'],
     ['add_link', { ...base, link_source: 'frontmatter' }, 'invalid_params'],
@@ -149,6 +151,7 @@ test('missing revision, wildcards, managed provenance and oversize requests refu
     ['add_link', { ...base, context: 'x'.repeat(8192) }, 'request_too_large'],
   ] as const) await expect(operationsByName[operation]!.handler(ctx, params)).rejects.toMatchObject({ code });
   // A generic journal caller cannot bypass the same shape, bounds or policy.
+  await expect(submitPageMutation(ctx, { operation: 'add_link', params: { from: 'from', to: 'to', expected_revision: from.revision } })).rejects.toMatchObject({ code: 'invalid_params' });
   await expect(submitPageMutation(ctx, { operation: 'remove_link', params: base })).rejects.toMatchObject({ code: 'invalid_params' });
   await expect(runtime.addLink('from', 'to', 'No bypass', 'related', 'manual')).rejects.toMatchObject({ code: 'writer_coordinator_required' });
   await expect(runtime.removeLink('from', 'to')).rejects.toMatchObject({ code: 'writer_coordinator_required' });

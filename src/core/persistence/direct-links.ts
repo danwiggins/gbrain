@@ -21,8 +21,9 @@ interface EdgeRow extends EdgeState { origin_page_id: number | null; resolution_
 export function isDirectLinkMutation(operation: string): boolean { return operation === 'add_link' || operation === 'remove_link'; }
 
 /** Shape only: a replay must not depend on today's vocabulary or live edge. */
-export function validateDirectLinkParams(operation: string, p: Record<string, unknown>): void {
+export function validateDirectLinkParams(operation: string, p: Record<string, unknown>, requireRequestId = true): void {
   const precondition = parseMutationPrecondition(p);
+  if (requireRequestId && !precondition.request_id) throw new OperationError('invalid_params', 'Direct links require a caller-generated request_id persisted before delivery; reuse it across retries.');
   if (!precondition.expected_revision) throw new OperationError('revision_required', 'Direct links require the revision of the outgoing page actually edited.');
   for (const endpoint of ['from', 'to']) {
     if (typeof p[endpoint] !== 'string') throw new OperationError('invalid_params', `A link requires a ${endpoint} page slug.`);
@@ -64,7 +65,7 @@ async function readEdge(engine: SqlEngine, sourceId: string, p: Record<string, u
 /** Freeze exact identities and historical edge bytes before durable admission. */
 export async function normalizeDirectLinkIntent(ctx: OperationContext, operation: string, p: Record<string, unknown>,
   snapshot: PageSnapshot | null, authority: WriteAuthority): Promise<NonNullable<WriteAuthority['directLinkTarget']>> {
-  validateDirectLinkParams(operation, p);
+  validateDirectLinkParams(operation, p, false);
   p.from = String(p.from).toLowerCase(); p.to = String(p.to).toLowerCase();
   p.link_type = p.link_type ?? ''; p.link_source = p.link_source ?? 'manual'; p.context = sanitizeForJsonb(String(p.context ?? ''));
   if (!snapshot || p.from !== snapshot.page.slug || snapshot.page.deleted_at) throw new OperationError('page_not_found', 'The outgoing link page is not active.');
@@ -88,7 +89,7 @@ export async function normalizeDirectLinkIntent(ctx: OperationContext, operation
 export async function prepareDirectLinkMutation(engine: BrainEngine, row: WriteRequest): Promise<PreparedMutation> {
   const p = row.intent;
   if (!p || !isDirectLinkMutation(row.operation)) throw new OperationError('storage_error', 'The direct-link request lost its retained intent.');
-  validateDirectLinkParams(row.operation, p);
+  validateDirectLinkParams(row.operation, p, false);
   const snapshot = await engine.readPageSnapshot(row.slug, { sourceId: row.source_id });
   if (!snapshot || snapshot.page.id !== row.page_id || snapshot.page.deleted_at) throw new OperationError('page_identity_changed', 'The outgoing page was removed or recreated.');
   assertPageRevision(snapshot, engineMutationPrecondition(parseMutationPrecondition(p)));

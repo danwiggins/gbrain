@@ -39,6 +39,7 @@ const add_link: Operation = {
   description: 'Conditionally create or update one same-source manual/custom link. The outgoing page revision is required; the target is a reference.',
   params: {
     ...PAGE_MUTATION_PARAMS,
+    request_id: { ...PAGE_MUTATION_PARAMS.request_id, required: true, description: 'Caller-generated UUID persisted before delivery. Reuse this exact key and original arguments after a lost response or restart.' },
     expected_revision: { ...PAGE_MUTATION_PARAMS.expected_revision, required: true, description: 'Revision of the outgoing from page actually edited. The target reference is not a target-page edit.' },
     from: { type: 'string', required: true, description: "Slug of the page the link originates from (the edge renders on this page), e.g. 'people/alice-example'. These are page slugs — there is no `source`/`target` pair." },
     to: { type: 'string', required: true, description: "Slug of the page the link points to, e.g. 'companies/acme-example'." },
@@ -66,6 +67,7 @@ const remove_link: Operation = {
   description: 'Conditionally remove one same-source manual/custom link. Explicit link_type (empty for untyped), link_source and outgoing page revision are required. Managed/wildcard removal is disabled.',
   params: {
     ...PAGE_MUTATION_PARAMS,
+    request_id: { ...PAGE_MUTATION_PARAMS.request_id, required: true, description: 'Caller-generated UUID persisted before delivery. Reuse this exact key and original arguments after a lost response or restart.' },
     expected_revision: { ...PAGE_MUTATION_PARAMS.expected_revision, required: true, description: 'Revision of the outgoing from page actually edited. The target reference is not a target-page edit.' },
     from: { type: 'string', required: true, description: 'Slug of the page the link originates from (same endpoint order as add_link).' },
     to: { type: 'string', required: true, description: 'Slug of the page the link points to.' },
