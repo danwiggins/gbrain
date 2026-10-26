@@ -518,7 +518,12 @@ test('delegated replay retains a live grant positive and refuses revocation befo
   const data = { prompt: 'fixture', model: 'anthropic:claude-sonnet-4-6', max_turns: 2,
     allowed_tools: grant.tools, allowed_slug_prefixes: grant.slugPrefixes, source_id: grant.sourceId,
     __owner_client_id: clientId, __delegation_grant: grant };
-  const original = await queue.add('subagent', data, {}, { allowProtectedSubmit: true, delegatedClientId: clientId });
+  // Coalescing hashes include explicit execution options. Seed the exact
+  // options that replay copies so its retained data comparison includes the
+  // native hash without conflating omitted and explicit option identities.
+  const replayOptions = { priority: 2, max_attempts: 2, backoff_type: 'fixed' as const, backoff_delay: 1000, backoff_jitter: 0 };
+  const original = await queue.add('subagent', data, replayOptions, { allowProtectedSubmit: true, delegatedClientId: clientId });
+  expect(original.data.__param_hash).toEqual(expect.stringMatching(/^[a-f0-9]{64}$/));
   expect((await queue.claim('fixture-lock', 60_000, 'default', ['subagent']))?.id).toBe(original.id);
   await queue.completeJob(original.id, 'fixture-lock', { actual: true });
   const sourceBefore = await snapshot(original.id);
@@ -532,6 +537,7 @@ test('delegated replay retains a live grant positive and refuses revocation befo
   expect(graphLock).toBeGreaterThan(clientLock);
   expect(trace.filter(sql => sql.includes('FROM minion_jobs') && sql.includes('ORDER BY id FOR UPDATE'))).toHaveLength(1);
   expect(live?.id).not.toBe(original.id);
+  expect(live).toMatchObject(replayOptions);
   expect(live?.data).toEqual(original.data);
   expect(await snapshot(original.id)).toEqual(sourceBefore);
   const before = await graphSnapshot();
