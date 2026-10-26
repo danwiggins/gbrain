@@ -251,7 +251,11 @@ for (const retry of [false, true]) test.each(['budget_exhausted', 'deadline'] as
   expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
 });
 
-test.each([5, true, {}, [], { length: 1, 0: 0.25 }])('malformed embedding %j cannot become an empty vector in a durable plan', async embedding => {
+test.each([
+  { label: 'number', embedding: 5 }, { label: 'boolean', embedding: true }, { label: 'object', embedding: {} },
+  { label: 'empty-array', embedding: [] }, { label: 'array-like', embedding: { length: 1, 0: 0.25 } },
+  { label: 'empty-float32', embedding: new Float32Array(0) },
+])('malformed embedding $label cannot become an empty vector in a durable plan', async ({ embedding }) => {
   const malformed = make(async snap => {
     const outcome = await facts(snap);
     if (!outcome.ok || outcome.completion !== 'provider') throw new Error('Expected synthetic facts');

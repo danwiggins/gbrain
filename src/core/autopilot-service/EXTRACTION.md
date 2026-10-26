@@ -70,7 +70,7 @@ without reading damaged artifact bytes or attempting repair. Generic attachment
 reads also refuse both workflow queues and hide/refuse reserved artifact names.
 These are internal confidentiality guards; no remote attachment exposure has
 been established by this component review.
-The current encoded artifact ceiling is4MiB. A larger artifact is an explicit
+The current encoded artifact ceiling is 4 MiB. A larger artifact is an explicit
 request_too_large refusal with preparation rolled back and original source
 content retained; this checkpoint does not silently truncate the source or
 lower the existing prompt limit. Larger policy/segmentation remains a separately
