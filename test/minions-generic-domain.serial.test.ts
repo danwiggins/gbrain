@@ -381,3 +381,81 @@ test('legacy parent recovery and dependency detach preserve their positive behav
   await queue.failJob(failedChild.id, 'fixture-lock', 'fixture failure', 'failed');
   expect((await queue.failParent(failParent.id, failedChild.id, 'fixture failure'))?.status).toBe('failed');
 });
+
+test('private inbox and attachment access refuses admin strings, correct tokens and ordinary filenames', async () => {
+  for (const [queueName, kind] of [
+    ['autopilot-service-v1', 'application'], ['autopilot-extraction-v1', 'application'], ['autopilot-extraction-children-v1', 'application'],
+    ['default', 'autopilot_service'], ['default', 'autopilot_extraction'], ['default', 'autopilot_extraction_child'],
+  ]) {
+    const id = await seed(queueName, kind);
+    await engine.executeRaw("INSERT INTO minion_inbox(job_id,sender,payload) VALUES($1,'admin',$2::jsonb)", [id, { fixture: true }]);
+    await engine.executeRaw("INSERT INTO minion_attachments(job_id,filename,content_type,content,size_bytes,sha256) VALUES($1,'ordinary.txt','text/plain',decode('6162','hex'),2,$2)", [id, createHash('sha256').update('ab').digest('hex')]);
+    const before = await graphSnapshot();
+    for (const action of [
+      () => queue.sendMessage(id, { fixture: true }, 'admin'), () => queue.readInbox(id, 'fixture-lock'),
+      () => queue.addAttachment(id, { filename: 'new.txt', content_type: 'text/plain', content_base64: Buffer.from('new').toString('base64') }),
+      () => queue.listAttachments(id), () => queue.getAttachment(id, 'ordinary.txt'),
+    ]) {
+      await expect(action()).rejects.toMatchObject({ code: 'permission_denied' });
+      expect(await graphSnapshot()).toEqual(before);
+    }
+  }
+});
+
+test('legacy inbox preserves parent/admin identity and atomically marks only an active current token', async () => {
+  const parent = await queue.add('fixture-inbox-parent', {});
+  const child = await queue.add('fixture-inbox-child', {}, { parent_job_id: parent.id });
+  expect((await queue.claim('fixture-lock', 60_000, 'default', ['fixture-inbox-child']))?.id).toBe(child.id);
+  const parentMessage = await queue.sendMessage(child.id, { source: 'parent' }, String(parent.id));
+  const adminMessage = await queue.sendMessage(child.id, { source: 'admin' }, 'admin');
+  expect(parentMessage?.sender).toBe(String(parent.id));
+  expect(adminMessage?.sender).toBe('admin');
+  expect(await queue.sendMessage(child.id, { forged: true }, 'unrelated')).toBeNull();
+  expect(await queue.readInbox(child.id, 'stale-token')).toEqual([]);
+  expect(await engine.executeRaw('SELECT read_at FROM minion_inbox WHERE job_id=$1', [child.id])).toEqual([{ read_at: null }, { read_at: null }]);
+  expect(await queue.readInbox(child.id, 'fixture-lock')).toHaveLength(2);
+  expect(await queue.readInbox(child.id, 'fixture-lock')).toEqual([]);
+  const root = await queue.add('fixture-no-parent', {});
+  expect(await queue.sendMessage(root.id, { forged: true }, 'null')).toBeNull();
+});
+
+test('legacy owner attachment inspection preserves SQL NULL, JSONB null and unknown authority shapes', async () => {
+  const job = await queue.add('fixture-attachment', {});
+  const added = await queue.addAttachment(job.id, { filename: 'ordinary.txt', content_type: 'text/plain', content_base64: Buffer.from('ab').toString('base64') });
+  expect(added.filename).toBe('ordinary.txt');
+  const forms: Array<{ sql: string; params: unknown[] }> = [
+    { sql: 'UPDATE minion_jobs SET submission_authority=NULL WHERE id=$1', params: [job.id] },
+    { sql: "UPDATE minion_jobs SET submission_authority='null'::jsonb WHERE id=$1", params: [job.id] },
+    { sql: 'UPDATE minion_jobs SET submission_authority=$1::jsonb WHERE id=$2', params: [{ version: 1, kind: 'legacy_unknown' }, job.id] },
+    { sql: 'UPDATE minion_jobs SET submission_authority=to_jsonb($1::text) WHERE id=$2', params: [JSON.stringify({ version: 1, kind: 'application' }), job.id] },
+  ];
+  for (const form of forms) {
+    await engine.executeRaw(form.sql, form.params);
+    expect(await queue.listAttachments(job.id)).toHaveLength(1);
+    expect((await queue.getAttachment(job.id, 'ordinary.txt'))?.bytes.toString()).toBe('ab');
+  }
+});
+
+test.each(['list', 'get'] as const)('attachment %s refuses lookup-to-authority changes without adopting new scope', async mode => {
+  const job = await queue.add('fixture-attachment-race', {});
+  await queue.addAttachment(job.id, { filename: 'ordinary.txt', content_type: 'text/plain', content_base64: Buffer.from('ab').toString('base64') });
+  let changed = false;
+  const replacement = { version: 1, kind: 'application', fixtureGeneration: 2 };
+  const observed = new Proxy(engine, {
+    get(target, property) {
+      if (property === 'executeRaw') return async (sql: string, params?: unknown[]) => {
+        if (!changed && sql.includes('FROM minion_attachments')) {
+          changed = true;
+          await engine.executeRaw('UPDATE minion_jobs SET submission_authority=$1::jsonb WHERE id=$2', [replacement, job.id]);
+        }
+        return engine.executeRaw(sql, params);
+      };
+      const value = Reflect.get(target, property, target); return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  const protectedRead = new MinionQueue(observed);
+  if (mode === 'list') expect(await protectedRead.listAttachments(job.id)).toEqual([]);
+  else expect(await protectedRead.getAttachment(job.id, 'ordinary.txt')).toBeNull();
+  expect(changed).toBe(true);
+  expect(await engine.executeRaw('SELECT submission_authority FROM minion_jobs WHERE id=$1', [job.id])).toEqual([{ submission_authority: replacement }]);
+});

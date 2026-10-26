@@ -2329,41 +2329,38 @@ export class MinionQueue {
 
   /** Send a message to a job's inbox. Sender must be the parent job or 'admin'. */
   async sendMessage(jobId: number, payload: unknown, sender: string): Promise<InboxMessage | null> {
-    // Validate job exists and is in a messageable state
-    const job = await this.getJob(jobId);
-    if (!job) return null;
-    if (['completed', 'dead', 'cancelled', 'failed'].includes(job.status)) return null;
-
-    // Sender validation: must be parent job ID or 'admin'
-    if (sender !== 'admin' && sender !== String(job.parent_job_id)) {
-      return null;
-    }
-
-    const rows = await this.engine.executeRaw<Record<string, unknown>>(
-      `INSERT INTO minion_inbox (job_id, sender, payload)
-       VALUES ($1, $2, $3)
-       RETURNING *`,
-      [jobId, sender, payload]
-    );
-    return rows.length > 0 ? rowToInboxMessage(rows[0]) : null;
+    return this.engine.transaction(async tx => {
+      const graph = await lockGenericJobGraph(tx, [jobId], 'worker');
+      const job = graph.get(jobId);
+      if (!job || ['completed', 'dead', 'cancelled', 'failed'].includes(job.status)) return null;
+      if (sender !== 'admin' && (job.parent_job_id === null || sender !== String(job.parent_job_id))) return null;
+      const authority = originalGenericAuthority(job);
+      const rows = await tx.executeRaw<Record<string, unknown>>(
+        `INSERT INTO minion_inbox (job_id, sender, payload)
+         SELECT $1,$2,$3 WHERE EXISTS (
+           SELECT 1 FROM minion_jobs WHERE id=$1 AND ${genericJobDomainSql()}
+             AND submission_authority=$4::jsonb AND status NOT IN ('completed','dead','cancelled','failed')
+             AND ($2='admin' OR parent_job_id::text=$2)
+         ) RETURNING *`, [jobId, sender, payload, authority]);
+      return rows.length > 0 ? rowToInboxMessage(rows[0]) : null;
+    });
   }
 
   /** Read unread inbox messages for a job. Token-fenced. Marks messages as read. */
   async readInbox(jobId: number, lockToken: string): Promise<InboxMessage[]> {
-    // Verify lock ownership
-    const lockCheck = await this.engine.executeRaw<{ id: number }>(
-      `SELECT id FROM minion_jobs WHERE id = $1 AND lock_token = $2 AND status = 'active'`,
-      [jobId, lockToken]
-    );
-    if (lockCheck.length === 0) return [];
-
-    const rows = await this.engine.executeRaw<Record<string, unknown>>(
-      `UPDATE minion_inbox SET read_at = now()
-       WHERE job_id = $1 AND read_at IS NULL
-       RETURNING *`,
-      [jobId]
-    );
-    return rows.map(rowToInboxMessage);
+    return this.engine.transaction(async tx => {
+      const graph = await lockGenericJobGraph(tx, [jobId], 'worker');
+      const job = graph.get(jobId);
+      if (!job) return [];
+      const authority = originalGenericAuthority(job);
+      const rows = await tx.executeRaw<Record<string, unknown>>(
+        `UPDATE minion_inbox SET read_at=now()
+         WHERE job_id=$1 AND read_at IS NULL AND EXISTS (
+           SELECT 1 FROM minion_jobs WHERE id=$1 AND status='active' AND lock_token=$2
+             AND ${genericJobDomainSql()} AND submission_authority=$3::jsonb
+         ) RETURNING *`, [jobId, lockToken, authority]);
+      return rows.map(rowToInboxMessage);
+    });
   }
 
   /** Update token counts for a job. Accumulates (adds to existing). Token-fenced. */
@@ -2487,54 +2484,67 @@ export class MinionQueue {
       throw new OperationError('permission_denied', 'Reserved extraction artifacts require the authenticated producer.');
     }
 
-    // Verify job exists (FK guarantees this on insert too, but explicit error is clearer)
-    const exists = await this.engine.executeRaw<{ id: number; queue: string }>(
-      `SELECT id,queue FROM minion_jobs WHERE id = $1`,
-      [jobId]
-    );
-    if (exists.length === 0) {
-      throw new Error(`job ${jobId} not found`);
-    }
-    if ([EXTRACTION_QUEUE, EXTRACTION_CHILD_QUEUE].includes(exists[0].queue)) {
-      throw new OperationError('permission_denied', 'Extraction artifacts are owned by their authenticated producer.');
-    }
+    return this.engine.transaction(async tx => {
+      const graph = await lockGenericJobGraph(tx, [jobId], 'worker');
+      const target = graph.get(jobId);
+      if (!target) throw new Error(`job ${jobId} not found`);
+      const authority = originalGenericAuthority(target);
+      // Verify job exists (FK remains authoritative too).
 
-    const existingRows = await this.engine.executeRaw<{ filename: string }>(
-      `SELECT filename FROM minion_attachments WHERE job_id = $1`,
-      [jobId]
-    );
-    const existingFilenames = new Set(existingRows.map(r => r.filename));
+      const exists = await tx.executeRaw<{ id: number; queue: string }>(
+        `SELECT id,queue FROM minion_jobs WHERE id = $1`,
+        [jobId]
+      );
+      if (exists.length === 0) {
+        throw new Error(`job ${jobId} not found`);
+      }
+      if ([EXTRACTION_QUEUE, EXTRACTION_CHILD_QUEUE].includes(exists[0].queue)) {
+        throw new OperationError('permission_denied', 'Extraction artifacts are owned by their authenticated producer.');
+      }
 
-    const result = validateAttachment(input, {
-      maxBytes: this.maxAttachmentBytes,
-      existingFilenames,
+      const existingRows = await tx.executeRaw<{ filename: string }>(
+        `SELECT filename FROM minion_attachments WHERE job_id = $1`,
+        [jobId]
+      );
+      const existingFilenames = new Set(existingRows.map(r => r.filename));
+
+      const result = validateAttachment(input, {
+        maxBytes: this.maxAttachmentBytes,
+        existingFilenames,
+      });
+      if (!result.ok) {
+        throw new Error(`attachment validation failed: ${result.error}`);
+      }
+      const { filename, content_type, bytes, size_bytes, sha256 } = result.normalized;
+      if (filename.startsWith(RESERVED_EXTRACTION_PREFIX)) {
+        throw new OperationError('permission_denied', 'Reserved extraction artifacts require the authenticated producer.');
+      }
+
+      const rows = await tx.executeRaw<Record<string, unknown>>(
+        `INSERT INTO minion_attachments (job_id, filename, content_type, content, size_bytes, sha256)
+         SELECT $1, $2, $3, $4, $5, $6 WHERE EXISTS (
+           SELECT 1 FROM minion_jobs WHERE id=$1 AND ${genericJobDomainSql()} AND submission_authority=$7::jsonb
+         )
+         RETURNING id, job_id, filename, content_type, storage_uri, size_bytes, sha256, created_at`,
+        [jobId, filename, content_type, bytes, size_bytes, sha256, authority]
+      );
+      if (!rows.length) throw new OperationError('permission_denied', 'Attachment target authority changed.');
+      return rowToAttachment(rows[0]);
     });
-    if (!result.ok) {
-      throw new Error(`attachment validation failed: ${result.error}`);
-    }
-    const { filename, content_type, bytes, size_bytes, sha256 } = result.normalized;
-    if (filename.startsWith(RESERVED_EXTRACTION_PREFIX)) {
-      throw new OperationError('permission_denied', 'Reserved extraction artifacts require the authenticated producer.');
-    }
-
-    const rows = await this.engine.executeRaw<Record<string, unknown>>(
-      `INSERT INTO minion_attachments (job_id, filename, content_type, content, size_bytes, sha256)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       RETURNING id, job_id, filename, content_type, storage_uri, size_bytes, sha256, created_at`,
-      [jobId, filename, content_type, bytes, size_bytes, sha256]
-    );
-    return rowToAttachment(rows[0]);
   }
 
   /** List attachments for a job (metadata only, no bytes). */
   async listAttachments(jobId: number): Promise<Attachment[]> {
-    await this.assertGenericAttachmentJob(jobId);
+    const snapshot = await this.assertGenericAttachmentJob(jobId);
+    if (!snapshot) return [];
     const rows = await this.engine.executeRaw<Record<string, unknown>>(
       `SELECT id, job_id, filename, content_type, storage_uri, size_bytes, sha256, created_at
        FROM minion_attachments
        WHERE job_id = $1 AND left(filename,length($2::text))<>$2
+         AND EXISTS (SELECT 1 FROM minion_jobs WHERE id=$1 AND ${genericJobDomainSql()}
+           AND queue=$3 AND submission_authority IS NOT DISTINCT FROM $4::text::jsonb)
        ORDER BY created_at ASC, id ASC`,
-      [jobId, RESERVED_EXTRACTION_PREFIX]
+      [jobId, RESERVED_EXTRACTION_PREFIX, snapshot.queue, snapshot.authorityJson]
     );
     return rows.map(rowToAttachment);
   }
@@ -2546,12 +2556,15 @@ export class MinionQueue {
   async getAttachment(jobId: number, filename: string): Promise<{ meta: Attachment; bytes: Buffer } | null> {
     if (typeof filename !== 'string') throw new OperationError('invalid_params', 'An attachment filename must be a string.');
     if (filename.startsWith(RESERVED_EXTRACTION_PREFIX)) throw new OperationError('permission_denied', 'Reserved extraction artifacts require the authenticated producer.');
-    await this.assertGenericAttachmentJob(jobId);
+    const snapshot = await this.assertGenericAttachmentJob(jobId);
+    if (!snapshot) return null;
     const rows = await this.engine.executeRaw<Record<string, unknown>>(
       `SELECT id, job_id, filename, content_type, storage_uri, size_bytes, sha256, created_at, content
        FROM minion_attachments
-       WHERE job_id = $1 AND filename = $2`,
-      [jobId, filename]
+       WHERE job_id = $1 AND filename = $2
+         AND EXISTS (SELECT 1 FROM minion_jobs WHERE id=$1 AND ${genericJobDomainSql()}
+           AND queue=$3 AND submission_authority IS NOT DISTINCT FROM $4::text::jsonb)`,
+      [jobId, filename, snapshot.queue, snapshot.authorityJson]
     );
     if (rows.length === 0) return null;
     const row = rows[0];
@@ -2570,11 +2583,14 @@ export class MinionQueue {
     return { meta, bytes };
   }
 
-  private async assertGenericAttachmentJob(jobId: number): Promise<void> {
-    const [job] = await this.engine.executeRaw<{ queue: string }>('SELECT queue FROM minion_jobs WHERE id=$1', [jobId]);
-    if (job && [EXTRACTION_QUEUE, EXTRACTION_CHILD_QUEUE].includes(job.queue)) {
-      throw new OperationError('permission_denied', 'Extraction artifacts require their authenticated producer.');
-    }
+  private async assertGenericAttachmentJob(jobId: number): Promise<{ queue: string; authorityJson: string | null } | null> {
+    const [job] = await this.engine.executeRaw<GenericAuthorityRow>(
+      'SELECT queue,submission_authority,jsonb_typeof(submission_authority) AS authority_type FROM minion_jobs WHERE id=$1', [jobId]);
+    if (!job) return null;
+    assertGenericJobDomain(job);
+    const authorityJson = job.authority_type === null ? null : JSON.stringify(job.submission_authority);
+    if (authorityJson === undefined) throw new OperationError('permission_denied', 'Malformed attachment authority snapshot.');
+    return { queue: job.queue, authorityJson };
   }
 
   /** Delete an attachment by job + filename. Returns true if a row was removed. */
