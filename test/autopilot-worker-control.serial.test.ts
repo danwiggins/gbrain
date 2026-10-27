@@ -12,7 +12,7 @@ import { createAutopilotControlService } from '../src/core/autopilot-service/que
 import type { ServiceApproval, RequiredPublication } from '../src/core/autopilot-service/contracts.ts';
 import type { WorkerControlApproval } from '../src/core/autopilot-service/worker-control-contract.ts';
 import { createWorkerControlPort } from '../src/core/autopilot-service/worker-control.ts';
-import { createWorkerQueueScope } from '../src/core/autopilot-service/worker-control-authority.ts';
+import { createWorkerQueueScope, prepareWorkerQueueCall, assertWorkerQueueRow, type WorkerControlRow } from '../src/core/autopilot-service/worker-control-authority.ts';
 import { MinionQueue } from '../src/core/minions/queue.ts';
 import { MinionWorker } from '../src/core/minions/worker.ts';
 import { deploymentRuntime } from '../src/core/persistence/deployment-runtime.ts';
@@ -24,6 +24,12 @@ import { OperationError } from '../src/core/ops/contract.ts';
 import { runChildJobEntry } from '../src/core/minions/run-child.ts';
 import { decodeChildOutcomeFile } from '../src/core/minions/job-isolation.ts';
 import { hashToken } from '../src/core/utils.ts';
+import { bindWorkerExtractionPump, bindWorkerEmbeddingMaintenancePump, runWorkerExtractionPump,
+  runWorkerEmbeddingMaintenancePump, readWorkerExecutionBinding, prepareWorkerExecutionPhase,
+  type WorkerExecutionPermit } from '../src/core/autopilot-service/worker-extraction-permit.ts';
+import { bindWorkerTaskCompletion } from '../src/core/autopilot-service/worker-completion.ts';
+import { buildControlledJobContext } from '../src/core/minions/job-context.ts';
+import { WorkerTaskParkedError } from '../src/core/autopilot-service/worker-task-parked.ts';
 
 let engine: BrainEngine; let provider: GBrainOAuthProvider;
 let approval: ServiceApproval; let worker: WorkerControlApproval; let bearer: string; let incarnation: string;
@@ -145,6 +151,41 @@ test('native controlled child entry reads actual claim, callbacks and outcome wi
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
+test('actual worker parks original work with no completion and no attempt consumed', async () => {
+  const task = await service().schedule(bearer, input()); const control = port();
+  const daemon = new MinionWorker(deploymentRuntime(engine), { workerControl: control, queue: 'default', concurrency: 1,
+    pollInterval: 10, healthCheckInterval: 0, stalledInterval: 100000 });
+  let invoked = 0;
+  daemon.register('probe', async () => { invoked++; daemon.stop(); throw new WorkerTaskParkedError('original_install_pending'); });
+  let timeout: ReturnType<typeof setTimeout> | undefined; let running: Promise<void> | undefined;
+  try {
+    running = daemon.start();
+    await Promise.race([running, new Promise<never>((_, reject) => {
+      timeout = setTimeout(() => { daemon.stop(); reject(new Error('Native parked worker did not exit')); }, 10000);
+    })]);
+  } finally { if (timeout) clearTimeout(timeout); daemon.stop(); await running; }
+  const [row] = await engine.executeRaw<{ status: string; attempts_made: number; result: unknown; lock_token: string | null }>(
+    'SELECT status,attempts_made,result,lock_token FROM minion_jobs WHERE id=$1', [task.id]);
+  expect(invoked).toBe(1); expect(row).toEqual({ status: 'delayed', attempts_made: 0, result: null, lock_token: null });
+});
+
+test('read-only observed old claim cannot borrow a replacement claim future lease', async () => {
+  const task = await service().schedule(bearer, input()); const control = await started();
+  await control.claim('observed-old-token', 30000, 'default', ['probe']);
+  const [observed] = await engine.executeRaw<WorkerControlRow>('SELECT * FROM minion_jobs WHERE id=$1', [task.id]);
+  await engine.executeRaw("UPDATE minion_jobs SET lock_until=clock_timestamp()-interval '1 second' WHERE id=$1", [task.id]);
+  await control.handleStalled(100);
+  const replacement = await control.claim('replacement-token', 30000, 'default', ['probe']);
+  expect(replacement?.id).toBe(task.id);
+  const scope = createWorkerQueueScope(engine, worker, credential());
+  const call = await prepareWorkerQueueCall(scope, engine); const before = await snapshot();
+  await expect(engine.transaction(async tx => {
+    await tx.executeRaw('SET TRANSACTION READ ONLY');
+    await assertWorkerQueueRow(tx, scope, call, observed, { lockToken: 'observed-old-token', readOnly: true });
+  })).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(await snapshot()).toEqual(before);
+});
+
 test.each(['revoked', 'expired'] as const)('individual token %s after verification cannot claim', async change => {
   await service().schedule(bearer, input()); const control = await started(); const before = await snapshot();
   const client = await provider.clientsStore.getClient(approval.clientId); if (!client) throw new Error('Missing native test client');
@@ -210,4 +251,84 @@ test.each([false, true])('completion requires exact genuine native receipt; alte
   expect(state).toBe('committed');
   if (altered) await expect(control.completeJob(task.id, 'publication-lease')).rejects.toMatchObject({ code: 'permission_denied' });
   else expect(await control.completeJob(task.id, 'publication-lease')).toMatchObject({ status: 'completed' });
+});
+
+test('native permits isolate all three tasks, forged/cross-task/stale claims cannot invoke pumps', async () => {
+  const names = ['autopilot-cycle', 'autopilot-global-maintenance', 'embed-backfill'];
+  approval.tasks = names.map(name => ({ name, requiresPublication: false, publicationOperations: [] }));
+  worker.tasks = approval.tasks;
+  const control = port(); await control.startup({ queue: 'default', registeredNames: names });
+  let extractionCalls = 0; let embeddingCalls = 0;
+  let extractionPermit: WorkerExecutionPermit | undefined; let embeddingPermit: WorkerExecutionPermit | undefined;
+  bindWorkerExtractionPump(engine, async permit => {
+    extractionCalls++; extractionPermit = permit;
+    const b = readWorkerExecutionBinding(engine, permit);
+    expect(['autopilot-cycle', 'autopilot-global-maintenance']).toContain(b.task);
+    expect(b.clientId).toBe(approval.clientId); expect(b.sourceIncarnation).toBe(incarnation);
+    return { state: 'parked', parentCount: 1, committedCount: 0, reason: 'original_receipt_pending' };
+  });
+  bindWorkerEmbeddingMaintenancePump(engine, async permit => {
+    embeddingCalls++; embeddingPermit = permit;
+    expect(readWorkerExecutionBinding(engine, permit).task).toBe('embed-backfill');
+    return { state: 'parked', requestCount: 1, committedCount: 0, reason: 'original_install_pending' };
+  });
+  await expect(runWorkerExtractionPump(engine, Object.freeze({}) as WorkerExecutionPermit)).rejects.toMatchObject({ code: 'permission_denied' });
+  for (const taskName of names) {
+    const task = await service().schedule(bearer, input(taskName)); const token = `lease-${taskName}`;
+    const job = await control.claim(token, 30000, 'default', [taskName]); if (!job) throw new Error('Missing genuine native claim');
+    expect(job.id).toBe(task.id);
+    const context = buildControlledJobContext(control, job, token, new AbortController().signal, new AbortController().signal);
+    if (taskName === 'embed-backfill') {
+      await expect(context.runProtectedExtraction!()).rejects.toMatchObject({ code: 'permission_denied' });
+      await expect(context.runProtectedEmbeddingMaintenance!()).rejects.toBeInstanceOf(WorkerTaskParkedError);
+    } else {
+      await expect(context.runProtectedEmbeddingMaintenance!()).rejects.toMatchObject({ code: 'permission_denied' });
+      await expect(context.runProtectedExtraction!()).rejects.toBeInstanceOf(WorkerTaskParkedError);
+    }
+    await control.releaseLeaseFullJob(task.id, token, 'synthetic parked observation', 60000);
+    const [retained] = await engine.executeRaw<{ attempts_made: number; status: string }>('SELECT attempts_made,status FROM minion_jobs WHERE id=$1', [task.id]);
+    expect(retained).toEqual({ attempts_made: 0, status: 'delayed' });
+  }
+  expect(extractionCalls).toBe(2); expect(embeddingCalls).toBe(1);
+  if (!extractionPermit || !embeddingPermit) throw new Error('Actual callback permits were not captured');
+  await expect(runWorkerEmbeddingMaintenancePump(engine, extractionPermit)).rejects.toMatchObject({ code: 'permission_denied' });
+  await expect(runWorkerExtractionPump(engine, embeddingPermit)).rejects.toMatchObject({ code: 'permission_denied' });
+  await expect(prepareWorkerExecutionPhase(engine, embeddingPermit)).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(extractionCalls).toBe(2); expect(embeddingCalls).toBe(1);
+});
+
+test('production completion cannot use handler booleans or phase counts in place of an owner verifier', async () => {
+  const names = ['autopilot-cycle', 'autopilot-global-maintenance', 'embed-backfill'];
+  approval.tasks = names.map(name => ({ name, requiresPublication: false, publicationOperations: [] })); worker.tasks = approval.tasks;
+  const control = port(); await control.startup({ queue: 'default', registeredNames: names });
+  const rows: { id: number; name: string; token: string }[] = [];
+  const configBefore = await engine.getConfig('autopilot.last_global_at');
+  const [sourceBefore] = await engine.executeRaw('SELECT config FROM sources WHERE id=$1', ['default']);
+  for (const name of names) {
+    const task = await service().schedule(bearer, input(name)); const token = `complete-${name}`;
+    await control.claim(token, 30000, 'default', [name]); rows.push({ id: task.id, name, token });
+    const before = await snapshot();
+    await expect(control.completeJob(task.id, token, { success: true, committedCount: 100 })).rejects.toMatchObject({ code: 'worker_completion_unavailable' });
+    expect(await snapshot()).toEqual(before);
+  }
+  expect(await engine.getConfig('autopilot.last_global_at')).toBe(configBefore);
+  expect((await engine.executeRaw('SELECT config FROM sources WHERE id=$1', ['default']))[0]).toEqual(sourceBefore);
+  // This synthetic verifier proves the hook/transaction contract only. It does
+  // not qualify actual deployed full-phase or embedding-install completion.
+  let authorizedId = -1; let sawNativeTx = false;
+  bindWorkerTaskCompletion(engine, async (tx, permit) => {
+    sawNativeTx = tx !== engine;
+    const binding = readWorkerExecutionBinding(engine, permit);
+    if (binding.jobId !== authorizedId) throw new WorkerTaskParkedError('full_phase_proof_pending');
+    const [row] = await tx.executeRaw<{ status: string }>('SELECT status FROM minion_jobs WHERE id=$1', [binding.jobId]);
+    expect(row.status).toBe('active');
+    return { freshness: 'none' };
+  });
+  for (const task of rows) {
+    await expect(control.completeJob(task.id, task.token)).rejects.toBeInstanceOf(WorkerTaskParkedError);
+    authorizedId = task.id;
+    expect(await control.completeJob(task.id, task.token)).toMatchObject({ status: 'completed' });
+  }
+  expect(sawNativeTx).toBe(true);
+  expect(await engine.getConfig('autopilot.last_global_at')).toBe(configBefore);
 });

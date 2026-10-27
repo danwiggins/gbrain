@@ -1,0 +1,42 @@
+/** Provider/database-free wire/context tests. Native authority is qualified separately. */
+import { expect, test } from 'bun:test';
+import { WorkerTaskParkedError } from '../src/core/autopilot-service/worker-task-parked.ts';
+import type { WorkerJobContextControl } from '../src/core/autopilot-service/worker-control-contract.ts';
+import { buildControlledJobContext } from '../src/core/minions/job-context.ts';
+import type { MinionJob } from '../src/core/minions/types.ts';
+import { encodeHandlerError, parseChildOutcome, reconstructHandlerError } from '../src/core/minions/job-isolation.ts';
+
+test('parked native result survives the child wire as its distinct unspent disposition', () => {
+  const original = new WorkerTaskParkedError('original_receipt_pending');
+  const encoded = encodeHandlerError(original);
+  const raw = JSON.stringify(encoded); const parsed = parseChildOutcome(raw, Buffer.byteLength(raw));
+  expect(parsed.outcome).toBe('error');
+  if (parsed.outcome !== 'error') throw new Error('Expected parked error envelope');
+  expect(parsed.errorKind).toBe('worker_parked');
+  const rebuilt = reconstructHandlerError(parsed);
+  expect(rebuilt).toBeInstanceOf(WorkerTaskParkedError);
+  expect((rebuilt as WorkerTaskParkedError).reason).toBe('original_receipt_pending');
+  const malformed = JSON.stringify({ outcome: 'error', errorKind: 'worker_parked', message: 'invalid', parkedReason: 'private body\nnot-code' });
+  const rejected = parseChildOutcome(malformed, Buffer.byteLength(malformed));
+  expect(rejected).toMatchObject({ outcome: 'error', errorKind: 'generic' });
+});
+
+test('controlled context binds exact original job/lease/signals and keeps embedding separate', async () => {
+  const signal = new AbortController().signal; const shutdown = new AbortController().signal;
+  const calls: unknown[][] = [];
+  const control: WorkerJobContextControl = {
+    async updateProgress() { return true; }, async updateTokens() { return true; }, async appendLog() {},
+    async isActive() { return true; }, async readInbox() { return []; },
+    async runExtraction(...args) { calls.push(['extract', ...args]); return { state: 'parked', parentCount: 1, committedCount: 0, reason: 'native_work_pending' }; },
+    async runEmbeddingMaintenance(...args) { calls.push(['embed', ...args]); return { state: 'completed', requestCount: 2, committedCount: 2 }; },
+  };
+  // Context projection only; this fixture never claims native authority.
+  const job = { id: 71, name: 'embed-backfill', data: {}, submission_authority: null, attempts_made: 0, timeout_at: null } as MinionJob;
+  const ctx = buildControlledJobContext(control, job, 'original-lease', signal, shutdown);
+  await expect(ctx.runProtectedExtraction!()).rejects.toBeInstanceOf(WorkerTaskParkedError);
+  expect(await ctx.runProtectedEmbeddingMaintenance!()).toMatchObject({ requestCount: 2, committedCount: 2 });
+  expect(calls).toEqual([
+    ['extract', 71, 'original-lease', signal, shutdown], ['embed', 71, 'original-lease', signal, shutdown],
+  ]);
+  expect('engine' in ctx).toBe(false); expect('credential' in ctx).toBe(false);
+});
