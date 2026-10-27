@@ -13,7 +13,7 @@ test.each([null, [], [null], [header, header], 'not-json', header,
   [{ ...header, version: 2 }], [{ ...header, extra: true }], [{ ...header, state: 'reset' }],
   [{ ...header, cutoff: '2026-01-01' }], [{ ...header, afterId: -1 }], [{ ...header, afterId: 0.5 }],
   [{ ...header, afterId: 257 }], [{ ...header, upperId: 2_147_483_648 }], [{ ...header, upperId: '256' }],
-])('missing or malformed retention cursor %p cannot reset or resume a sweep', value => {
+].map((value): [unknown] => [value]))('missing or malformed retention cursor %p cannot reset or resume a sweep', value => {
   expect(() => parseRetentionSweepHeader(value)).toThrow();
 });
 
