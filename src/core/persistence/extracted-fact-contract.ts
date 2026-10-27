@@ -1,0 +1,76 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import type { BrainEngine } from '../engine.ts';
+import type { FrozenExtractedFact } from '../autopilot-service/extraction-contract.ts';
+import { OperationError } from '../ops/contract.ts';
+import type { WriteAuthority } from './model.ts';
+import type { WriteReceipt } from './types.ts';
+import { isDeploymentRuntime } from './deployment-runtime.ts';
+import { requireUuid } from './digest.ts';
+
+export const PREPARED_FACT_OPERATION = 'extract_facts';
+export const PREPARED_FACT_FILE = '.gbrain-autopilot-extraction-v1.prepared-fact-v1.json';
+export interface PreparedFactRefs {
+  parentJobId: number; childJobId: number; requestId: string; ordinal: number;
+  planDigest: string; snapshotDigest: string; factDigest: string;
+}
+export interface FactSourceDependency {
+  sourceId: string; sourceIncarnation: string; slug: string; pageId: number; revision: string;
+}
+/** Exact immutable native wire. Facts come only from the canonical private plan. */
+export interface PreparedFactIntent {
+  kind: 'prepared_fact_v1'; version: 1; refs: PreparedFactRefs;
+  client_id: string; source_id: string; source_incarnation: string;
+  slug: string; page_id: number; expected_revision: string; fence: boolean;
+  sourceDependency: FactSourceDependency; factoryBindingDigest: string;
+  fact: FrozenExtractedFact; admittedAt: string;
+}
+export interface FactoryVerifiedPublication {
+  authority: WriteAuthority; sourceDependency: FactSourceDependency; bindingDigest: string;
+}
+export type PreparedFactPhase = 'admit' | 'apply' | 'status';
+/** Server-only code, never a callback, raw engine or proof received from a worker. */
+export type PreparedFactGuard = (tx: BrainEngine, refs: Readonly<PreparedFactRefs>, phase: PreparedFactPhase,
+  concrete: Readonly<{ intentDigest: string; intent: PreparedFactIntent }>) => Promise<FactoryVerifiedPublication>;
+export interface PreparedFactOwner { readonly bindingDigest: string; readonly guard: PreparedFactGuard; }
+export interface PreparedFactAdapter {
+  admit(refs: PreparedFactRefs): Promise<WriteReceipt>;
+  status(refs: PreparedFactRefs): Promise<WriteReceipt | null>;
+}
+export interface PreparedFactAuthority {
+  version: 1; brainId: string; bindingDigest: string; refs: PreparedFactRefs;
+  sourceDependency: FactSourceDependency; intentDigest: string;
+}
+export interface InstalledFactOwner { readonly owner: PreparedFactOwner; readonly brainId: string; }
+const owners = new WeakMap<BrainEngine, InstalledFactOwner>();
+const admission = new AsyncLocalStorage<PreparedFactAuthority>();
+export class PreparedFactPermitUnavailableError extends OperationError {
+  constructor() { super('owner_unavailable', 'The original prepared fact is parked pending its protected execution permit.'); }
+}
+/** One actual private engine/brain; transaction clones use captured closures, not this lookup. */
+export async function installPreparedFactOwner(engine: BrainEngine, owner: PreparedFactOwner): Promise<InstalledFactOwner> {
+  if (isDeploymentRuntime(engine) || !/^[a-f0-9]{64}$/.test(owner.bindingDigest) || typeof owner.guard !== 'function') {
+    throw new OperationError('permission_denied', 'Prepared fact publication requires a private protected owner.');
+  }
+  const [brain] = await engine.executeRaw<{ brain_id: string }>('SELECT brain_id FROM persistence_brain WHERE singleton=1');
+  const brainId = requireUuid(brain?.brain_id);
+  const existing = owners.get(engine);
+  if (existing && (existing.owner !== owner || existing.brainId !== brainId)) {
+    throw new OperationError('permission_denied', 'A prepared-fact owner cannot be rebound on a live engine.');
+  }
+  const installed = existing ?? Object.freeze({ owner, brainId });
+  owners.set(engine, installed);
+  return installed;
+}
+export function preparedFactOwner(engine: BrainEngine): InstalledFactOwner {
+  const installed = owners.get(engine);
+  if (!installed) throw new PreparedFactPermitUnavailableError();
+  return installed;
+}
+export async function assertPreparedFactBrain(tx: BrainEngine, installed: InstalledFactOwner): Promise<void> {
+  const [brain] = await tx.executeRaw<{ brain_id: string }>('SELECT brain_id FROM persistence_brain WHERE singleton=1');
+  if (brain?.brain_id !== installed.brainId) throw new OperationError('permission_denied', 'The prepared-fact engine changed brains.');
+}
+export function withPreparedFactAdmission<T>(authority: PreparedFactAuthority, run: () => Promise<T>): Promise<T> {
+  return admission.run(authority, run);
+}
+export function currentPreparedFactAdmission(): PreparedFactAuthority | undefined { return admission.getStore(); }
