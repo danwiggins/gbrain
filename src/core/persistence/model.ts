@@ -10,6 +10,8 @@ export interface WriteAuthority {
   excludePrivate?: boolean;
   databaseOnlyReason?: 'subagent_sandbox' | 'disabled_by_config' | 'no_repo_configured' | 'relational_state';
   autoLinkTrusted?: boolean;
+  /** Code-owned trusted maintenance, never synthesized from an ordinary operation body. */
+  retrievalMaintenance?: { version: 1; planSha256: string };
   restrictedNamespace?: boolean;
   sourceId: string;
   sourceIncarnation: string;

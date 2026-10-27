@@ -1,3 +1,4 @@
+import { isRetrievalMaintenance, assertRetrievalMaintenanceAdmission } from './retrieval-maintenance-policy.ts';
 import { currentRetentionDecision } from '../retention-policy.ts';
 import { randomUUID } from 'node:crypto';
 import type { BrainEngine } from '../engine.ts';
@@ -87,6 +88,7 @@ export async function admitWriteInTransaction(tx: BrainEngine, input: WriteAdmis
   return (await prepareAdmission(tx, input, overrides)).apply(tx);
 }
 async function prepareAdmission(engine: BrainEngine, input: WriteAdmission, overrides?: Partial<JournalLimits>) {
+  if (isRetrievalMaintenance(input.operation)) assertRetrievalMaintenanceAdmission(input.principal, input.authority);
   const limits = await readJournalLimits(engine,overrides);
   const requestId = requireUuid(input.requestId ?? randomUUID());
   const fingerprint = intentDigest(input);

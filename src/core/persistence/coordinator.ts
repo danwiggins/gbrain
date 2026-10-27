@@ -25,6 +25,8 @@ import { assertDeploymentStoredMutation } from './deployment-policy.ts';
 
 export interface PreparedMutation {
   sourceExclusive?: boolean;
+  /** Genuine derived enrollment; no canonical content/file publication. */
+  derivedOnly?: boolean;
   observedRevision: string | null;
   additionalPageKeys?: readonly {sourceId:string;slug:string}[];
   file?: { path: string; root: string; content: string | Uint8Array | null; expectedBeforeHash?: string | null };
@@ -91,7 +93,7 @@ export async function finishUnpublishedFailure(engine: BrainEngine, row: WriteRe
 }
 
 /**
- * prepare outside locks → durable recovery → file → DB+receipt commit.
+ * prepare outside locks Ã¢â€ â€™ durable recovery Ã¢â€ â€™ file Ã¢â€ â€™ DB+receipt commit.
  * The root lock spans all file effects; the DB guards span authorization and
  * publication. A rejected/ambiguous commit is recovered before releasing FIFO.
  */
@@ -188,7 +190,12 @@ export async function publishMutation(engine: BrainEngine, row: WriteRequest, pr
       outcome.persistence = { mode: prepared.file ? 'filesystem' : 'database', ...(prepared.file ? { file_written: !prepared.noop } : {}) };
       outcome.write_through = prepared.file ? { written: !prepared.noop } : { written: false, skipped: row.authority.databaseOnlyReason ?? 'no_repo_configured' };
       if (row.operation === 'put_page' && row.authority.remote && row.authority.databaseOnlyReason === 'no_repo_configured') outcome.write_through = withNoRepoWriteThroughWarning(outcome.write_through as { written: boolean; skipped?: string }, row.source_id);
-      await queuePublicationEffects(tx, row, final?.revision, outcome, prepared);
+      if (prepared.derivedOnly) {
+        if (row.operation !== 'retrieval_rebuild_page' || prepared.file || final?.revision !== snapshot?.revision) {
+          throw new OperationError('storage_error', 'Derived maintenance attempted canonical publication.');
+        }
+        outcome.write_through = { written: false, skipped: 'derived_maintenance' };
+      } else await queuePublicationEffects(tx, row, final?.revision, outcome, prepared);
       await hooks.boundary?.('before_commit', row);
       const committed = await completeWrite(tx, current, 'committed', outcome);
       transactionBodyCompleted = true;

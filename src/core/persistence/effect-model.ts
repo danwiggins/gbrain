@@ -25,7 +25,7 @@ export interface PersistenceEffect {
   source_id: string;
   source_incarnation: string;
   worktree_id: string | null;
-  data: { slug?: string; page_id?: number; relative_path?: string; expected_hash?: string | null; after_slug?: string; source_id?: string; source_scan?: boolean; visibility?: 'private' | 'world' };
+  data: { slug?: string; page_id?: number; relative_path?: string; expected_hash?: string | null; after_slug?: string; source_id?: string; source_scan?: boolean; maintenance?: { version: 1; plan_sha256: string; indexing_context: string; budget_state: 'unarmed' }; visibility?: 'private' | 'world' };
   state: 'queued' | 'running' | 'committed' | 'failed';
   execution_token: string | null;
   claim_expires_at: string | Date | null;

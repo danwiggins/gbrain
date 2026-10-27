@@ -115,6 +115,9 @@ async function embedPage(engine: BrainEngine, config: GBrainConfig, effect: Pers
   if (!effect.data.source_scan && (snapshot.revision !== effect.revision || snapshot.page.id !== effect.data.page_id)) {
     await completeEffect(engine, effect, { embedding: 'superseded', reason: 'revision_changed' }); return;
   }
+  // Enrollment is safe to qualify before real-spend admission exists. No runtime
+  // config or caller-supplied embedding override can bypass this temporary hold.
+  if (effect.data.maintenance) throw new OperationError('maintenance_budget_required', 'Maintenance embedding requires a finite reviewed attempt budget.');
   assertEmbeddingEnabled(config);
   if (!opts.embedding) validateEmbeddingCreds();
   const signature = opts.embedding?.signature ?? currentEmbeddingSignature();

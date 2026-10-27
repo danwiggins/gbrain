@@ -1,3 +1,5 @@
+import { prepareRetrievalMaintenance } from './retrieval-maintenance-prepare.ts';
+import { isRetrievalMaintenance } from './retrieval-maintenance-policy.ts';
 import { persistenceEngine } from './deployment-runtime.ts';
 import type { BrainEngine } from '../engine.ts';
 import type { GBrainConfig } from '../config.ts';
@@ -24,6 +26,7 @@ export function startPersistenceConsumer(engine: BrainEngine, config: GBrainConf
     return prior.consumer;
   }
   const consumer = new PersistenceConsumer(engine, config, async (e, row, cfg) => {
+    if (isRetrievalMaintenance(row.operation)) return prepareRetrievalMaintenance(e, row);
     if (isDirectLinkMutation(row.operation)) return prepareDirectLinkMutation(e, row);
     const registered = preparers.get(row.operation);
     if (registered) return registered(e, row, cfg);

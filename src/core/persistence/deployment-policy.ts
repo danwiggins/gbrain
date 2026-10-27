@@ -1,3 +1,4 @@
+import { isRetrievalMaintenance } from './retrieval-maintenance-policy.ts';
 import { OperationError } from '../ops/contract.ts';
 import { isTerminal, type WriteRequest } from './model.ts';
 
@@ -23,7 +24,7 @@ const SYNC_KINDS = new Set(['managed_sync_import', 'managed_sync_delete', 'manag
 /** Canonical operation names only. A new alias must map here before it can be admitted. */
 export function assertDeploymentMutation(operation: string, intent: Record<string, unknown>): void {
   assertDeploymentForce(intent.force);
-  if (!PAGE_MUTATIONS.has(operation) && !(operation === 'submit_job' && SYNC_KINDS.has(String(intent.kind)))) {
+  if (!PAGE_MUTATIONS.has(operation) && !isRetrievalMaintenance(operation) && !(operation === 'submit_job' && SYNC_KINDS.has(String(intent.kind)))) {
     throw new OperationError('permission_denied', 'This mutation has no reviewed deployment persistence contract.');
   }
 }

@@ -29,6 +29,11 @@ export interface ProjectionSnapshot {
   maxChunkTokensOverride?: number;
 }
 
+/** Expected context after the native markdown rebuild; no vectors or content are changed. */
+export async function retrievalRebuildContext(engine: BrainEngine, snapshot: PageSnapshot): Promise<string> {
+  return (await indexingContext(engine, snapshot, undefined, MARKDOWN_CHUNKER_VERSION)).key;
+}
+
 /** Canonical state can stay unchanged while another worker replaces its projection. */
 export class PageProjectionConflictError extends PageRevisionConflictError {
   constructor(expected: string, current: string) {
@@ -38,7 +43,7 @@ export class PageProjectionConflictError extends PageRevisionConflictError {
   }
 }
 
-async function indexingContext(engine: BrainEngine, snapshot: PageSnapshot, maxChunkTokensOverride?: number): Promise<{ key: string; model: string | null; maxChunkTokens: number; column: ResolvedColumn }> {
+async function indexingContext(engine: BrainEngine, snapshot: PageSnapshot, maxChunkTokensOverride?: number, projectedChunkerVersion?: number): Promise<{ key: string; model: string | null; maxChunkTokens: number; column: ResolvedColumn }> {
   const config = await engine.executeRaw<{ key: string; value: string }>(
     "SELECT key,value FROM config WHERE key IN ('search_embedding_column','embedding_columns','embedding_model','embedding_dimensions','contextual_retrieval.mode') ORDER BY key");
   let model = config.find(row => row.key === 'embedding_model')?.value ?? null;
@@ -51,7 +56,7 @@ async function indexingContext(engine: BrainEngine, snapshot: PageSnapshot, maxC
   const [projection] = await engine.executeRaw<{ chunker_version: number | null; corpus_generation: string | null }>(
     'SELECT chunker_version,corpus_generation FROM pages WHERE id=$1', [snapshot.page.id]);
   return { key: digest({ config, mode: snapshot.page.contextual_retrieval_mode, model, column,
-    maxChunkTokens, storedChunkerVersion: projection?.chunker_version ?? null, corpusGeneration: projection?.corpus_generation ?? null,
+    maxChunkTokens, storedChunkerVersion: projectedChunkerVersion ?? projection?.chunker_version ?? null, corpusGeneration: projection?.corpus_generation ?? null,
     chunkerVersion: MARKDOWN_CHUNKER_VERSION, ftsLanguage: getFtsLanguage() }), model, maxChunkTokens, column };
 }
 
@@ -157,7 +162,7 @@ export async function rebuildPendingPageProjections(engine: BrainEngine, limit =
   const jobs = await engine.executeRaw<{ source_id: string; source_incarnation: string; slug: string; revision: string; page_kind: string }>(`SELECT s.id AS source_id,j.source_incarnation,j.slug,j.revision,p.page_kind
     FROM page_projection_jobs j JOIN sources s ON s.incarnation=j.source_incarnation
     JOIN pages p ON p.source_id=s.id AND p.slug=j.slug
-    WHERE p.deleted_at IS NULL AND p.page_kind='markdown'
+    WHERE p.deleted_at IS NULL AND p.page_kind='markdown' AND j.reason<>'protocol_activation'
     ORDER BY j.updated_at,j.source_incarnation,j.slug LIMIT $1`, [Math.max(1, Math.min(limit, 100))]);
   let rebuilt = 0;
   let superseded = 0;

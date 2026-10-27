@@ -58,6 +58,7 @@ async function registrationGrant(engine: BrainEngine, params: Record<string, unk
 export async function runPersistenceAdministration(engine: BrainEngine, operation: PersistenceAdminOperation,
   params: Record<string, unknown>): Promise<Record<string, unknown>> {
   engine = persistenceEngine(engine);
+  if (operation === 'retrieval_rebuild') return (await import('./retrieval-maintenance.ts')).runRetrievalMaintenanceAdministration(engine, params);
   if (operation === 'writer_sync') return (await import('./sync-administration.ts')).runAuthenticatedSyncSlice(engine, params);
   if (operation === 'source_add' || operation === 'source_lifecycle') {
     const { managedPersistenceEnabled } = await import('./ownership.ts');
