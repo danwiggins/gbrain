@@ -7,6 +7,9 @@ import { initializeGenericRetentionSweep, runGenericRetentionSweep } from '../..
 import { RETENTION_SWEEP_OP, RETENTION_SWEEP_FINGERPRINT } from '../../src/core/minions/retention-sweep-contract.ts';
 import { runJobs } from '../../src/commands/jobs.ts';
 import { runCycle } from '../../src/core/cycle.ts';
+import { runRetentionPurge } from '../../src/core/retention-maintenance.ts';
+import { OperationError } from '../../src/core/ops/contract.ts';
+import type { BrainEngine } from '../../src/core/engine.ts';
 
 let engine: PGLiteEngine;
 let queue: MinionQueue;
@@ -122,4 +125,64 @@ test('an incomplete actual maintenance cycle preserves both held-class and remai
   expect(phase.summary).toContain('retention-held');
   expect(phase.summary).toContain('range');
   expect(await engine.executeRaw('SELECT id FROM minion_jobs ORDER BY id')).toEqual([{ id: 257 }]);
+});
+
+async function expiredPage(slug: string) {
+  await engine.putPage(slug, { type: 'note', title: 'Synthetic retained progress', compiled_truth: 'fixture', timeline: '', frontmatter: {} });
+  await engine.softDeletePage(slug);
+  await engine.executeRaw("UPDATE pages SET deleted_at=statement_timestamp()-interval '97 hours' WHERE slug=$1", [slug]);
+}
+const completed = (pages: number) => ({ failed_class: 'receipt-history', completed_class_counts: {
+  pages: { purged_count: pages }, sources: { purged_count: 0, blocked_count: 0 }, checkpoints: { purged_count: 0 },
+} });
+
+test('missing control still throws its original permission error with counts for real previously committed classes', async () => {
+  await expiredPage('retention-progress-direct');
+  let caught: unknown;
+  try { await runRetentionPurge(engine); } catch (error) { caught = error; }
+  expect(caught).toBeInstanceOf(OperationError);
+  expect(caught).toMatchObject({ code: 'permission_denied' });
+  // This proves physical work committed before the missing-state failure;
+  // returning held/success or pretending no work happened cannot satisfy it.
+  expect(await engine.executeRaw("SELECT slug FROM pages WHERE slug='retention-progress-direct'")).toEqual([]);
+  expect(caught).toHaveProperty('retention_progress', completed(1));
+  expect(await engine.executeRaw('SELECT 1 FROM op_checkpoints WHERE op=$1', [RETENTION_SWEEP_OP])).toEqual([]);
+});
+
+test('an actual failed cycle reports completed counts while keeping the missing-state failure classification', async () => {
+  await expiredPage('retention-progress-cycle');
+  const result = await runCycle(engine, { brainDir: null, phases: ['purge'] });
+  expect(await engine.executeRaw("SELECT slug FROM pages WHERE slug='retention-progress-cycle'")).toEqual([]);
+  expect(result.phases[0]).toMatchObject({ status: 'fail', error: { class: 'InternalError', code: 'permission_denied' },
+    details: { retention_progress: completed(1) } });
+  expect(await engine.executeRaw('SELECT 1 FROM op_checkpoints WHERE op=$1', [RETENTION_SWEEP_OP])).toEqual([]);
+});
+
+test('a frozen backend failure keeps exact identity and connection classification while diagnostics retain completed work', async () => {
+  await initialize();
+  const failure = Object.freeze(Object.assign(new Error('Synthetic database connection lost during job maintenance'), { code: 'ECONNREFUSED' }));
+  const controlRead = 'SELECT fingerprint,completed_keys,jsonb_typeof(completed_keys) AS state_type FROM op_checkpoints WHERE op=$1 ORDER BY fingerprint LIMIT 2 FOR UPDATE';
+  const faulty = new Proxy(engine as BrainEngine, { get(target, key) {
+    if (key === 'transaction') return <T>(fn: (tx: BrainEngine) => Promise<T>) => target.transaction(tx => fn(new Proxy(tx, { get(actual, member) {
+      if (member === 'executeRaw') return (sql: string, params?: unknown[]) => {
+        if (sql === controlRead) throw failure;
+        return actual.executeRaw(sql, params);
+      };
+      const value = Reflect.get(actual, member, actual);
+      return typeof value === 'function' ? value.bind(actual) : value;
+    } })));
+    const value = Reflect.get(target, key, target);
+    return typeof value === 'function' ? value.bind(target) : value;
+  } });
+  await expiredPage('retention-progress-frozen-first');
+  let caught: unknown;
+  try { await runRetentionPurge(faulty); } catch (error) { caught = error; }
+  expect(caught).toBe(failure);
+  expect(Object.isFrozen(failure)).toBe(true);
+  expect(await engine.executeRaw("SELECT slug FROM pages WHERE slug='retention-progress-frozen-first'")).toEqual([]);
+  await expiredPage('retention-progress-frozen-second');
+  const result = await runCycle(faulty, { brainDir: null, phases: ['purge'] });
+  expect(result.phases[0]).toMatchObject({ status: 'fail', error: { class: 'DatabaseConnection', code: 'ECONNREFUSED', message: failure.message },
+    details: { retention_progress: completed(1) } });
+  expect(await engine.executeRaw("SELECT slug FROM pages WHERE slug='retention-progress-frozen-second'")).toEqual([]);
 });
