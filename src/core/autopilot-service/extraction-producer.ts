@@ -367,7 +367,7 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
     const wire = originalReplacementInput(supplied);
     const { v, a } = await authenticated(bearer, 'scheduler');
     const winner = await findOriginal(engine, v, wire.newRequestId);
-    if (winner !== undefined) return checked(v, a, winner, (tx, row, snap) => replacementReplay(tx, row, snap, wire));
+    if (winner !== undefined) return checked(v, a, winner, (tx, row, snap) => replacementReplay(tx, row, snap, wire), true);
     const previousId = await findOriginal(engine, v, wire.previousRequestId);
     if (previousId === undefined) return deny('The previous extraction is not accessible.');
     // Preflight locks S/A/same-client J only, then releases ALL locks before the
