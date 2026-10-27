@@ -257,7 +257,7 @@ test('actual reference-probe plans retain index definitions, cardinalities, buff
   const target = await terminal(), cardinality = 2048;
   const bulk = [
     `INSERT INTO minion_jobs(name,status,submission_authority,parent_job_id,budget_owner_job_id,private_queue_owner_job_id)
-      SELECT 'scale-dependent','completed',$3::jsonb,$1,$1,$1 FROM generate_series(1,$2::int)`,
+      SELECT 'scale-dependent','completed',$3::jsonb,$1::int,$1::int,$1::int FROM generate_series(1,$2::int)`,
     `INSERT INTO minion_inbox(job_id,sender,payload) SELECT $1,'scale','{}'::jsonb FROM generate_series(1,$2::int)`,
     `INSERT INTO minion_attachments(job_id,filename,content_type,content,size_bytes,sha256)
       SELECT $1,'scale-'||g,'text/plain',decode('61','hex'),1,repeat('a',64) FROM generate_series(1,$2::int) g`,
