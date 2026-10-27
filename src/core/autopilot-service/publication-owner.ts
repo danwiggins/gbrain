@@ -72,7 +72,17 @@ export function createProtectedPublicationOwner(runtime: ProtectedOwnerRuntime):
     // Missing/revoked tokens and removed client grants remain explicit denial.
     if (!token.live) throw new PreparedFactPermitUnavailableError();
     const oauth = new GBrainOAuthProvider({ sql: sqlQueryForEngine(tx) });
-    const auth = await oauth.verifyAccessToken(bearer) as unknown as AuthInfo;
+    let auth: AuthInfo;
+    try { auth = await oauth.verifyAccessToken(bearer) as unknown as AuthInfo; }
+    catch (error) {
+      // Expiry can cross its wall-clock boundary between the locked check and
+      // the native verifier. No credential is refreshed in this transaction.
+      const [now] = await tx.executeRaw<{ live: boolean }>(
+        `SELECT expires_at>EXTRACT(EPOCH FROM clock_timestamp()) AS live FROM oauth_tokens
+          WHERE token_hash=$1 AND client_id=$2 AND token_type='access'`, [hashToken(bearer), snapshot.clientId]);
+      if (now?.live === false) throw new PreparedFactPermitUnavailableError();
+      throw error;
+    }
     if (auth.principal?.kind !== 'oauth_client' || auth.principal.id !== snapshot.clientId
       || auth.sourceId !== snapshot.sourceId || auth.sourceActive === false
       || auth.fenceProjectionDegraded || auth.grantProjectionDegraded
