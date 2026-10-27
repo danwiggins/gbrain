@@ -39,7 +39,8 @@ async function terminal(queueName = 'default', authority: unknown = application)
 }
 async function snapshot() {
   return Promise.all(['minion_jobs', 'minion_inbox', 'minion_attachments', 'minion_lease_pressure_log',
-    'minion_budget_log', 'minion_self_fix_log', 'migration_impact_log', 'op_checkpoints'].map(table =>
+    'minion_budget_log', 'minion_self_fix_log', 'migration_impact_log', 'op_checkpoints',
+    'subagent_messages', 'subagent_tool_executions', 'subagent_rate_leases', 'mcp_spend_reservations'].map(table =>
     engine.executeRaw(`SELECT to_jsonb(t) AS row FROM ${table} t ORDER BY id`)));
 }
 const olderThan = () => new Date(Date.now() + 86_400_000);
@@ -203,4 +204,58 @@ test('an unknown incoming FK remains unqualified instead of acquiring receipt-hi
     await expect(actualPrune()).rejects.toMatchObject({ code: 'permission_denied' });
     expect(await snapshot()).toEqual(before);
   } finally { await engine.executeRaw('DROP TABLE qualification_retention_extra_reference'); }
+});
+
+const history = [
+  ['inbox', "INSERT INTO minion_inbox(job_id,sender,payload) VALUES($1,'qualification','{}'::jsonb)"],
+  ['subagent messages', "INSERT INTO subagent_messages(job_id,message_idx,role,content_blocks) VALUES($1,0,'user','[]'::jsonb)"],
+  ['subagent tools', "INSERT INTO subagent_tool_executions(job_id,message_idx,tool_use_id,tool_name,input,status) VALUES($1,0,'qualification','qualification','{}'::jsonb,'complete')"],
+  ['subagent lease', "INSERT INTO subagent_rate_leases(owner_job_id,key,expires_at) VALUES($1,'qualification',now()+interval '1 hour')"],
+  ['spend reservation', "INSERT INTO mcp_spend_reservations(reservation_id,client_id,job_id,estimated_cents,model,provider,status,expires_at) VALUES('00000000-0000-4000-8000-000000000001','qualification',$1,0,'qualification','qualification','settled',now()+interval '1 hour')"],
+  ['lease pressure audit', "INSERT INTO minion_lease_pressure_log(job_id,lease_key,active_at_bounce,max_concurrent) VALUES($1,'qualification',1,1)"],
+  ['budget audit', "INSERT INTO minion_budget_log(job_id,event_type,cents_delta) VALUES($1,'qualification',0)"],
+  ['self-fix parent audit', "INSERT INTO minion_self_fix_log(parent_id,classifier_bucket,chain_depth,outcome) VALUES($1,'qualification',0,'held')"],
+  ['self-fix child audit', "INSERT INTO minion_self_fix_log(child_id,classifier_bucket,chain_depth,outcome) VALUES($1,'qualification',0,'held')"],
+  ['migration impact audit', "INSERT INTO migration_impact_log(job_id,remediation_id,metric_name) VALUES($1,'qualification','qualification')"],
+] as const;
+for (const [name, sql] of history) {
+  test(`receipt approval preserves ${name} and its job link until that dependent lifecycle is qualified`, async () => {
+    const target = await terminal();
+    await engine.executeRaw(sql, [target]);
+    const before = await snapshot();
+    const report = await withAutomaticRetention('receipt-history', () => queue.pruneWithReport({ olderThan: olderThan() }));
+    expect(report).toMatchObject({ eligible: 0, deleted: 0 });
+    expect(report).toHaveProperty('excluded.dependentHistory', 1);
+    expect(await snapshot()).toEqual(before);
+  });
+}
+
+test.each(['SQL NULL', 'unknown object', 'encoded application', 'encoded private'])('terminal %s authority is retained without adoption', async kind => {
+  const target = await terminal();
+  if (kind === 'SQL NULL') await engine.executeRaw('UPDATE minion_jobs SET submission_authority=NULL WHERE id=$1', [target]);
+  else if (kind === 'unknown object') await engine.executeRaw('UPDATE minion_jobs SET submission_authority=$1::jsonb WHERE id=$2', [{ version: 1, kind: 'unknown' }, target]);
+  else await engine.executeRaw('UPDATE minion_jobs SET submission_authority=to_jsonb($1::text) WHERE id=$2',
+    [JSON.stringify({ version: 1, kind: kind === 'encoded private' ? EXTRACTION_OWNER_KIND : 'application' }), target]);
+  const before = await snapshot();
+  const report = await withAutomaticRetention('receipt-history', () => queue.pruneWithReport({ olderThan: olderThan() }));
+  expect(report).toMatchObject({ eligible: 0, deleted: 0 });
+  expect(report).toHaveProperty(kind === 'encoded private' ? 'excluded.privateDomain' : 'excluded.unreviewedAuthority', 1);
+  expect(await snapshot()).toEqual(before);
+});
+
+test.each([false, true])('overlapping exclusion reasons count each candidate once with connected=%s', async connected => {
+  const target = await terminal();
+  if (connected) {
+    const privateChild = await terminal(EXTRACTION_OWNER_QUEUE, application);
+    await engine.executeRaw('UPDATE minion_jobs SET parent_job_id=$1 WHERE id=$2', [target, privateChild]);
+  }
+  await engine.executeRaw("INSERT INTO minion_attachments(job_id,filename,content_type,content,size_bytes,sha256) VALUES($1,'held.txt','text/plain',decode('6162','hex'),2,repeat('a',64))", [target]);
+  await engine.executeRaw("INSERT INTO minion_inbox(job_id,sender,payload) VALUES($1,'qualification','{}'::jsonb)", [target]);
+  const before = await snapshot();
+  const report = await withAutomaticRetention('receipt-history', () => queue.pruneWithReport({ olderThan: olderThan() }));
+  expect(report).toHaveProperty(connected ? 'excluded.connectedJobs' : 'excluded.attachments', 1);
+  expect(report).toHaveProperty('excluded.dependentHistory', 0);
+  expect(report).toHaveProperty('eligible', 0);
+  expect(report).toHaveProperty('deleted', 0);
+  expect(await snapshot()).toEqual(before);
 });
