@@ -27,7 +27,7 @@ let bearer: string; let slug: string; let requestId: string; let calls: number;
 let directory: string; let config: { engine: 'pglite'; database_path: string }; let open = false;
 let domain: OwnerDomainConfig;
 const input = () => ({ requestId, slug, task: REALTIME_RECOVERY_TASK });
-const make = (provider?: ExtractionProvider, leaseMs?: number) => createRealtimeRecoveryProducer(engine, { enabled: true, approvals: [approval], provider, leaseMs, ownerDomains: [domain] });
+const make = (provider?: ExtractionProvider) => createRealtimeRecoveryProducer(engine, { enabled: true, approvals: [approval], provider, ownerDomains: [domain] });
 const empty: ExtractionProvider = async () => { calls++; return { ok: true, completion: 'provider', facts: [] }; };
 const one: ExtractionProvider = async snap => { calls++; return { ok: true, completion: 'provider', facts: [{
   fact: 'A synthetic origin-bound fact.', kind: 'fact', confidence: 0.37, notability: 'high', entity_slug: null,
@@ -388,13 +388,13 @@ test('indexed producer ignores unrelated damaged generic history; historical val
   expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=$2', [started.id, QUARANTINE_FILE])).toHaveLength(0);
 });
 
-test('legacy refusal is isolated from indexed claims across live and expired leases', async () => {
+test('healthy indexed live and expired leases remain usable after unrelated legacy-validator refusal', async () => {
   const generic = createExtractionProducer(engine, { enabled: true, approvals: [approval], provider: empty });
   const history = await generic.start(bearer, input()); await generic.discover(bearer, (await generic.claim(bearer))!.lease!);
   requestId = randomUUID(); calls = 0; await nativeFailure();
-  const service = make(empty); const blocked = await service.start(bearer, input()); const blockedLease = (await service.claim(bearer))!.lease!;
+  const service = make(empty); const indexed = await service.start(bearer, input()); const originalLease = (await service.claim(bearer))!.lease!;
   await engine.executeRaw('DELETE FROM minion_attachments WHERE job_id=$1 AND filename=$2', [history.id, SNAPSHOT_FILE]);
-  await expect(assertRealtimeOriginOwnership(engine, await artifact(blocked.id, SNAPSHOT_FILE), blocked.id)).rejects.toMatchObject({ code: 'recovery_origin_integrity' });
+  await expect(assertRealtimeOriginOwnership(engine, await artifact(indexed.id, SNAPSHOT_FILE), indexed.id)).rejects.toMatchObject({ code: 'recovery_origin_integrity' });
   const addHealthy = async () => {
     const nextSlug = `input/${randomUUID()}`;
     await engine.putPage(nextSlug, { type: 'note', title: 'Synthetic healthy input', compiled_truth:
@@ -403,15 +403,15 @@ test('legacy refusal is isolated from indexed claims across live and expired lea
     return service.start(bearer, { ...input(), requestId: randomUUID(), slug: nextSlug });
   };
   const healthy = await addHealthy(); const healthyLease = (await service.claim(bearer))!.lease!;
-  expect(healthyLease.jobId).toBe(healthy.id); // blocked active/unexpired is excluded
+  expect(healthyLease.jobId).toBe(healthy.id);
   const later = await addHealthy();
-  await engine.executeRaw("UPDATE minion_jobs SET lock_until=clock_timestamp()-interval '1 second' WHERE id=$1", [blocked.id]);
+  await engine.executeRaw("UPDATE minion_jobs SET lock_until=clock_timestamp()-interval '1 second' WHERE id=$1", [indexed.id]);
   const selectedAgain = (await service.claim(bearer))!.lease!;
-  expect(selectedAgain.jobId).toBe(blocked.id); // expired oldest consumes this slot
-  await expect(service.discover(bearer, blockedLease)).rejects.toMatchObject({ code: 'permission_denied' });
-  expect(await service.discover(bearer, selectedAgain)).toMatchObject({ id: blocked.id, state: 'completed' });
+  expect(selectedAgain.jobId).toBe(indexed.id);
+  await expect(service.discover(bearer, originalLease)).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(await service.discover(bearer, selectedAgain)).toMatchObject({ id: indexed.id, state: 'completed' });
   const laterLease = (await service.claim(bearer))!.lease!;
-  expect(laterLease.jobId).toBe(later.id); // its renewed live lease permits progress
+  expect(laterLease.jobId).toBe(later.id);
   expect(await service.discover(bearer, healthyLease)).toMatchObject({ id: healthy.id, state: 'completed' });
   expect(await service.discover(bearer, laterLease)).toMatchObject({ id: later.id, state: 'completed' });
   expect(calls).toBe(3); expect((await service.status(bearer, requestId))!.state).toBe('completed');

@@ -22,6 +22,9 @@ export class IndexedOwnerRefusal extends OperationError {
       'Preserve original work for explicit reconciliation; no missing record authorizes a new owner.');
   }
 }
+/** Own retained authority damage must never acquire foreign-control custody. */
+class OwnBindingIntegrityError extends ExtractionIntegrityError {}
+interface QualifiedGate { gateId: number; proofDigest: string; }
 interface EventOwner extends OwnerDomainConfig {
   version: 1;
   recordType: 'event-owner';
@@ -129,9 +132,11 @@ async function qualified(tx: BrainEngine, config: OwnerDomainConfig) {
 const columns = `id,name,queue,status,idempotency_key,
   CASE WHEN octet_length(data::text)<=65536 THEN data ELSE NULL END AS data,
   CASE WHEN octet_length(submission_authority::text)<=65536 THEN submission_authority ELSE NULL END AS submission_authority`;
-async function eventState(tx: BrainEngine, snapshot: ExtractionSnapshot & { version: 2 }, config: OwnerDomainConfig) {
+async function eventState(tx: BrainEngine, snapshot: ExtractionSnapshot & { version: 2 }, config: OwnerDomainConfig,
+  context?: { qualifiedGate: QualifiedGate; ownJobId: number }) {
   if (snapshot.sourceId !== config.sourceId || snapshot.sourceIncarnation !== config.sourceIncarnation) return deny('The protected owner domain excludes this original source.');
-  const gate = await qualified(tx, config); const key = ownerEventKey(snapshot.sourceIncarnation, snapshot.origin.failure.id);
+  const gate = context?.qualifiedGate ?? await qualified(tx, config);
+  const key = ownerEventKey(snapshot.sourceIncarnation, snapshot.origin.failure.id);
   const indices = await tx.executeRaw<IndexRow>(`SELECT ${columns} FROM minion_jobs WHERE idempotency_key=$1 LIMIT 2`, [key]);
   const present = await tx.executeRaw<{ id: number }>('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=$2 LIMIT 2',
     [gate.gateId, ownerPresenceFile(snapshot.origin.failure.id)]);
@@ -168,33 +173,57 @@ async function eventState(tx: BrainEngine, snapshot: ExtractionSnapshot & { vers
       CASE WHEN octet_length(submission_authority::text)<=65536 THEN submission_authority ELSE NULL END AS submission_authority
       FROM minion_jobs WHERE id=$1`, [d.tipJobId]);
     const parent = parents[0];
-    const input = parent && shape(parent.data, ['requestId', 'slug', 'task']);
+    const parentFault = (): never => {
+      if (context?.ownJobId === d.tipJobId) throw new OwnBindingIntegrityError();
+      return bad();
+    };
+    let input: Record<string, unknown> | undefined;
+    try { input = parent && shape(parent.data, ['requestId', 'slug', 'task']); }
+    catch (error) {
+      if (error instanceof ExtractionIntegrityError && context?.ownJobId === d.tipJobId) throw new OwnBindingIntegrityError();
+      throw error;
+    }
     const auth = parent?.submission_authority as ExtractionAuthority | undefined;
     if (parents.length !== 1 || !input || parent.queue !== EXTRACTION_QUEUE || parent.name !== input.task
       || input.requestId !== d.tipRequestId || input.slug !== d.slug || !auth || auth.version !== 1 || auth.kind !== 'autopilot_extraction'
       || auth.discoveryVersion !== 2 || auth.clientId !== d.clientId || auth.sourceId !== d.sourceId || auth.sourceIncarnation !== d.sourceIncarnation
       || auth.requestId !== d.tipRequestId || auth.requestDigest !== digest(input) || auth.snapshotDigest !== d.tipSnapshotDigest
-      || auth.originDigest !== d.tipOriginDigest || auth.originFailureId !== d.eventId || auth.originAttempt !== 1) return bad();
+      || auth.originDigest !== d.tipOriginDigest || auth.originFailureId !== d.eventId || auth.originAttempt !== 1) return parentFault();
     const expected: ExtractionOwnerBinding = { version: 1, protocol: EXTRACTION_OWNER_PROTOCOL, deploymentEpoch: config.deploymentEpoch,
       gateId: gate.gateId, gateProofDigest: gate.proofDigest, indexId: Number(row.id), indexKey: key,
       presenceDigest: d.presenceDigest, rootJobId: d.rootJobId, rootRequestId: d.rootRequestId, attempt: 1 };
-    if (digest(binding(auth.ownership)) !== digest(expected)) return bad();
+    let parentBinding: ExtractionOwnerBinding;
+    try { parentBinding = binding(auth.ownership); }
+    catch (error) {
+      if (error instanceof ExtractionIntegrityError && context?.ownJobId === d.tipJobId) throw new OwnBindingIntegrityError();
+      throw error;
+    }
+    if (digest(parentBinding) !== digest(expected)) return parentFault();
     return { gate, key, index: { row, data: d, binding: expected } };
   } catch (error) {
+    if (error instanceof OwnBindingIntegrityError) throw error;
     if (error instanceof ExtractionIntegrityError) throw new IndexedOwnerRefusal('owner_binding_changed');
     throw error;
   }
 }
 
-/** Caller already holds its S/A/J/P/E guards; this reads only exact control/header keys. */
+/** Caller proves own snapshot/current authority under its job guard or readonly
+ * snapshot. This read helper takes no job/page/event lock; reservation and paid
+ * discovery separately retain their declared S/A/J/P/E ordering. */
 export async function assertIndexedOwner(tx: BrainEngine, snapshot: ExtractionSnapshot, own: { id: number; authority: ExtractionAuthority }, config: OwnerDomainConfig): Promise<void> {
   originalSnapshot(snapshot);
+  if (snapshot.sourceId !== config.sourceId || snapshot.sourceIncarnation !== config.sourceIncarnation) return deny('The protected owner domain excludes this original source.');
+  // Qualify protected configuration BEFORE comparing it with retained own
+  // fields. Deployment drift refuses without latching healthy work. Once the
+  // gate is proven, damage to own fields is plain integrity, never custody.
+  const gate = await qualified(tx, config);
   // Own authority faults are NOT a foreign-control custody permit.
   const ownBinding = binding(own.authority.ownership);
   if (own.authority.clientId !== snapshot.clientId || own.authority.snapshotDigest !== digest(snapshot)
     || ownBinding.indexKey !== ownerEventKey(snapshot.sourceIncarnation, snapshot.origin.failure.id)
-    || ownBinding.deploymentEpoch !== config.deploymentEpoch) return bad();
-  const state = await eventState(tx, snapshot, config);
+    || ownBinding.deploymentEpoch !== config.deploymentEpoch
+    || ownBinding.gateId !== gate.gateId || ownBinding.gateProofDigest !== gate.proofDigest) return bad();
+  const state = await eventState(tx, snapshot, config, { qualifiedGate: gate, ownJobId: own.id });
   if (!state.index) throw new IndexedOwnerRefusal('owner_index_missing');
   if (state.index.data.tipJobId !== own.id || state.index.data.tipRequestId !== snapshot.requestId
     || state.index.data.tipSnapshotDigest !== digest(snapshot) || digest(state.index.binding) !== digest(ownBinding)) {

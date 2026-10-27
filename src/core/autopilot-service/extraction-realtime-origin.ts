@@ -148,7 +148,8 @@ export async function realtimeRecoveryOriginResolved(tx: BrainEngine, snapshot: 
   return resolved.length > 0;
 }
 
-/** Existing page -> native event lock serializes global ownership across clients. */
+/** Historical bounded-scan validator, retained for direct diagnostic regression
+ * tests only; no src caller in the indexed-only producer. It is not a fallback. */
 export async function assertRealtimeOriginOwnership(tx: BrainEngine, snapshot: ExtractionSnapshot, ownJobId?: number): Promise<void> {
   validateRealtimeRecoveryOrigin(snapshot);
   if (snapshot.version !== 2) throw new ExtractionIntegrityError();
@@ -195,9 +196,9 @@ export async function assertRealtimeOriginOwnership(tx: BrainEngine, snapshot: E
       || original.origin.policy.eligibilityInput !== undefined && (a.originFailureId === undefined || a.originAttempt !== 1)) throw new ExtractionIntegrityError();
     if (original.sourceIncarnation === snapshot.sourceIncarnation && original.origin.failure.id === snapshot.origin.failure.id) owners.push(Number(row.id));
     } catch (error) {
-      // SQL/auth/argument faults retain their original error classes. checked()
-      // already proves the own snapshot; row ID is a residual guard if its
-      // attachment changes between that proof and this read, not branch coverage.
+      // SQL/auth/argument faults retain their original error classes. The old
+      // checked() caller proved its own snapshot; this residual row-ID guard
+      // is historical diagnostic behavior, not a live indexed boundary.
       if (!(error instanceof ExtractionIntegrityError) || Number(row.id) === ownJobId) throw error;
       throw new RealtimeOwnershipRefusal('owner_unverifiable');
     }

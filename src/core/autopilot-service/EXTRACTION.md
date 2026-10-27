@@ -174,7 +174,9 @@ The following bounded-scan description records the earlier qualified checkpoint.
 The new indexed-only producer below supersedes its candidate/history scan, not
 its immutable original intent or denial rules. Tests retain this old validator
 directly; its candidate-count/aggregate-byte thresholds are not presented as
-limits or guarantees of the indexed path.
+limits or guarantees of the indexed path. It has no current `src/` caller and is
+not a fallback for new producer work. The old own-row comment and lease mitigation
+are historical evidence, not executed coverage of the new indexed claim path.
 
 Each native failure has at most one retained discovery owner for its source
 incarnation, across approved clients. Source/client guards precede the exact
@@ -320,12 +322,14 @@ explicit failed-attempt replacement is still a separate required slice.
 
 Each lookup verifies the exact gate, event index, presence and current parent
 header; it does not scan unrelated generic v1 bodies. Control metadata reads cap
-actual JSONB/proof bytes at64KiB and the current original snapshot retains its
+returned/validated JSONB/proof bytes at64KiB and the current original snapshot retains its
 existing4MiB encoded limit. First attempts have no history links; bounded retry
 links are not implemented or claimed here. The total lock order remains source,
 client/token, existing same-client parent if any, original page, native event,
 then control/new rows. Foreign parent headers are read without row locks; no
 different existing parent is locked after page/event guards.
+The server may still cast/detoast larger JSONB to measure it; these returned-byte
+caps do not qualify server memory/CPU, SQL/index scan cost or attachment scale.
 
 An index without presence, presence without index, or changed binding is an
 explicit integrity refusal, never permission to reconstruct an owner. Existing
@@ -341,8 +345,35 @@ current actor/source/lease can retain the existing bounded private quarantine;
 SQL/auth/own-snapshot faults do not become custody authorization. The quarantine
 is never an accepted plan, child receipt, recovery acknowledgment or source-CAS
 refresh. Read-only status verifies coherent indexed controls without repairing
-them. Corrupt oldest indexed jobs can block claims and require explicit bounded
-operator disposition/backoff; scheduler fairness and repair are not restored.
+them. On damaged index/presence/gate controls, status deliberately throws a bounded
+integrity refusal rather than returning a plan or reconstructing proof. That
+requires separately authorized out-of-band inspection/reconciliation; this slice
+does not provide a typed repair/disposition tool. An unindexed historical row can
+instead return labeled status. Its `publicationBlocked` is a primary reason:
+ownership qualification takes precedence over an additional disabled flag; no
+mutation may bypass either condition.
+
+A refusing lowest-ID v2 candidate, including an unindexed retained v2 row, blocks
+EVERY later claim for that same client/source/protocol until explicit disposition.
+Proof refusal happens before the claim UPDATE: the row gets no lease and consumes
+no attempt, so lease expiry does not provide the historical section's escape.
+Other clients and generic v1 protocol selection remain independent. Native tests
+pin two consecutive refusals with a later healthy job/counters unchanged. Bounded
+caller backoff is required; fairness, cancellation and repair remain activation
+gates. The separate legacy-validator isolation/live-expired-lease test covers
+healthy indexed jobs, not a refusing indexed candidate.
+
+Protected domain configuration is qualified against its retained gate before
+comparing a healthy own binding with that configuration. Configuration drift is a
+nonlatching refusal. Actual damage to this job's own binding remains plain own
+integrity and never authorizes post-provider quarantine. Exact control proof is
+deliberately read before early discovery returns and again after page/event guards
+before providerClaim; this bounded repeat preserves the guarded proof point.
+Native primary-key/sequence collisions roll back all reservation records and
+currently report the bounded identity-conflict category. They need protected
+storage/sequence diagnosis; repeated request retries are not a sequence-repair
+tool. On damaged/orphaned bootstrap controls the bounded capacity refusal may
+precede a more specific nonempty diagnosis; either preserves all original work.
 
 This source checkpoint is unqualified until its exact tests and review finish.
 It adds no DDL, ordinary operation permission, raw-engine escape, canonical apply
