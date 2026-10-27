@@ -1,8 +1,9 @@
 import { assertAutomaticRetention, currentRetentionDecision, denyManualPurge } from '../retention-policy.ts';
 import { EXTRACTION_CHILD_QUEUE, EXTRACTION_QUEUE, RESERVED_EXTRACTION_PREFIX } from '../autopilot-service/extraction-contract.ts';
 import { OperationError } from '../ops/contract.ts';
-import { assertWorkerQueueRow, lockWorkerQueueCall, prepareWorkerQueueCall, workerQueueBinding, workerQueuePredicate,
+import { assertWorkerQueueRow, lockWorkerQueueCall, prepareWorkerQueueCall, readWorkerQueueCall, workerQueueBinding, workerQueuePredicate,
   type WorkerControlRow, type WorkerQueueCall, type WorkerQueueScope } from '../autopilot-service/worker-control-authority.ts';
+import { normalizeServiceControlJson } from '../autopilot-service/queue-control.ts';
 /**
  * MinionQueue — Postgres-native job queue inspired by BullMQ.
  *
@@ -193,7 +194,7 @@ export class MinionQueue {
   private controlCall(): Promise<WorkerQueueCall | undefined> {
     return this.workerScope ? prepareWorkerQueueCall(this.workerScope, this.engine) : Promise.resolve(undefined);
   }
-  private controlPredicate(offset: number, alias: '' | 'j' | 'c' | 'p' = '') {
+  private controlPredicate(offset: number, alias: '' | 'j' | 'c' | 'p' | 'm' = '') {
     return this.workerScope ? workerQueuePredicate(this.workerScope, offset, alias) : { sql: 'TRUE', params: [] as unknown[] };
   }
   private async controlEntry(tx: BrainEngine, call?: WorkerQueueCall): Promise<void> {
@@ -231,6 +232,25 @@ export class MinionQueue {
     if (!row) throw new OperationError('permission_denied', 'This job is outside the protected worker scope.');
     await assertWorkerQueueRow(tx, this.workerScope, call, row, { lockToken, completion });
     if (row.parent_job_id !== peek.parent_job_id) throw new OperationError('permission_denied', 'The protected job graph changed.');
+  }
+  /** Validate complete native cancellation membership without reading foreign payloads. */
+  private async controlGraph(tx: BrainEngine, call: WorkerQueueCall | undefined, ids: number[]): Promise<void> {
+    if (!this.workerScope) return;
+    if (!call || ids.length > 5000 || new Set(ids).size !== ids.length || ids.some(id => !Number.isSafeInteger(id) || id <= 0)) {
+      throw new OperationError('invalid_params', 'Invalid protected native job graph.');
+    }
+    const members = await tx.executeRaw<{ id: number; parent_job_id: number | null }>(`WITH RECURSIVE tree AS (
+      SELECT id,parent_job_id,0 AS depth FROM minion_jobs WHERE id=ANY($1::int[])
+      UNION ALL SELECT c.id,c.parent_job_id,t.depth+1 FROM minion_jobs c JOIN tree t ON c.parent_job_id=t.id WHERE t.depth<100
+      ) SELECT id,parent_job_id FROM tree LIMIT 5001`, [ids]);
+    const memberIds = members.map(row => row.id);
+    if (members.length > 5000 || new Set(memberIds).size !== members.length) throw new OperationError('worker_control_capacity', 'The native graph needs bounded protected disposition.');
+    const scope = this.controlPredicate(1);
+    const rows = await tx.executeRaw<WorkerControlRow>(`SELECT * FROM minion_jobs WHERE id=ANY($1::int[]) AND (${scope.sql})`, [memberIds, ...scope.params]);
+    if (rows.length !== members.length || ids.some(id => !memberIds.includes(id))) throw new OperationError('permission_denied', 'The native graph crosses its protected worker scope.');
+    for (const row of rows) await assertWorkerQueueRow(tx, this.workerScope, call, row);
+    const externalParents = [...new Set(members.map(row => row.parent_job_id).filter((id): id is number => id != null && !memberIds.includes(id)))];
+    if (externalParents.length) await this.lockParentsOrdered(tx, externalParents.map(parent_job_id => ({ parent_job_id })), call);
   }
 
   /** Verify minion_jobs table exists (migration v5+). Call before first operation. */
@@ -1101,6 +1121,9 @@ export class MinionQueue {
    */
   async cancelJobs(ids: number[], opts?: { reason?: string; rootStatuses?: MinionJobStatus[]; ownerClientId?: string }): Promise<MinionJob[]> {
     if (ids.length === 0) return [];
+    const call = await this.controlCall();
+    const scope = this.controlPredicate(4);
+    const descendantsScope = this.controlPredicate(4, 'm');
     // opts.rootStatuses re-checks each ROOT id's status ATOMICALLY inside the
     // cancel UPDATE's CTE seed. The waiting-TTL sweep passes ['waiting'] to
     // close its SELECT→cancel race: claim() and the sweep both target the
@@ -1117,17 +1140,20 @@ export class MinionQueue {
     const rootStatuses = opts?.rootStatuses ?? null;
     const ownerClientId = opts?.ownerClientId ?? null;
     return this.engine.transaction(async (tx) => {
+      await this.controlEntry(tx, call);
+      await this.controlGraph(tx, call, ids);
       const rows = await tx.executeRaw<Record<string, unknown>>(
         `WITH RECURSIVE descendants AS (
           SELECT id, 0 AS d FROM minion_jobs
            WHERE id = ANY($1::int[])
              AND ($3::text[] IS NULL OR status = ANY($3::text[]))
              AND ($4::text IS NULL OR data->>'__owner_client_id' = $4::text)
+             AND (${scope.sql})
           UNION ALL
           SELECT m.id, descendants.d + 1
             FROM minion_jobs m
             JOIN descendants ON m.parent_job_id = descendants.id
-            WHERE descendants.d < 100
+            WHERE descendants.d < 100 AND (${descendantsScope.sql})
         )
         UPDATE minion_jobs SET
           status = 'cancelled',
@@ -1144,9 +1170,10 @@ export class MinionQueue {
          WHERE id IN (SELECT id FROM descendants)
            AND status IN ('waiting','active','delayed','waiting-children','paused')
          RETURNING *`,
-        [ids, opts?.reason ?? null, rootStatuses, ownerClientId]
+        [ids, opts?.reason ?? null, rootStatuses, ownerClientId, ...scope.params]
       );
       if (rows.length === 0) return [];
+      if (this.workerScope && call) for (const row of rows) await assertWorkerQueueRow(tx, this.workerScope, call, row as unknown as WorkerControlRow);
 
       // v0.15: emit child_done(outcome='cancelled') for every cancelled row
       // that had a parent. Without this, an aggregator waiting for N
@@ -1219,12 +1246,13 @@ export class MinionQueue {
    * (the channel where the notice prints); this method just sweeps.
    */
   async handleWaitingTTL(opts?: { maxPerTick?: number }): Promise<{ cancelled: number; by_name: Record<string, number> }> {
-    await assertNoUnreviewedJobs(this.engine);
+    if (!this.workerScope) await assertNoUnreviewedJobs(this.engine);
     const maxPerTick = Math.max(1, Math.floor(opts?.maxPerTick ?? 500));
     const ttlNames = await resolveTtlNames(this.engine);
     const by_name: Record<string, number> = {};
     let cancelled = 0;
     for (const [name, hours] of ttlNames) {
+      if (this.workerScope && !workerQueueBinding(this.workerScope).tasks.includes(name)) continue;
       if (cancelled >= maxPerTick) break;
       const budget = maxPerTick - cancelled;
       // Keyed on updated_at (last state transition), NOT created_at: every
@@ -1235,13 +1263,15 @@ export class MinionQueue {
       // "waited > Nh" reason that is factually false. For rows that sat
       // untouched in 'waiting' the two timestamps are equivalent, so the
       // backlog-drain semantics are unchanged.
+      const scope = this.controlPredicate(3);
       const stale = await this.engine.executeRaw<{ id: number }>(
         `SELECT id FROM minion_jobs
           WHERE name = $1 AND status = 'waiting'
             AND updated_at < now() - ($2 * interval '1 hour')
+            AND (${scope.sql})
           ORDER BY updated_at ASC
           LIMIT $3`,
-        [name, hours, budget]
+        [name, hours, budget, ...scope.params]
       );
       if (stale.length === 0) continue;
       const reason =
@@ -1586,8 +1616,11 @@ export class MinionQueue {
    * but will be caught the next one (after re-claim). Never double-handled.
    */
   async handleTimeouts(): Promise<MinionJob[]> {
-    await assertNoUnreviewedJobs(this.engine);
+    const call = await this.controlCall();
+    if (!this.workerScope) await assertNoUnreviewedJobs(this.engine);
+    const scope = this.controlPredicate(0);
     return this.engine.transaction(async (tx) => {
+      await this.controlEntry(tx, call);
       // #1737: count the timed-out run as a spent attempt (terminal, no retry).
       // Safe against double-count: the worker sweep runs handleStalled ->
       // handleTimeouts -> handleWallClockTimeouts sequentially and awaited, and
@@ -1603,10 +1636,10 @@ export class MinionQueue {
           WHERE status = 'active'
             AND timeout_at IS NOT NULL
             AND timeout_at < now()
-            AND lock_until > now()`
+            AND lock_until > now() AND (${scope.sql})`, scope.params
       );
       if (candidates.length === 0) return [];
-      await this.lockParentsOrdered(tx, candidates);
+      await this.lockParentsOrdered(tx, candidates, call);
       const rows = await tx.executeRaw<Record<string, unknown>>(
         `UPDATE minion_jobs SET
           status = 'dead',
@@ -1628,6 +1661,7 @@ export class MinionQueue {
          RETURNING *`,
         [candidates.map(c => c.id)]
       );
+      if (this.workerScope && call) for (const row of rows) await assertWorkerQueueRow(tx, this.workerScope, call, row as unknown as WorkerControlRow);
       await this.killJobs(tx, rows, 'timeout', 'timeout exceeded');
       return rows.map(rowToMinionJob);
     });
@@ -1703,17 +1737,22 @@ export class MinionQueue {
    * failJob can never deadlock each other on parent/child lock acquisition.
    */
   private async lockParentsOrdered(
-    tx: Pick<BrainEngine, 'executeRaw'>,
+    tx: BrainEngine,
     candidates: Array<{ parent_job_id: number | null }>,
+    call?: WorkerQueueCall,
   ): Promise<void> {
     const parentIds = [...new Set(
       candidates.map(c => c.parent_job_id).filter((p): p is number => p != null),
     )].sort((a, b) => a - b);
     if (parentIds.length === 0) return;
-    await tx.executeRaw(
-      `SELECT id FROM minion_jobs WHERE id = ANY($1::bigint[]) ORDER BY id FOR UPDATE`,
-      [parentIds]
-    );
+    const scope = this.controlPredicate(1);
+    const parents = await tx.executeRaw<WorkerControlRow>(
+      `SELECT ${this.workerScope ? '*' : 'id'} FROM minion_jobs WHERE id = ANY($1::bigint[]) AND (${scope.sql}) ORDER BY id FOR UPDATE`,
+      [parentIds, ...scope.params]);
+    if (this.workerScope) {
+      if (!call || parents.length !== parentIds.length) throw new OperationError('permission_denied', 'The native job graph exceeds its protected worker scope.');
+      for (const parent of parents) await assertWorkerQueueRow(tx, this.workerScope, call, parent);
+    }
   }
 
   /**
@@ -1726,8 +1765,11 @@ export class MinionQueue {
    *   timeout_ms null  -> 2 * lockDurationMs * max_stalled
    */
   async handleWallClockTimeouts(lockDurationMs: number): Promise<MinionJob[]> {
-    await assertNoUnreviewedJobs(this.engine);
+    const call = await this.controlCall();
+    if (!this.workerScope) await assertNoUnreviewedJobs(this.engine);
+    const scope = this.controlPredicate(1);
     return this.engine.transaction(async (tx) => {
+      await this.controlEntry(tx, call);
       // W0 (D5.12): same parents-first discover/lock/kill shape as
       // handleTimeouts; shared tail in killJobs().
       const candidates = await tx.executeRaw<{ id: number; parent_job_id: number | null }>(
@@ -1738,11 +1780,11 @@ export class MinionQueue {
               CASE
                 WHEN timeout_ms IS NOT NULL THEN timeout_ms * 2
                 ELSE COALESCE(lock_duration_ms, $1)::double precision * 2 * GREATEST(max_stalled, 1)
-              END`,
-        [lockDurationMs]
+              END AND (${scope.sql})`,
+        [lockDurationMs, ...scope.params]
       );
       if (candidates.length === 0) return [];
-      await this.lockParentsOrdered(tx, candidates);
+      await this.lockParentsOrdered(tx, candidates, call);
       const rows = await tx.executeRaw<Record<string, unknown>>(
         `UPDATE minion_jobs SET
           status = 'dead',
@@ -1767,6 +1809,7 @@ export class MinionQueue {
          RETURNING *`,
         [lockDurationMs, candidates.map(c => c.id)]
       );
+      if (this.workerScope && call) for (const row of rows) await assertWorkerQueueRow(tx, this.workerScope, call, row as unknown as WorkerControlRow);
       await this.killJobs(tx, rows, 'timeout', 'wall-clock timeout exceeded');
       return rows.map(rowToMinionJob);
     });
@@ -1788,6 +1831,7 @@ export class MinionQueue {
    * stranding the parent in waiting-children forever.
    */
   async completeJob(id: number, lockToken: string, result?: Record<string, unknown>): Promise<MinionJob | null> {
+    if (this.workerScope && result !== undefined) result = normalizeServiceControlJson(result);
     const call = await this.controlCall();
     return this.engine.transaction(async (tx) => {
       await this.controlEntry(tx, call);
@@ -2068,6 +2112,7 @@ export class MinionQueue {
 
   /** Update job progress (token-fenced). */
   async updateProgress(id: number, lockToken: string, progress: unknown): Promise<boolean> {
+    if (this.workerScope) progress = normalizeServiceControlJson(progress);
     return this.controlSingle(id, lockToken, async tx => {
     const rows = await tx.executeRaw<Record<string, unknown>>(
       `UPDATE minion_jobs SET progress = $1::jsonb, updated_at = now()
@@ -2152,20 +2197,29 @@ export class MinionQueue {
 
   /** Promote delayed jobs whose delay_until has passed. Returns promoted jobs. */
   async promoteDelayed(): Promise<MinionJob[]> {
-    await assertNoUnreviewedJobs(this.engine);
-    const rows = await this.lockRetry(() => this.engine.executeRaw<Record<string, unknown>>(
+    const call = await this.controlCall();
+    if (!this.workerScope) await assertNoUnreviewedJobs(this.engine);
+    const scope = this.controlPredicate(0);
+    const run = async (tx: BrainEngine) => {
+    await this.controlEntry(tx, call);
+    const rows = await tx.executeRaw<Record<string, unknown>>(
       `UPDATE minion_jobs SET status = 'waiting', delay_until = NULL,
         started_at = NULL,
         lock_token = NULL, lock_until = NULL, updated_at = now()
-       WHERE status = 'delayed' AND delay_until <= now()
-       RETURNING *`
-    ));
+       WHERE status = 'delayed' AND delay_until <= now() AND (${scope.sql})
+       RETURNING *`, scope.params
+    );
+    if (this.workerScope && call) for (const row of rows) await assertWorkerQueueRow(tx, this.workerScope, call, row as unknown as WorkerControlRow);
     return rows.map(rowToMinionJob);
+    };
+    return this.lockRetry(() => this.workerScope ? this.engine.transaction(run) : run(this.engine));
   }
 
   /** Detect and handle stalled jobs. Single CTE, no off-by-one. Returns affected jobs. */
   async handleStalled(graceMsOverride?: number): Promise<{ requeued: MinionJob[]; dead: MinionJob[] }> {
-    await assertNoUnreviewedJobs(this.engine);
+    const call = await this.controlCall();
+    if (!this.workerScope) await assertNoUnreviewedJobs(this.engine);
+    const scope = this.controlPredicate(1);
     // W0 fix-wave (Tier-1 #4): the dead-letter branch previously emitted NO
     // child_done and never unblocked aggregator parents — a child that died
     // via max-stall stranded its parent in 'waiting-children' forever (the
@@ -2178,12 +2232,13 @@ export class MinionQueue {
     // override; the worker sweep resolves from env/default.
     const graceMs = graceMsOverride ?? resolveStallReclaimGraceMs();
     return this.engine.transaction(async (tx) => {
+      await this.controlEntry(tx, call);
       const candidates = await tx.executeRaw<{ id: number; parent_job_id: number | null; stalled_counter: number; max_stalled: number }>(
         `SELECT id, parent_job_id, stalled_counter, max_stalled
            FROM minion_jobs
           WHERE status = 'active'
-            AND lock_until < now() - ($1::double precision * interval '1 millisecond')`,
-        [graceMs]
+            AND lock_until < now() - ($1::double precision * interval '1 millisecond') AND (${scope.sql})`,
+        [graceMs, ...scope.params]
       );
       if (candidates.length === 0) return { requeued: [], dead: [] };
       const ids = candidates.map(c => c.id);
@@ -2191,6 +2246,7 @@ export class MinionQueue {
       await this.lockParentsOrdered(
         tx,
         candidates.filter(c => Number(c.stalled_counter) + 1 >= Number(c.max_stalled)),
+        call,
       );
 
       const requeuedRows = await tx.executeRaw<Record<string, unknown>>(
@@ -2229,6 +2285,7 @@ export class MinionQueue {
       // THE FIX: stall-death now notifies + unblocks parents like every
       // other terminal kill. Outcome 'dead' (not 'timeout') so consumers can
       // distinguish "died via max-stall" from "timed out during run".
+      if (this.workerScope && call) for (const row of [...requeuedRows, ...deadRows]) await assertWorkerQueueRow(tx, this.workerScope, call, row as unknown as WorkerControlRow);
       await this.killJobs(tx, deadRows, 'dead', 'max stalled count exceeded');
       return { requeued: requeuedRows.map(rowToMinionJob), dead: deadRows.map(rowToMinionJob) };
     }).then(async (result) => {
@@ -2241,6 +2298,20 @@ export class MinionQueue {
       // 'waiting'. Cheap (single UPDATE, NOT EXISTS on an indexed FK) at the
       // 30s sweep cadence.
       try {
+        if (this.workerScope) {
+          const freshCall = await this.controlCall();
+          const repair = this.controlPredicate(0);
+          await this.engine.transaction(async tx => {
+            await this.controlEntry(tx, freshCall);
+            const repaired = await tx.executeRaw<WorkerControlRow>(`UPDATE minion_jobs SET status='waiting',started_at=NULL,updated_at=now()
+              WHERE status='waiting-children' AND (${repair.sql}) AND NOT EXISTS (
+                SELECT 1 FROM minion_jobs c WHERE c.parent_job_id=minion_jobs.id
+                AND c.status NOT IN ('completed','failed','dead','cancelled')) RETURNING *`, repair.params);
+            if (!freshCall) throw new OperationError('permission_denied', 'Missing native worker backstop authority.');
+            for (const row of repaired) await assertWorkerQueueRow(tx, this.workerScope!, freshCall, row);
+          });
+          return result;
+        }
         await this.engine.executeRaw(
           `UPDATE minion_jobs SET status = 'waiting', started_at = NULL, updated_at = now()
             WHERE status = 'waiting-children'
@@ -2250,7 +2321,10 @@ export class MinionQueue {
                   AND c.status NOT IN ('completed', 'failed', 'dead', 'cancelled')
               )`
         );
-      } catch { /* best-effort backstop; the per-kill unblock is the primary path */ }
+      } catch (error) {
+        if (this.workerScope) throw error;
+        /* best-effort legacy backstop; the per-kill unblock is the primary path */
+      }
       return result;
     });
   }
@@ -2340,25 +2414,34 @@ export class MinionQueue {
 
   /** Read unread inbox messages for a job. Token-fenced. Marks messages as read. */
   async readInbox(jobId: number, lockToken: string): Promise<InboxMessage[]> {
+    return this.controlSingle(jobId, lockToken, async tx => {
     // Verify lock ownership
-    const lockCheck = await this.engine.executeRaw<{ id: number }>(
+    const lockCheck = await tx.executeRaw<{ id: number }>(
       `SELECT id FROM minion_jobs WHERE id = $1 AND lock_token = $2 AND status = 'active'`,
       [jobId, lockToken]
     );
     if (lockCheck.length === 0) return [];
 
-    const rows = await this.engine.executeRaw<Record<string, unknown>>(
+    const rows = await tx.executeRaw<Record<string, unknown>>(
       `UPDATE minion_inbox SET read_at = now()
        WHERE job_id = $1 AND read_at IS NULL
        RETURNING *`,
       [jobId]
     );
     return rows.map(rowToInboxMessage);
+    });
   }
 
   /** Update token counts for a job. Accumulates (adds to existing). Token-fenced. */
   async updateTokens(id: number, lockToken: string, tokens: TokenUpdate): Promise<boolean> {
-    const rows = await this.engine.executeRaw<Record<string, unknown>>(
+    if (this.workerScope) {
+      tokens = normalizeServiceControlJson(tokens);
+      if (!tokens || typeof tokens !== 'object' || Array.isArray(tokens)
+        || Object.keys(tokens).some(key => !['input', 'output', 'cache_read'].includes(key))
+        || Object.values(tokens).some(value => !Number.isSafeInteger(value) || value < 0)) throw new OperationError('invalid_params', 'Invalid native token counts.');
+    }
+    return this.controlSingle(id, lockToken, async tx => {
+    const rows = await tx.executeRaw<Record<string, unknown>>(
       `UPDATE minion_jobs SET
         tokens_input = tokens_input + $1,
         tokens_output = tokens_output + $2,
@@ -2369,6 +2452,7 @@ export class MinionQueue {
       [tokens.input ?? 0, tokens.output ?? 0, tokens.cache_read ?? 0, id, lockToken]
     );
     return rows.length > 0;
+    });
   }
 
   /** Replay a completed/failed/dead job with optional data overrides. Creates a new job. */

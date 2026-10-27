@@ -86,6 +86,14 @@ const boundedJson = <T>(value: T): T => {
   if (!encoded || Buffer.byteLength(encoded) > 65536) throw new OperationError('invalid_params', 'Control input exceeds its JSON bound.');
   return JSON.parse(encoded);
 };
+/** Pure validation only: trap/accessor failures never escape as backend faults. */
+export function normalizeServiceControlJson<T>(value: T): T {
+  try { return boundedJson(value); }
+  catch (error) {
+    if (error instanceof OperationError) throw error;
+    throw new OperationError('invalid_params', 'Invalid finite native worker JSON.');
+  }
+}
 function uuid(value: string): string {
   if (!isWriteRequestId(value)) throw new OperationError('invalid_params', 'A retained UUID is required.');
   return value.toLowerCase();

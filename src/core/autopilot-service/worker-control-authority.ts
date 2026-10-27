@@ -70,8 +70,13 @@ export async function lockWorkerQueueCall(tx: BrainEngine, scope: WorkerQueueSco
   const current = state(scope);
   if (await lockService(tx, verified) !== current.approval.sourceIncarnation) return deny('The protected worker source was replaced.');
 }
+/** Status has a read-only current authorization point, never a lease/control write. */
+export async function readWorkerQueueCall(tx: BrainEngine, scope: WorkerQueueScope, call: WorkerQueueCall): Promise<void> {
+  const { verified } = callState(scope, call);
+  if (await lockService(tx, verified, undefined, [], true) !== state(scope).approval.sourceIncarnation) return deny('The protected worker source was replaced.');
+}
 /** Closed SQL expression; no caller-supplied column names, operators or SQL. */
-export function workerQueuePredicate(scope: WorkerQueueScope, offset: number, alias: '' | 'j' | 'c' | 'p' = '') {
+export function workerQueuePredicate(scope: WorkerQueueScope, offset: number, alias: '' | 'j' | 'c' | 'p' | 'm' = '') {
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > 32) throw new TypeError('Invalid native worker parameter offset.');
   const { approval: a } = state(scope); const column = alias ? `${alias}.` : '';
   const at = (index: number) => `$${offset + index}`;
