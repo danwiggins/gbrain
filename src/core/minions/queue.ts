@@ -4,6 +4,7 @@ import { OperationError } from '../ops/contract.ts';
 import { assertWorkerQueueRow, lockWorkerQueueCall, prepareWorkerQueueCall, readWorkerQueueCall, workerQueueBinding, workerQueuePredicate,
   type WorkerControlRow, type WorkerQueueCall, type WorkerQueueScope } from '../autopilot-service/worker-control-authority.ts';
 import { normalizeServiceControlJson } from '../autopilot-service/queue-control.ts';
+import { issueWorkerExecutionPermit, type WorkerExecutionPermit } from '../autopilot-service/worker-extraction-permit.ts';
 /**
  * MinionQueue — Postgres-native job queue inspired by BullMQ.
  *
@@ -2482,6 +2483,18 @@ export class MinionQueue {
   async authorizeWorkerExecution(id: number, lockToken: string): Promise<void> {
     if (!this.workerScope) throw new OperationError('permission_denied', 'A protected worker scope is required.');
     await this.controlSingle(id, lockToken, async () => undefined);
+  }
+  async prepareWorkerExtraction(id: number, lockToken: string): Promise<WorkerExecutionPermit> {
+    const scope = this.workerScope;
+    if (!scope) throw new OperationError('permission_denied', 'A protected worker scope is required.');
+    this.validateControlTarget(id, lockToken);
+    const call = await this.controlCall();
+    if (!call) throw new OperationError('permission_denied', 'A protected worker call is required.');
+    return this.engine.transactionDirect(async tx => {
+      await this.controlEntry(tx, call);
+      await this.controlTarget(tx, call, id, lockToken);
+      return issueWorkerExecutionPermit(this.engine, tx, scope, call, id, lockToken);
+    });
   }
   async readClaimedWorkerJob(id: number, lockToken: string): Promise<MinionJob | null> {
     const scope = this.workerScope;

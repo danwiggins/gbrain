@@ -6,7 +6,7 @@ import { parseSubmissionAuthority } from '../minions/submission-authority.ts';
 import { QUEUE } from './authority.ts';
 import type { ServiceApproval } from './contracts.ts';
 import type { WorkerControlApproval } from './worker-control-contract.ts';
-import { assertServiceTaskAuthority, type ServiceTaskAuthority } from './queue-control.ts';
+import { assertServiceTaskAuthority, SERVICE_TASK_HEADER_BYTES, type ServiceTaskAuthority } from './queue-control.ts';
 import { assertExtractionTaskHeader } from './extraction-producer.ts';
 import { readPrivateOwnerHeader } from './extraction-owner-index.ts';
 import { readExtractionArtifact, PLAN_FILE } from './extraction-plan.ts';
@@ -28,7 +28,7 @@ interface HeaderRow {
 }
 const columns = `id,name,queue,status,parent_job_id,idempotency_key,
   CASE WHEN octet_length(data::text)<=65536 THEN data ELSE NULL END AS data,
-  CASE WHEN octet_length(submission_authority::text)<=65536 THEN submission_authority ELSE NULL END AS submission_authority,
+  CASE WHEN octet_length(submission_authority::text)<=${SERVICE_TASK_HEADER_BYTES} THEN submission_authority ELSE NULL END AS submission_authority,
   CASE WHEN octet_length(result::text)<=65536 THEN result ELSE NULL END AS result`;
 const blocked = (): never => { throw new OperationError('worker_startup_blocked', 'A live job has unrecognized, malformed, or unconfigured retained authority.'); };
 function record(value: unknown): value is Record<string, unknown> {

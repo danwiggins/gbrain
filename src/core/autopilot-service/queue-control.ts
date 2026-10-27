@@ -14,6 +14,8 @@ export function assertProtectedServiceQueue(value: unknown): asserts value is st
     throw new OperationError('invalid_params', 'Invalid protected service queue.');
   }
 }
+/** Coupled to metadata-only startup recognition; never admit undiscoverable control work. */
+export const SERVICE_TASK_HEADER_BYTES = 131072;
 
 export interface ServiceTaskAuthority {
   version: 1;
@@ -116,6 +118,7 @@ export function assertServiceTaskAuthority(row: Pick<Row, 'name' | 'queue' | 'da
     || a.queue !== undefined && (typeof a.queue !== 'string' || !/^[a-z][a-z0-9_-]{0,79}$/.test(a.queue))
     || a.policy?.name !== row.name || !v.approval.tasks.some(t => digest(t) === digest(a.policy))
     || a.inputDigest !== digest({ task: row.name, input: row.data, publications: a.publications })) deny('The retained service task authority differs from its original input.');
+  if (!Array.isArray(a.publications) || a.policy.requiresPublication && !a.publications.length) deny('The retained original publication roster is malformed.');
   return a;
 }
 const authority = assertServiceTaskAuthority;
@@ -223,6 +226,7 @@ export function createAutopilotControlService(engine: BrainEngine, options: {
           sourceIncarnation, requestId, policy, publications: input.publications,
           ...(queueName === QUEUE ? {} : { queue: queueName }),
           inputDigest: digest({ task: input.task, input: input.input, publications: input.publications }) };
+        if (Buffer.byteLength(JSON.stringify(a)) > SERVICE_TASK_HEADER_BYTES) throw new OperationError('request_too_large', 'The original task authority exceeds its recognized private header budget.');
         const key = `${QUEUE}:${v.clientId}:${requestId}`;
         const inserted = await tx.executeRaw<{ id: number }>(`INSERT INTO minion_jobs(name,queue,data,submission_authority,idempotency_key)
           VALUES($1,$2,$3::text::jsonb,$4::text::jsonb,$5) ON CONFLICT(idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING id`,
