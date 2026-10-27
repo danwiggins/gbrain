@@ -4,7 +4,7 @@ import { OperationError } from '../ops/contract.ts';
 import { digest, requireUuid } from '../persistence/digest.ts';
 import { isValidSourceId } from '../source-id.ts';
 import { deny, lockService, serviceVerifier, type VerifiedService } from './authority.ts';
-import { assertServicePublicationReceipts, assertServiceTaskAuthority, type ServiceTaskAuthority } from './queue-control.ts';
+import { assertProtectedServiceQueue, assertServicePublicationReceipts, assertServiceTaskAuthority, type ServiceTaskAuthority } from './queue-control.ts';
 import type { WorkerControlApproval, WorkerCredential } from './worker-control-contract.ts';
 
 declare const scopeBrand: unique symbol;
@@ -43,6 +43,7 @@ export function createWorkerQueueScope(engine: BrainEngine, supplied: WorkerCont
     throw new OperationError('invalid_params', 'Invalid protected worker configuration.');
   }
   approval.sourceIncarnation = requireUuid(approval.sourceIncarnation);
+  approval.queues.forEach(assertProtectedServiceQueue);
   const verify = serviceVerifier(engine, [{ clientId: approval.clientId, sourceId: approval.sourceId,
     roles: ['worker'], tasks: approval.tasks }]);
   const token = Object.freeze({}) as WorkerQueueScope;
@@ -94,7 +95,7 @@ export interface WorkerControlRow {
 }
 /** Validate actual retained row after the native path obtains its graph locks. */
 export async function assertWorkerQueueRow(tx: BrainEngine, scope: WorkerQueueScope, call: WorkerQueueCall,
-  row: WorkerControlRow, options: { lockToken?: string; completion?: boolean } = {}): Promise<void> {
+  row: WorkerControlRow, options: { lockToken?: string; completion?: boolean; readOnly?: boolean } = {}): Promise<void> {
   const { verified } = callState(scope, call); const { approval } = state(scope);
   if (!approval.queues.includes(row.queue) || !row.data || typeof row.data !== 'object' || Array.isArray(row.data)
     || row.submission_authority?.sourceIncarnation !== approval.sourceIncarnation) return deny('This job is outside its immutable worker scope.');
@@ -104,7 +105,7 @@ export async function assertWorkerQueueRow(tx: BrainEngine, scope: WorkerQueueSc
     if (error instanceof TypeError) return deny('The retained worker job authority is malformed.');
     throw error;
   }
-  if (await lockService(tx, verified, authority.policy, authority.publications) !== approval.sourceIncarnation) return deny('The worker source incarnation changed.');
+  if (await lockService(tx, verified, authority.policy, authority.publications, options.readOnly === true) !== approval.sourceIncarnation) return deny('The worker source incarnation changed.');
   if (options.lockToken !== undefined) {
     if (row.status !== 'active' || row.lock_token !== options.lockToken) return deny('The worker job lease is no longer current.');
     const [lease] = await tx.executeRaw<{ live: boolean }>('SELECT lock_until>clock_timestamp() AS live FROM minion_jobs WHERE id=$1', [row.id]);

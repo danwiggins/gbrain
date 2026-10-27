@@ -2463,6 +2463,25 @@ export class MinionQueue {
     if (!this.workerScope) throw new OperationError('permission_denied', 'A protected worker scope is required.');
     await this.controlSingle(id, lockToken, async () => undefined);
   }
+  async readClaimedWorkerJob(id: number, lockToken: string): Promise<MinionJob | null> {
+    const scope = this.workerScope;
+    if (!scope) throw new OperationError('permission_denied', 'A protected worker scope is required.');
+    const call = await this.controlCall();
+    if (!call) throw new OperationError('permission_denied', 'A protected worker call is required.');
+    const where = this.controlPredicate(2);
+    return this.engine.transaction(async tx => {
+      await tx.executeRaw('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
+      await tx.executeRaw('SELECT 1');
+      await readWorkerQueueCall(tx, scope, call);
+      const [row] = await tx.executeRaw<WorkerControlRow>(`SELECT * FROM minion_jobs WHERE id=$1 AND lock_token=$2 AND status='active'
+        AND lock_until>clock_timestamp() AND (${where.sql})`, [id, lockToken, ...where.params]);
+      if (!row) return null;
+      await assertWorkerQueueRow(tx, scope, call, row, { lockToken, readOnly: true });
+      // Generic authority remains null: the opaque native scope, not a schema
+      // cast or the returned JSON, authorizes controlled execution.
+      return rowToMinionJob(row as unknown as Record<string, unknown>);
+    });
+  }
   async appendWorkerLog(id: number, lockToken: string, message: string | Record<string, unknown>): Promise<void> {
     if (!this.workerScope) throw new OperationError('permission_denied', 'A protected worker scope is required.');
     const safe = normalizeServiceControlJson(message);

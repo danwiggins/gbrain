@@ -234,6 +234,48 @@ async function qualified(tx: BrainEngine, config: OwnerDomainConfig) {
     throw error;
   }
 }
+/** Shared source-owned metadata parser, not provider/chain/publication readiness. */
+function eventHeader(row: IndexRow, config: OwnerDomainConfig, gate: QualifiedGate): EventOwner {
+  const d = shape(row.data, ['version', 'recordType', 'protocol', 'sourceId', 'sourceIncarnation', 'deploymentEpoch',
+    'gateId', 'gateProofDigest', 'indexKey', 'eventId', 'eventRecordDigest', 'slug', 'clientId',
+    'rootJobId', 'rootRequestId', 'rootSnapshotDigest', 'rootOriginDigest', 'tipJobId', 'tipRequestId',
+    'tipSnapshotDigest', 'tipOriginDigest', 'attempt', 'links', 'presenceDigest']) as unknown as EventOwner;
+  const a = shape(row.submission_authority, ['version', 'kind', 'recordType', 'sourceId', 'sourceIncarnation', 'controlDigest']);
+  if (!positive(Number(row.id)) || row.name !== EVENT_NAME || row.queue !== EXTRACTION_OWNER_QUEUE || row.status !== 'paused'
+    || d.version !== 1 || d.recordType !== 'event-owner' || d.protocol !== EXTRACTION_OWNER_PROTOCOL
+    || d.sourceId !== config.sourceId || d.sourceIncarnation !== config.sourceIncarnation || d.deploymentEpoch !== config.deploymentEpoch
+    || d.gateId !== gate.gateId || d.gateProofDigest !== gate.proofDigest || !positive(d.eventId)
+    || !hash(d.eventRecordDigest) || typeof d.slug !== 'string' || typeof d.clientId !== 'string' || !d.clientId
+    || !positive(d.rootJobId) || !uuid(d.rootRequestId) || !positive(d.tipJobId) || !uuid(d.tipRequestId) || !attempt(d.attempt)
+    || !Array.isArray(d.links) || d.links.length !== d.attempt - 1
+    || !hash(d.presenceDigest) || !hash(d.rootSnapshotDigest) || !hash(d.rootOriginDigest)
+    || !hash(d.tipSnapshotDigest) || !hash(d.tipOriginDigest)
+    || a.version !== 1 || a.kind !== EXTRACTION_OWNER_KIND || a.recordType !== 'event-owner'
+    || a.sourceId !== d.sourceId || a.sourceIncarnation !== d.sourceIncarnation || a.controlDigest !== digest(d)) return bad();
+  if (row.idempotency_key !== ownerEventKey(config.sourceIncarnation, d.eventId) || d.indexKey !== row.idempotency_key) return bad();
+  for (const raw of d.links) {
+    const ref = shape(raw, ['previousJobId', 'linkDigest']);
+    if (!positive(ref.previousJobId) || !hash(ref.linkDigest)) return bad();
+  }
+  return d;
+}
+async function eventPresence(tx: BrainEngine, config: OwnerDomainConfig, row: IndexRow, d: EventOwner, gate: QualifiedGate): Promise<void> {
+  const p = await readExtractionArtifact<EventPresence>(tx, gate.gateId, ownerPresenceFile(d.eventId), d.presenceDigest, MAX_METADATA_BYTES);
+  shape(p, ['version', 'recordType', 'protocol', 'sourceId', 'sourceIncarnation', 'deploymentEpoch', 'gateId', 'gateProofDigest',
+    'indexId', 'indexKey', 'eventId', 'eventRecordDigest', 'clientId', 'rootJobId', 'rootRequestId', 'rootSnapshotDigest', 'rootOriginDigest']);
+  if (digest(p) !== digest({ version: 1, recordType: 'event-presence', ...config,
+    gateId: gate.gateId, gateProofDigest: gate.proofDigest, indexId: Number(row.id), indexKey: d.indexKey,
+    eventId: d.eventId, eventRecordDigest: d.eventRecordDigest, clientId: d.clientId,
+    rootJobId: d.rootJobId, rootRequestId: d.rootRequestId, rootSnapshotDigest: d.rootSnapshotDigest, rootOriginDigest: d.rootOriginDigest })) return bad();
+}
+/** Unrelated worker startup reads control metadata/presence only, never old prompts. */
+export async function readPrivateOwnerHeader(tx: BrainEngine, row: IndexRow, config: OwnerDomainConfig) {
+  const gate = await qualified(tx, config);
+  if (row.id === gate.gateId) return { recordType: 'domain-gate' as const, gateId: gate.gateId };
+  const data = eventHeader(row, config, gate);
+  await eventPresence(tx, config, row, data, gate);
+  return data;
+}
 const columns = `id,name,queue,status,idempotency_key,
   CASE WHEN octet_length(data::text)<=65536 THEN data ELSE NULL END AS data,
   CASE WHEN octet_length(submission_authority::text)<=65536 THEN submission_authority ELSE NULL END AS submission_authority`;

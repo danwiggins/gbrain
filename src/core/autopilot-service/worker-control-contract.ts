@@ -51,6 +51,7 @@ export interface WorkerControlPort extends Pick<MinionQueue,
 > {
   startup(input: WorkerStartupInput): Promise<WorkerStartupState>;
   authorizeExecution(id: number, lockToken: string): Promise<void>;
+  readClaimedJob(id: number, lockToken: string): Promise<MinionJob | null>;
   appendLog(id: number, lockToken: string, message: string | Record<string, unknown>): Promise<void>;
   isActive(id: number, lockToken: string): Promise<boolean>;
   releaseForPause(id: number, lockToken: string): Promise<MinionJob | null>;

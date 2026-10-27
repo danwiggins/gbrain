@@ -6,6 +6,14 @@ import { digest } from '../persistence/digest.ts';
 import { isWriteRequestId } from '../persistence/types.ts';
 import type { AutopilotControlService, Lease, RequiredPublication, ScheduleInput, ServiceApproval, ServiceJob, TaskPolicy } from './contracts.ts';
 import { deny, lockService, QUEUE, serviceVerifier, type VerifiedService } from './authority.ts';
+import { EXTRACTION_QUEUE, EXTRACTION_CHILD_QUEUE, EXTRACTION_OWNER_QUEUE } from './extraction-contract.ts';
+
+export function assertProtectedServiceQueue(value: unknown): asserts value is string {
+  if (typeof value !== 'string' || !/^[a-z][a-z0-9_-]{0,79}$/.test(value)
+    || [EXTRACTION_QUEUE, EXTRACTION_CHILD_QUEUE, EXTRACTION_OWNER_QUEUE].includes(value)) {
+    throw new OperationError('invalid_params', 'Invalid protected service queue.');
+  }
+}
 
 export interface ServiceTaskAuthority {
   version: 1;
@@ -17,10 +25,12 @@ export interface ServiceTaskAuthority {
   inputDigest: string;
   policy: TaskPolicy;
   publications: readonly RequiredPublication[];
+  /** Absent on historical v1 records, whose queue remains QUEUE. */
+  queue?: string;
 }
 type Authority = ServiceTaskAuthority;
 interface Row {
-  id: number; name: string; status: string; data: Record<string, unknown>;
+  id: number; name: string; queue: string; status: string; data: Record<string, unknown>;
   submission_authority: Authority; claim_generation: string | number;
   lock_token: string | null; lock_until: Date | string | null;
   result: { claimDigest?: string; [key: string]: unknown } | null;
@@ -98,10 +108,13 @@ function uuid(value: string): string {
   if (!isWriteRequestId(value)) throw new OperationError('invalid_params', 'A retained UUID is required.');
   return value.toLowerCase();
 }
-export function assertServiceTaskAuthority(row: Pick<Row, 'name' | 'data' | 'submission_authority'>, v: VerifiedService): Authority {
+export function assertServiceTaskAuthority(row: Pick<Row, 'name' | 'queue' | 'data' | 'submission_authority'>,
+  v: Pick<VerifiedService, 'clientId' | 'sourceId' | 'approval'>): Authority {
   const a = row.submission_authority;
   if (a?.version !== 1 || a.kind !== 'autopilot_service' || a.clientId !== v.clientId
-    || a.sourceId !== v.sourceId || a.policy?.name !== row.name || !v.approval.tasks.some(t => digest(t) === digest(a.policy))
+    || a.sourceId !== v.sourceId || row.queue !== (a.queue ?? QUEUE)
+    || a.queue !== undefined && (typeof a.queue !== 'string' || !/^[a-z][a-z0-9_-]{0,79}$/.test(a.queue))
+    || a.policy?.name !== row.name || !v.approval.tasks.some(t => digest(t) === digest(a.policy))
     || a.inputDigest !== digest({ task: row.name, input: row.data, publications: a.publications })) deny('The retained service task authority differs from its original input.');
   return a;
 }
@@ -132,8 +145,10 @@ function view(row: Row, includeLease = false): ServiceJob {
  * or worker call site is activated by constructing this default-off component.
  */
 export function createAutopilotControlService(engine: BrainEngine, options: {
-  enabled?: boolean; approvals: readonly ServiceApproval[]; leaseMs?: number;
+  enabled?: boolean; approvals: readonly ServiceApproval[]; leaseMs?: number; queue?: string;
 }): AutopilotControlService {
+  const queueName = options.queue ?? QUEUE;
+  assertProtectedServiceQueue(queueName);
   const verify = serviceVerifier(engine, options.approvals);
   const enabled = options.enabled === true;
   const leaseMs = options.leaseMs ?? 30000;
@@ -147,7 +162,7 @@ export function createAutopilotControlService(engine: BrainEngine, options: {
     await lockService(tx, v);
     const [row] = await tx.executeRaw<Row>(`SELECT * FROM minion_jobs WHERE id=$1 AND queue=$2
       AND submission_authority->>'clientId'=$3 AND submission_authority->>'sourceId'=$4 FOR UPDATE`,
-      [id, QUEUE, v.clientId, v.sourceId]);
+      [id, queueName, v.clientId, v.sourceId]);
     if (!row) deny('The service job is not accessible.');
     const a = authority(row, v);
     const incarnation = await lockService(tx, v, a.policy, a.publications);
@@ -206,11 +221,12 @@ export function createAutopilotControlService(engine: BrainEngine, options: {
         const sourceIncarnation = await lockService(tx, v, policy, input.publications);
         const a: Authority = { version: 1, kind: 'autopilot_service', clientId: v.clientId, sourceId: v.sourceId,
           sourceIncarnation, requestId, policy, publications: input.publications,
+          ...(queueName === QUEUE ? {} : { queue: queueName }),
           inputDigest: digest({ task: input.task, input: input.input, publications: input.publications }) };
         const key = `${QUEUE}:${v.clientId}:${requestId}`;
         const inserted = await tx.executeRaw<{ id: number }>(`INSERT INTO minion_jobs(name,queue,data,submission_authority,idempotency_key)
           VALUES($1,$2,$3::text::jsonb,$4::text::jsonb,$5) ON CONFLICT(idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING id`,
-          [input.task, QUEUE, JSON.stringify(input.input), JSON.stringify(a), key]);
+          [input.task, queueName, JSON.stringify(input.input), JSON.stringify(a), key]);
         if (inserted.length && input.publications.length) {
           // The task owns its original child identities BEFORE publication.
           // Serializing on this verified client's grant also prevents two
@@ -219,14 +235,15 @@ export function createAutopilotControlService(engine: BrainEngine, options: {
             AND principal_id=$1 AND request_id=ANY($2::uuid[]) LIMIT 1`, [v.clientId, [...ids]]);
           const reserved = await tx.executeRaw(`SELECT 1 FROM minion_jobs j,
             jsonb_array_elements(j.submission_authority->'publications') p
-            WHERE j.queue=$1 AND j.id<>$2 AND j.submission_authority->>'clientId'=$3
-            AND p->>'requestId'=ANY($4::text[]) LIMIT 1`, [QUEUE, inserted[0].id, v.clientId, [...ids]]);
+            WHERE j.submission_authority->>'kind'=$1 AND j.id<>$2 AND j.submission_authority->>'clientId'=$3
+            AND p->>'requestId'=ANY($4::text[]) LIMIT 1`, ['autopilot_service', inserted[0].id, v.clientId, [...ids]]);
           if (existing.length || reserved.length) deny('A required publication identity was already admitted or reserved.');
         }
-        const [row] = await tx.executeRaw<Row>(`SELECT * FROM minion_jobs WHERE idempotency_key=$1 AND queue=$2
-          AND submission_authority->>'clientId'=$3 AND submission_authority->>'sourceId'=$4 FOR UPDATE`,
-          [key, QUEUE, v.clientId, v.sourceId]);
+        const [row] = await tx.executeRaw<Row>(`SELECT * FROM minion_jobs WHERE idempotency_key=$1
+          AND submission_authority->>'clientId'=$2 AND submission_authority->>'sourceId'=$3 FOR UPDATE`,
+          [key, v.clientId, v.sourceId]);
         if (!row) throw new OperationError('idempotency_conflict', 'This task key is held by another queue or authority domain.');
+        if (row.queue !== queueName) throw new OperationError('idempotency_conflict', 'This original task UUID belongs to a different protected queue.');
         if (digest(authority(row, v)) !== digest(a)) throw new OperationError('idempotency_conflict', 'This retained task key names different original input.');
         return view(row);
       });
@@ -238,7 +255,7 @@ export function createAutopilotControlService(engine: BrainEngine, options: {
         const [candidate] = await tx.executeRaw<Row>(`SELECT * FROM minion_jobs WHERE queue=$1
           AND submission_authority->>'clientId'=$2 AND submission_authority->>'sourceId'=$3
           AND (status='waiting' OR status='active' AND lock_until<=clock_timestamp())
-          ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1`, [QUEUE, v.clientId, v.sourceId]);
+          ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1`, [queueName, v.clientId, v.sourceId]);
         if (!candidate) return null;
         const a = authority(candidate, v);
         const incarnation = await lockService(tx, v, a.policy, a.publications);
@@ -279,7 +296,7 @@ export function createAutopilotControlService(engine: BrainEngine, options: {
         await tx.executeRaw('SELECT 1');
         const [row] = await tx.executeRaw<Row>(`SELECT * FROM minion_jobs WHERE queue=$1 AND idempotency_key=$2
           AND submission_authority->>'clientId'=$3 AND submission_authority->>'sourceId'=$4`,
-          [QUEUE, `${QUEUE}:${v.clientId}:${uuid(requestId)}`, v.clientId, v.sourceId]);
+          [queueName, `${QUEUE}:${v.clientId}:${uuid(requestId)}`, v.clientId, v.sourceId]);
         if (!row) return null;
         const a = authority(row, v);
         const incarnation = await lockService(tx, v, a.policy, a.publications, true);

@@ -32,6 +32,23 @@ interface Row {
   replacementRequestId?: string;
   result: { planDigest?: string; quarantineDigest?: string; integrityFailure?: boolean; claimDigest?: string; providerClaim?: string } | null;
 }
+/** Metadata-only recognition for unrelated worker coexistence; not artifact or publication readiness. */
+export function assertExtractionTaskHeader(row: Pick<Row, 'name' | 'data' | 'submission_authority'>,
+  a: ExtractionApproval, incarnation: string, discoveryVersion: 1 | 2): void {
+  const auth = row.submission_authority;
+  if (!auth || !row.data || typeof row.data !== 'object' || Array.isArray(row.data)
+    || Object.keys(row.data).sort().join(',') !== 'requestId,slug,task'
+    || typeof row.data.slug !== 'string' || typeof row.data.requestId !== 'string'
+    || auth.clientId !== a.clientId || auth.sourceId !== a.sourceId
+    || auth.version !== 1 || auth.kind !== 'autopilot_extraction' || auth.sourceIncarnation !== incarnation
+    || (auth.discoveryVersion ?? 1) !== discoveryVersion
+    || auth.approvalDigest !== digest(a) || row.name !== a.task || row.data.task !== a.task
+    || auth.requestDigest !== digest(row.data) || auth.requestId !== row.data.requestId
+    || a.inputPrefixes !== null && !slugUnderBoundPrefixes(a.inputPrefixes, row.data.slug)) return deny('The original extraction authority no longer applies.');
+  requireUuid(row.data.requestId);
+  validatePageSlug(row.data.slug);
+  if (typeof auth.snapshotDigest !== 'string' || !/^[0-9a-f]{64}$/.test(auth.snapshotDigest)) throw new ExtractionIntegrityError();
+}
 class QuarantineOriginFailure extends ExtractionIntegrityError {
   constructor(readonly artifact: Record<string, unknown>, readonly claimDigest: string) { super(); }
 }
@@ -202,11 +219,7 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
       AND submission_authority->>'clientId'=$3 AND submission_authority->>'sourceId'=$4${readOnly ? '' : ' FOR UPDATE'}`,
       [id, EXTRACTION_QUEUE, v.clientId, v.sourceId]);
     if (!row) return deny('The extraction task is not accessible.');
-    const auth = row.submission_authority;
-    if (auth.version !== 1 || auth.kind !== 'autopilot_extraction' || auth.sourceIncarnation !== incarnation
-      || (auth.discoveryVersion ?? 1) !== discoveryVersion
-      || auth.approvalDigest !== digest(a) || row.name !== a.task || auth.requestDigest !== digest(row.data)
-      || auth.requestId !== row.data.requestId || a.inputPrefixes !== null && !slugUnderBoundPrefixes(a.inputPrefixes, row.data.slug)) return deny('The original extraction authority no longer applies.');
+    assertExtractionTaskHeader(row, a, incarnation, discoveryVersion);
     return row;
   };
   const snapshotFor = async (tx: BrainEngine, row: Row): Promise<ExtractionSnapshot> => {
