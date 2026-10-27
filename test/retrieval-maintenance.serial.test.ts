@@ -136,7 +136,19 @@ test('unsupported kind/context and configuration replacement refuse before admis
   await engine.executeRaw("UPDATE pages SET page_kind='markdown',contextual_retrieval_mode='per_chunk_synopsis' WHERE source_id=$1", [f.sourceId]);
   await expect(f.enroll()).rejects.toMatchObject({ code: 'invalid_params' });
   await engine.executeRaw("UPDATE pages SET contextual_retrieval_mode='title' WHERE source_id=$1", [f.sourceId]);
-  await expect(f.enroll()).rejects.toMatchObject({ code: 'invalid_params' });
+  // Native metadata writes advance the page revision. The original request must
+  // fail that CAS before configuration comparison; never refresh its intent.
+  await expect(f.enroll()).rejects.toBeInstanceOf(PageRevisionConflictError);
+  const preview = await f.admin({ action: 'preview', source_id: f.sourceId, slug: 'item' });
+  const configInput = { ...f.input, ...preview }; delete configInput.provider_calls;
+  const [previous] = await engine.executeRaw<{ value: string }>("SELECT value FROM config WHERE key='contextual_retrieval.mode'");
+  try {
+    await engine.executeRaw("INSERT INTO config(key,value) VALUES('contextual_retrieval.mode',$1) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", [previous?.value === 'title' ? 'none' : 'title']);
+    await expect(f.admin(configInput)).rejects.toMatchObject({ code: 'invalid_params' });
+  } finally {
+    if (previous) await engine.executeRaw("UPDATE config SET value=$1 WHERE key='contextual_retrieval.mode'", [previous.value]);
+    else await engine.executeRaw("DELETE FROM config WHERE key='contextual_retrieval.mode'");
+  }
   expect(await getWriteRequest(engine, f.principal, f.input.request_id)).toBeNull();
 }));
 
