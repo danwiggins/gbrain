@@ -38,40 +38,54 @@ export function immutablePreparedFactRefs(input: PreparedFactRefs): PreparedFact
   return Object.freeze(refs);
 }
 
-/** Read-only canonical plan/roster proof; never adopts a UUID-only match. */
-export async function readOriginalPreparedFact(tx: BrainEngine, refs: PreparedFactRefs) {
-  const [parent] = await tx.executeRaw<Job>('SELECT * FROM minion_jobs WHERE id=$1', [refs.parentJobId]);
-  const [child] = await tx.executeRaw<Job>('SELECT * FROM minion_jobs WHERE id=$1', [refs.childJobId]);
-  if (!parent || !child || parent.result?.integrityFailure || child.result?.integrityFailure || parent.result?.planDigest !== refs.planDigest
-    || parent.queue !== EXTRACTION_QUEUE
-    || child.queue !== EXTRACTION_CHILD_QUEUE || Number(child.parent_job_id) !== refs.parentJobId) return fail();
+/** Integrity proof only, including empty/skipped/failed plans. It is NOT an
+ * execution, completion, eligibility or recovery-acknowledgment authorization. */
+export async function readOriginalExtractionPlan(tx: BrainEngine, parentId: number, planDigest: string, snapshotDigest: string) {
+  if (!Number.isSafeInteger(parentId) || parentId < 1 || !sha(planDigest) || !sha(snapshotDigest)) return fail();
+  const [parent] = await tx.executeRaw<Job>('SELECT * FROM minion_jobs WHERE id=$1', [parentId]);
+  if (!parent || parent.result?.integrityFailure || parent.result?.planDigest !== planDigest || parent.queue !== EXTRACTION_QUEUE) return fail();
   const authority = parent.submission_authority;
-  if (!authority || authority.version !== 1 || authority.kind !== 'autopilot_extraction' || authority.snapshotDigest !== refs.snapshotDigest
+  if (!authority || authority.version !== 1 || authority.kind !== 'autopilot_extraction' || authority.snapshotDigest !== snapshotDigest
     || authority.requestDigest !== digest(parent.data)) return fail();
-  const snapshot = await readExtractionArtifact<ExtractionSnapshot>(tx, refs.parentJobId, SNAPSHOT_FILE, refs.snapshotDigest);
+  const snapshot = await readExtractionArtifact<ExtractionSnapshot>(tx, parentId, SNAPSHOT_FILE, snapshotDigest);
   if (!snapshot || snapshot.clientId !== authority.clientId || snapshot.sourceId !== authority.sourceId
     || snapshot.sourceIncarnation !== authority.sourceIncarnation || snapshot.requestId !== authority.requestId
     || snapshot.requestId !== parent.data.requestId || snapshot.slug !== parent.data.slug
     || snapshot.task !== parent.data.task || snapshot.task !== parent.name
     || typeof snapshot.prompt !== 'string' || snapshot.promptSha256 !== sha256(snapshot.prompt)) return fail();
-  const plan = await readExtractionArtifact<ExtractionPlan>(tx, refs.parentJobId, PLAN_FILE, refs.planDigest);
-  if (!plan || plan.snapshotDigest !== refs.snapshotDigest || !plan.outcome.ok || plan.outcome.completion !== 'provider'
-    || !Array.isArray(plan.reservations) || plan.reservations.length > 25 || plan.outcome.facts.length !== plan.reservations.length
-    || digest(buildExtractionPlan(snapshot, plan.outcome)) !== refs.planDigest) return fail();
-  const roster = await tx.executeRaw<Job>('SELECT * FROM minion_jobs WHERE queue=$1 AND parent_job_id=$2 ORDER BY id LIMIT 26', [EXTRACTION_CHILD_QUEUE, refs.parentJobId]);
+  const plan = await readExtractionArtifact<ExtractionPlan>(tx, parentId, PLAN_FILE, planDigest);
+  if (!plan || plan.snapshotDigest !== snapshotDigest || !plan.outcome || !Array.isArray(plan.reservations)
+    || plan.reservations.length > 25) return fail();
+  if (plan.outcome.ok === true) {
+    if (!Array.isArray(plan.outcome.facts) || plan.outcome.facts.length > 25) return fail();
+    if (plan.outcome.completion === 'provider') {
+      if (plan.outcome.facts.length !== plan.reservations.length) return fail();
+    } else if (plan.outcome.completion !== 'skipped' || plan.outcome.facts.length || plan.reservations.length) return fail();
+  } else if (plan.outcome.ok !== false || plan.reservations.length) return fail();
+  if (digest(buildExtractionPlan(snapshot, plan.outcome)) !== planDigest) return fail();
+  const roster = await tx.executeRaw<Job>('SELECT * FROM minion_jobs WHERE queue=$1 AND parent_job_id=$2 ORDER BY id LIMIT 26', [EXTRACTION_CHILD_QUEUE, parentId]);
   if (roster.length !== plan.reservations.length) return fail();
   for (let i = 0; i < roster.length; i++) {
     const reservation = plan.reservations[i];
     const expected = { version: 1, kind: 'autopilot_extraction_child', clientId: snapshot.clientId,
       sourceId: snapshot.sourceId, sourceIncarnation: snapshot.sourceIncarnation,
-      parentId: refs.parentJobId, planDigest: refs.planDigest, ...reservation };
-    if (digest(roster[i].submission_authority) !== digest(expected) || digest(roster[i].data) !== digest(reservation)) return fail();
+      parentId, planDigest, ...reservation };
+    if (roster[i].result?.integrityFailure || digest(roster[i].submission_authority) !== digest(expected)
+      || digest(roster[i].data) !== digest(reservation)) return fail();
   }
+  return { parent, snapshot, plan, roster };
+}
+
+/** Read-only concrete child proof; never adopts a UUID-only match. */
+export async function readOriginalPreparedFact(tx: BrainEngine, refs: PreparedFactRefs) {
+  const original = await readOriginalExtractionPlan(tx, refs.parentJobId, refs.planDigest, refs.snapshotDigest);
+  const { plan, roster } = original;
+  if (!plan.outcome.ok || plan.outcome.completion !== 'provider') return fail();
   const reservation = plan.reservations[refs.ordinal];
   const fact = plan.outcome.facts[refs.ordinal];
   if (!reservation || Number(roster[refs.ordinal]?.id) !== refs.childJobId || reservation.ordinal !== refs.ordinal
     || reservation.requestId !== refs.requestId || reservation.factDigest !== refs.factDigest || digest(fact) !== refs.factDigest) return fail();
-  return { parent, child, snapshot, plan, fact, roster };
+  return { ...original, child: roster[refs.ordinal], fact };
 }
 
 /** Exact-one immutable wire artifact; missing is meaningful and never reconstructed here. */
