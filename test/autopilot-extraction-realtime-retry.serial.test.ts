@@ -358,11 +358,13 @@ for (const phase of ['before', 'during'] as const) test.each(['missing', 'tamper
     return { ok: true, completion: 'provider', facts: [] };
   });
   const third = await service.replaceFailed(bearer, { previousRequestId: second.requestId, newRequestId: randomUUID() });
+  const directLink = await bytes(second.id, REPLACEMENT_FILE); const indexBefore = await eventIndex();
   const lease = (await service.claim(bearer))!.lease!;
   if (phase === 'before') await damage();
   await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'extraction_integrity' });
   expect(ownCalls).toBe(phase === 'before' ? 0 : 1);
   expect(calls).toBe(phase === 'before' ? 2 : 3);
+  expect(await bytes(second.id, REPLACEMENT_FILE)).toEqual(directLink); expect(await eventIndex()).toEqual(indexBefore);
   expect(await service.status(bearer, third.requestId)).toMatchObject({ state: 'failed', disposition: 'integrity-failure' });
   expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=ANY($2::text[])', [third.id, [PLAN_FILE, QUARANTINE_FILE]])).toHaveLength(0);
   for (const [index, id] of [first.started.id, second.id].entries()) {
@@ -507,4 +509,120 @@ test.each(['start', 'replace'] as const)('a new %s UUID already admitted nativel
     : service.replaceFailed(bearer, { previousRequestId: requestId, newRequestId: id });
   await expect(operation).rejects.toMatchObject({ code: 'idempotency_conflict' });
   expect(await jobs()).toEqual(beforeJobs); expect(await files()).toEqual(beforeFiles); expect(calls).toBe(priorCalls);
+});
+
+// V3: exact accepted-replacement replay performs no page read, matching its
+// sibling start/same-key replay; only a NEW intent still needs get_page.
+test('exact accepted replacement replay survives get_page narrowing; a new replacement still requires the page read', async () => {
+  const { service } = await failOne(); const wire = { previousRequestId: requestId, newRequestId: randomUUID() };
+  const accepted = await service.replaceFailed(bearer, wire); expect(accepted.state).toBe('waiting');
+  await oauth.rescopeClient(approval.clientId, { allowedOperations: ['extract_facts'] });
+  const beforeJobs = await jobs(); const beforeFiles = await files();
+  expect(await service.replaceFailed(bearer, wire)).toEqual(accepted);
+  expect(await service.start(bearer, input())).toMatchObject({ state: 'failed', replacementRequestId: wire.newRequestId });
+  await expect(service.replaceFailed(bearer, { previousRequestId: wire.newRequestId, newRequestId: randomUUID() }))
+    .rejects.toMatchObject({ code: 'permission_denied' });
+  await expect(service.replaceFailed(bearer, { previousRequestId: requestId, newRequestId: randomUUID() }))
+    .rejects.toMatchObject({ code: 'permission_denied' });
+  expect(await jobs()).toEqual(beforeJobs); expect(await files()).toEqual(beforeFiles); expect(calls).toBe(1);
+});
+
+async function eventIndex() {
+  const rows = await engine.executeRaw<{ id: number; data: { attempt: number; links: Array<{ previousJobId: number; linkDigest: string }> } & Record<string, unknown>;
+    submission_authority: Record<string, unknown> }>("SELECT * FROM minion_jobs WHERE queue=$1 AND data->>'recordType'='event-owner'", [EXTRACTION_OWNER_QUEUE]);
+  expect(rows).toHaveLength(1); return rows[0];
+}
+/** Coordinated external index rewrite: data plus its matching control digest. */
+async function rewriteIndexRef(position: number, change: Partial<{ previousJobId: number; linkDigest: string }>) {
+  const index = await eventIndex(); const data = structuredClone(index.data);
+  data.links[position] = { ...data.links[position], ...change };
+  await engine.executeRaw(`UPDATE minion_jobs SET data=$2::text::jsonb,
+    submission_authority=jsonb_set(submission_authority,'{controlDigest}',to_jsonb($3::text)) WHERE id=$1`,
+  [index.id, JSON.stringify(data), digest(data)]);
+}
+async function failedChain(attempts: number) {
+  const first = await failOne(); const failedService = make(); const ids = [first.started.id]; const requestIds = [requestId];
+  for (let attempt = 2; attempt <= attempts; attempt++) {
+    const next = await failedService.replaceFailed(bearer, { previousRequestId: requestIds.at(-1)!, newRequestId: randomUUID() });
+    await failedService.discover(bearer, (await failedService.claim(bearer))!.lease!);
+    ids.push(next.id); requestIds.push(next.requestId);
+  }
+  expect(calls).toBe(attempts);
+  return { ids, requestIds };
+}
+
+// V4: attempt 4 runs ownAncestorLinks for two iterations. Damage d.links[1]
+// (the 2->3 link on the second job): a non-root ancestor read on a non-terminal
+// iteration, with no root-position check protecting it.
+for (const phase of ['before', 'during'] as const) test.each(['missing', 'tampered'] as const)(`depth-two own ancestor link %s damage ${phase} attempt-four provider never grants custody`, async mode => {
+  const { ids, requestIds } = await failedChain(3);
+  const target = ids[1];
+  const snapshots = await Promise.all(ids.map(id => bytes(id, SNAPSHOT_FILE)));
+  const plans = await Promise.all(ids.map(id => bytes(id, PLAN_FILE)));
+  let links: Buffer[] = [];
+  const damage = async () => {
+    if (mode === 'missing') await engine.executeRaw('DELETE FROM minion_attachments WHERE job_id=$1 AND filename=$2', [target, REPLACEMENT_FILE]);
+    else {
+      const content = Buffer.concat([links[1], Buffer.from('tampered')]);
+      await engine.executeRaw('UPDATE minion_attachments SET content=$3,size_bytes=$4 WHERE job_id=$1 AND filename=$2', [target, REPLACEMENT_FILE, content, content.length]);
+    }
+  };
+  let ownCalls = 0;
+  const service = make(async () => {
+    calls++; ownCalls++;
+    if (phase === 'during') await damage();
+    return { ok: true, completion: 'provider', facts: [] };
+  });
+  const fourth = await service.replaceFailed(bearer, { previousRequestId: requestIds[2], newRequestId: randomUUID() });
+  links = await Promise.all(ids.map(id => bytes(id, REPLACEMENT_FILE)));
+  const index = await eventIndex();
+  expect(index.data.attempt).toBe(4); expect(index.data.links.map(ref => ref.previousJobId)).toEqual(ids);
+  const lease = (await service.claim(bearer))!.lease!;
+  if (phase === 'before') await damage();
+  await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'extraction_integrity' });
+  expect(ownCalls).toBe(phase === 'before' ? 0 : 1); expect(calls).toBe(phase === 'before' ? 3 : 4);
+  expect(await service.status(bearer, fourth.requestId)).toMatchObject({ state: 'failed', disposition: 'integrity-failure' });
+  expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=ANY($2::text[])', [fourth.id, [PLAN_FILE, QUARANTINE_FILE]])).toHaveLength(0);
+  for (const [position, id] of ids.entries()) {
+    expect(await bytes(id, SNAPSHOT_FILE)).toEqual(snapshots[position]); expect(await bytes(id, PLAN_FILE)).toEqual(plans[position]);
+    if (position !== 1) expect(await bytes(id, REPLACEMENT_FILE)).toEqual(links[position]);
+  }
+  expect(await eventIndex()).toEqual(index);
+  expect(await engine.executeRaw("SELECT id FROM persistence_requests WHERE principal_kind='oauth_client' AND principal_id=$1", [approval.clientId])).toHaveLength(0);
+  expect(await engine.executeRaw('SELECT id FROM facts')).toHaveLength(0);
+  expect(await engine.executeRaw("SELECT id FROM ingest_log WHERE source_ref=$1 AND source_type='facts:absorb-recovered'", [slug])).toHaveLength(0);
+});
+
+// V4: pre-read index ref discontinuity (digest or root position) is external
+// index drift: refused as recovery_origin_integrity, never latched as the
+// healthy tip's own fault and never a provider call.
+test.each(['ancestor-digest', 'root-position'] as const)('external index ref %s drift refuses without latching the healthy attempt-three tip', async mode => {
+  const { ids, requestIds } = await failedChain(2);
+  const service = make(empty);
+  const third = await service.replaceFailed(bearer, { previousRequestId: requestIds[1], newRequestId: randomUUID() });
+  const links = await Promise.all(ids.map(id => bytes(id, REPLACEMENT_FILE)));
+  await rewriteIndexRef(0, mode === 'ancestor-digest' ? { linkDigest: 'a'.repeat(64) } : { previousJobId: ids[1] });
+  const beforeJobs = await jobs(); const beforeFiles = await files();
+  await expect(service.status(bearer, third.requestId)).rejects.toMatchObject({ code: 'recovery_origin_integrity' });
+  await expect(service.claim(bearer)).rejects.toMatchObject({ code: 'recovery_origin_integrity' });
+  expect(await jobs()).toEqual(beforeJobs); expect(await files()).toEqual(beforeFiles); expect(calls).toBe(2);
+  expect(await row(third.id)).toMatchObject({ status: 'waiting', lock_token: null });
+  for (const [position, id] of ids.entries()) expect(await bytes(id, REPLACEMENT_FILE)).toEqual(links[position]);
+});
+
+// V1 pin: a rewritten INTERMEDIATE storage job ID cannot be classified before
+// its read; it resolves to own-integrity refusal (conservative), no custody.
+test('rewritten intermediate index ref storage job id at attempt four is own integrity with no custody', async () => {
+  const { ids, requestIds } = await failedChain(3);
+  const service = make(empty);
+  const fourth = await service.replaceFailed(bearer, { previousRequestId: requestIds[2], newRequestId: randomUUID() });
+  await rewriteIndexRef(1, { previousJobId: ids[0] });
+  const beforeJobs = await jobs(); const beforeFiles = await files();
+  await expect(service.status(bearer, fourth.requestId)).rejects.toMatchObject({ code: 'extraction_integrity' });
+  expect(await jobs()).toEqual(beforeJobs); expect(await files()).toEqual(beforeFiles);
+  await expect(service.claim(bearer)).rejects.toMatchObject({ code: 'extraction_integrity' });
+  expect(calls).toBe(3);
+  expect(await service.status(bearer, fourth.requestId)).toMatchObject({ state: 'failed', disposition: 'integrity-failure' });
+  expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=ANY($2::text[])', [fourth.id, [PLAN_FILE, QUARANTINE_FILE]])).toHaveLength(0);
+  expect(await files()).toEqual(beforeFiles);
 });
