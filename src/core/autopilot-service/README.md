@@ -1,5 +1,21 @@
 # Default-off autopilot control component
 
+The in-progress production bootstrap uses fixed root-owned files
+`/etc/gbrain/autopilot-owner.json` and `/etc/gbrain/autopilot-credentials.json`.
+`owner-files.ts` bounds input to 64 KiB per file, rejects symlinks, writable
+ancestors, non-root ownership and permissive credential files, and binds only
+the non-secret owner policy. The decoder validates the outer envelope; the
+native service constructors must validate every approval before activation.
+The actual protected-file loader remains unqualified until exercised in its
+POSIX ownership fixture; decoder tests are not that proof.
+
+`runtime-credentials.ts` obtains actual native client-credentials OAuth tokens
+outside work transactions and keeps them in memory. The status-side accessor
+does not mint or refresh. Verification failure before known expiry is refused,
+not hidden by issuing a replacement token. Every service operation must still
+perform its own live authorization; a cached token is not cached authority.
+These helpers alone do not start the deployed worker or publish prepared facts.
+
 This component restores a bounded queue/control API, not the production daemon.
 The owner supplies its private control connection and protected service approval;
 the constructor never unwraps an ordinary engine. Schedulers and workers receive

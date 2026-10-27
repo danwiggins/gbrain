@@ -17,6 +17,7 @@ import { BudgetExhausted } from '../src/core/budget/budget-tracker.ts';
 import { configureGateway, resetGateway, __setChatTransportForTests } from '../src/core/ai/gateway.ts';
 import { factsExtractionPayload } from '../src/core/facts/extract.ts';
 import { digest, sha256 } from '../src/core/persistence/digest.ts';
+import { createRuntimeCredentials } from '../src/core/autopilot-service/runtime-credentials.ts';
 
 let engine: BrainEngine;
 let oauth: GBrainOAuthProvider;
@@ -104,6 +105,28 @@ test('whole-source selection must be explicit null, not an absent, malformed or 
     expect(() => make(facts, { ...approval, inputPrefixes } as never))
       .toThrow(expect.objectContaining({ code: 'invalid_params' }));
   }
+});
+
+test('runtime credential preparation is native and single-flight; current does not mint', async () => {
+  const tokens = createRuntimeCredentials(engine, [{ clientId: approval.clientId, clientSecret }]);
+  await expect(tokens.prepare('foreign-client')).rejects.toMatchObject({ code: 'autopilot_credential_unavailable' });
+  expect(() => tokens.current(approval.clientId)).toThrow(expect.objectContaining({ code: 'autopilot_credential_unavailable' }));
+  const count = (await engine.executeRaw('SELECT token_hash FROM oauth_tokens')).length;
+  await Promise.all([tokens.prepare(approval.clientId), tokens.prepare(approval.clientId)]);
+  const issued = tokens.current(approval.clientId);
+  expect((await oauth.verifyAccessToken(issued)).clientId).toBe(approval.clientId);
+  expect((await engine.executeRaw('SELECT token_hash FROM oauth_tokens')).length).toBe(count + 1);
+  await tokens.prepare(approval.clientId);
+  expect(tokens.current(approval.clientId)).toBe(issued);
+  expect((await engine.executeRaw('SELECT token_hash FROM oauth_tokens')).length).toBe(count + 1);
+});
+
+test('runtime credential verification failure does not mint around a revoked live token', async () => {
+  const tokens = createRuntimeCredentials(engine, [{ clientId: approval.clientId, clientSecret }]);
+  await tokens.prepare(approval.clientId);
+  await engine.executeRaw('DELETE FROM oauth_tokens WHERE client_id=$1', [approval.clientId]);
+  await expect(tokens.prepare(approval.clientId)).rejects.toMatchObject({ code: 'autopilot_credential_unavailable' });
+  expect(await engine.executeRaw('SELECT token_hash FROM oauth_tokens')).toHaveLength(0);
 });
 
 test('status never prepares or runs provider; original-key replay retains snapshot and changed input conflicts', async () => {
