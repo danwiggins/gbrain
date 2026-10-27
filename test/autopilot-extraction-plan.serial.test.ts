@@ -75,6 +75,37 @@ test('default off, current native read grant, input prefix and private visibilit
   expect(await engine.executeRaw('SELECT id FROM minion_attachments')).toHaveLength(0);
 });
 
+test('explicit whole-source extraction supports flat slugs without changing the original replay', async () => {
+  await engine.putPage('email-synthetic-flat', { type: 'note', title: 'Flat input', compiled_truth: 'Flat permitted prompt.' }, { sourceId: 'default' });
+  const s = make(facts, { ...approval, inputPrefixes: null });
+  const input = { ...request(), slug: 'email-synthetic-flat' };
+  const started = await s.start(bearer, input);
+  expect((await s.start(bearer, input)).snapshotDigest).toBe(started.snapshotDigest);
+  const lease = (await s.claim(bearer))!.lease!;
+  expect(await s.discover(bearer, lease)).toMatchObject({ state: 'waiting-children', factCount: 1 });
+  expect(seen?.slug).toBe(input.slug); expect(seen?.sourceId).toBe('default');
+  expect(seen?.prompt).toBe('Flat permitted prompt.'); expect(calls).toBe(1);
+  expect((await s.status(bearer, input.requestId))?.snapshotDigest).toBe(started.snapshotDigest);
+});
+
+test('whole-source input selection does not authorize private, foreign-source or denied-operation reads', async () => {
+  const s = make(facts, { ...approval, inputPrefixes: null });
+  await expect(s.start(bearer, { ...request(), slug: 'input/private' })).rejects.toMatchObject({ code: 'permission_denied' });
+  const foreign = make(facts, { ...approval, sourceId: 'other', inputPrefixes: null });
+  await expect(foreign.start(bearer, request())).rejects.toMatchObject({ code: 'permission_denied' });
+  await oauth.rescopeClient(approval.clientId, { allowedOperations: ['put_page'] });
+  await expect(s.start(bearer, request())).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(calls).toBe(0); expect(await engine.executeRaw('SELECT id FROM minion_jobs')).toHaveLength(0);
+  expect(await engine.executeRaw('SELECT id FROM minion_attachments')).toHaveLength(0);
+});
+
+test('whole-source selection must be explicit null, not an absent, malformed or empty prefix list', () => {
+  for (const inputPrefixes of [undefined, [], '', {}, ['flat-slug']]) {
+    expect(() => make(facts, { ...approval, inputPrefixes } as never))
+      .toThrow(expect.objectContaining({ code: 'invalid_params' }));
+  }
+});
+
 test('status never prepares or runs provider; original-key replay retains snapshot and changed input conflicts', async () => {
   const input = request(); const first = await service.start(bearer, input);
   const before = await engine.executeRaw('SELECT * FROM minion_jobs');

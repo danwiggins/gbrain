@@ -69,7 +69,8 @@ export interface ExtractionApproval {
   sourceId: string;
   roles: readonly ('scheduler' | 'worker')[];
   task: string;
-  inputPrefixes: readonly string[];
+  /** null permits any slug in this protected source, still subject to native grants and visibility. */
+  inputPrefixes: readonly string[] | null;
   recipe: ExtractionRecipe;
 }
 export interface ExtractionStart {

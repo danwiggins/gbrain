@@ -79,7 +79,8 @@ function validateApproval(a: ExtractionApproval): void {
   if (!a || Object.keys(a).sort().join(',') !== 'clientId,inputPrefixes,recipe,roles,sourceId,task'
     || !a.recipe || Object.keys(a.recipe).sort().join(',') !== 'junkFilter,maxFacts,maxTokens,model,notability,promptAppendix,provenance,version,visibility') return invalid();
   const p = a.recipe;
-  if (!a.inputPrefixes.length || a.inputPrefixes.some(v => typeof v !== 'string' || !v.endsWith('/') || v.includes('..'))
+  if (a.inputPrefixes !== null && (!Array.isArray(a.inputPrefixes) || !a.inputPrefixes.length
+      || a.inputPrefixes.some(v => typeof v !== 'string' || !v.endsWith('/') || v.includes('..')))
     || p.version !== 1 || !p.model || !p.provenance || !['private', 'world'].includes(p.visibility)
     || !Number.isSafeInteger(p.maxFacts) || p.maxFacts < 1 || p.maxFacts > 25
     || !Number.isSafeInteger(p.maxTokens) || p.maxTokens < 1 || p.maxTokens > 64000
@@ -201,7 +202,7 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
     if (auth.version !== 1 || auth.kind !== 'autopilot_extraction' || auth.sourceIncarnation !== incarnation
       || (auth.discoveryVersion ?? 1) !== discoveryVersion
       || auth.approvalDigest !== digest(a) || row.name !== a.task || auth.requestDigest !== digest(row.data)
-      || auth.requestId !== row.data.requestId || !slugUnderBoundPrefixes(a.inputPrefixes, row.data.slug)) return deny('The original extraction authority no longer applies.');
+      || auth.requestId !== row.data.requestId || a.inputPrefixes !== null && !slugUnderBoundPrefixes(a.inputPrefixes, row.data.slug)) return deny('The original extraction authority no longer applies.');
     return row;
   };
   const snapshotFor = async (tx: BrainEngine, row: Row): Promise<ExtractionSnapshot> => {
@@ -248,7 +249,7 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
     if (!current || current.page.id !== snapshot.pageId || current.sourceIncarnation !== snapshot.sourceIncarnation) return deny('The extraction source identity changed.');
   };
   const nativeRead = async (bearer: string, a: ExtractionApproval, slug: string): Promise<Record<string, unknown>> => {
-    if (!slugUnderBoundPrefixes(a.inputPrefixes, slug)) return deny('The input page is outside the protected extraction prefix.');
+    if (a.inputPrefixes !== null && !slugUnderBoundPrefixes(a.inputPrefixes, slug)) return deny('The input page is outside the protected extraction prefix.');
     const auth = await oauth.verifyAccessToken(bearer) as unknown as AuthInfo;
     const result = await dispatchToolCall(readEngine, 'get_page', { slug, source_id: a.sourceId, fuzzy: false }, {
       remote: true, transport: 'http', auth, sourceId: a.sourceId, config: { engine: engine.kind },
@@ -415,7 +416,7 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
     async start(bearer: string, supplied: ExtractionStart) {
       const { v, a } = await authenticated(bearer, 'scheduler');
       const input = originalInput(supplied);
-      if (input.task !== a.task || !slugUnderBoundPrefixes(a.inputPrefixes, input.slug)) return deny('The requested extraction exceeds its protected recipe.');
+      if (input.task !== a.task || a.inputPrefixes !== null && !slugUnderBoundPrefixes(a.inputPrefixes, input.slug)) return deny('The requested extraction exceeds its protected recipe.');
       const key = `${EXTRACTION_QUEUE}:${v.clientId}:${input.requestId}`;
       // Existing intent is resolved before any fresh page read. A restart must
       // not replace its original prompt with a later native page projection.

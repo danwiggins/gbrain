@@ -472,3 +472,16 @@ exact native child receipts, original-writer/private/session ceilings, source an
 target CAS chain, precise captured failure-cutoff acknowledgment, fresh committed
 ingress, actual `extract_atoms`/backfill and deployed scheduler/worker remain the
 next required implementation work. Offline recovery planning is not an executor.
+# Whole-source input selection
+
+An operator approval may explicitly set `inputPrefixes: null` to select any
+slug in its protected source, including flat email and meeting slugs. An absent,
+malformed or empty prefix list is refused. This selection does not grant private
+page access, change native OAuth source/operation checks, or widen publication
+write-prefix grants. The approval remains part of the immutable snapshot binding;
+changing it does not reinterpret an existing request.
+
+This compatibility change alone does not wire or qualify the production worker.
+Its source checkpoint remains on the explicitly authorized `d13aa742f` lineage;
+upstream HEAD is deliberately not integrated. Native regression qualification and
+the actual worker, publisher and recovery gates remain separate requirements.
