@@ -7,7 +7,7 @@ import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { isValidSourceId } from '../src/core/source-id.ts';
 import { OperationError } from '../src/core/ops/contract.ts';
 import { PageRevisionConflictError } from '../src/core/page-state/types.ts';
-import { installPageProjection, readProjectionSnapshot, rebuildPendingPageProjections } from '../src/core/page-state/projections.ts';
+import { installPageEmbeddings, installPageProjection, readProjectionSnapshot, rebuildPendingPageProjections } from '../src/core/page-state/projections.ts';
 import { runPersistenceAdministration } from '../src/core/persistence/administration.ts';
 import { registerLocalWriter, withVerifiedLocalRegistration, localHostId, revokeLocalWriter } from '../src/core/persistence/identity.ts';
 import { admitWrite, claimNextWrite, getWriteRequest } from '../src/core/persistence/journal.ts';
@@ -21,7 +21,7 @@ import type { GBrainConfig } from '../src/core/config.ts';
 import { reserveMaintenanceAttempt, guardMaintenanceInstallation } from '../src/core/persistence/retrieval-budget.ts';
 import { claimPersistenceEffect, retryEffect, failEffect } from '../src/core/persistence/effect-journal.ts';
 import type { PersistenceEffect } from '../src/core/persistence/effect-model.ts';
-import { resolveActiveEmbeddingColumnFromEngine } from '../src/core/search/embedding-column.ts';
+import { quoteIdentifier, resolveActiveEmbeddingColumnFromEngine } from '../src/core/search/embedding-column.ts';
 import { wrapChunkTextsForStoredMode } from '../src/core/embedding-context.ts';
 import { digest } from '../src/core/persistence/digest.ts';
 import { withEnv } from './helpers/with-env.ts';
@@ -177,11 +177,11 @@ test('revocation after admission cannot authorize later enrollment', () => fixtu
 }));
 
 const budget = (attempts = 2, bytes = 1024 * 1024) => ({ version: 1, max_page_attempts: attempts, max_input_bytes: bytes });
-async function armedEnrollment(f: Awaited<ReturnType<typeof setup>>, limits = budget()) {
+async function armedEnrollment(f: Awaited<ReturnType<typeof setup>>, limits = budget(), rebuild = true) {
   f.input.attempt_budget = limits; await f.enroll();
   const row = await f.claim();
   expect((await publishMutation(engine, row, await prepareRetrievalMaintenance(engine, row), localHostId())).state).toBe('committed');
-  await rebuildPendingPageProjections(engine, 100);
+  if (rebuild) await rebuildPendingPageProjections(engine, 100);
   const [effect] = await engine.executeRaw<PersistenceEffect>('SELECT * FROM persistence_effects WHERE request_id=$1::uuid AND kind=$2', [row.id, 'embedding']);
   if (!effect) throw new Error('Missing native maintenance effect');
   return { row, effect };
@@ -194,6 +194,86 @@ async function syntheticProfile() {
     vectors: (texts: readonly string[]) => texts.map(() => { const vector = new Float32Array(column.dimensions); vector[0] = 1; return vector; }) };
 }
 const effectFor = async (id: string | number) => (await engine.executeRaw<PersistenceEffect>('SELECT * FROM persistence_effects WHERE id=$1', [id]))[0];
+const attemptsOf = (effect: PersistenceEffect) => {
+  if (effect.data.maintenance?.version !== 2) throw new Error('Missing original maintenance budget');
+  return effect.data.maintenance.attempts;
+};
+
+/** Actual active vector column state, read with SQL. getChunks omits vector
+ * payloads by default, so it cannot prove presence or absence of vectors. */
+async function vectorState(sourceId: string, since: string | null = null) {
+  const column = await resolveActiveEmbeddingColumnFromEngine(engine);
+  const name = quoteIdentifier(column.name);
+  const rows = await engine.executeRaw<{ id: string; chunk_index: number; has_vector: boolean; dims: number | null; vector_text: string | null;
+    model: string | null; embedded_text_hash: string | null; text_hash: string; embedded_at: string | Date | null; after_since: boolean | null }>(
+    `SELECT c.id::text AS id,c.chunk_index,c.${name} IS NOT NULL AS has_vector,
+      CASE WHEN c.${name} IS NULL THEN NULL ELSE vector_dims(c.${name}) END AS dims,c.${name}::text AS vector_text,
+      c.model,c.embedded_text_hash,md5(c.chunk_text) AS text_hash,c.embedded_at,
+      CASE WHEN $3::text IS NULL OR c.embedded_at IS NULL THEN NULL ELSE c.embedded_at>=$3::timestamptz END AS after_since
+    FROM content_chunks c JOIN pages p ON p.id=c.page_id WHERE p.source_id=$1 AND p.slug=$2 ORDER BY c.chunk_index`, [sourceId, 'item', since]);
+  const [page] = await engine.executeRaw<{ embedding_signature: string | null }>('SELECT embedding_signature FROM pages WHERE source_id=$1 AND slug=$2', [sourceId, 'item']);
+  const chunks = await engine.getChunks('item', { sourceId, includeUnsealed: true });
+  return { column, rows, signature: page?.embedding_signature ?? null, chunkIds: chunks.map(c => String(c.id)) };
+}
+type Profile = Awaited<ReturnType<typeof syntheticProfile>>;
+async function expectInstalledVectors(sourceId: string, profile: Profile, since: string) {
+  const { column, rows, signature, chunkIds } = await vectorState(sourceId, since);
+  expect(rows.length).toBeGreaterThan(0);
+  expect(rows.map(r => r.id)).toEqual(chunkIds);
+  const expected = profile.vectors(['synthetic'])[0];
+  for (const row of rows) {
+    expect(row.has_vector).toBe(true);
+    expect(row.dims).toBe(column.dimensions);
+    expect(JSON.parse(row.vector_text!)).toEqual(Array.from(expected));
+    expect(row.model).toBe(profile.model);
+    expect(row.embedded_text_hash).toBe(row.text_hash);
+    expect(row.embedded_at).not.toBeNull();
+    expect(row.after_since).toBe(true);
+  }
+  expect(signature).toBe(profile.signature);
+}
+async function expectNoVectors(sourceId: string, profile: Profile, opts: { staleSignature?: boolean } = {}) {
+  const { rows, signature, chunkIds } = await vectorState(sourceId);
+  expect(rows.length).toBeGreaterThan(0);
+  expect(rows.map(r => r.id)).toEqual(chunkIds);
+  for (const row of rows) {
+    expect(row.has_vector).toBe(false);
+    expect(row.dims).toBeNull();
+    expect(row.vector_text).toBeNull();
+    expect(row.embedded_at).toBeNull();
+    expect(row.embedded_text_hash).toBeNull();
+    expect(row.model).not.toBe(profile.model);
+  }
+  // A rebuild replaces chunks but keeps the page stamp: a signature is never vector proof.
+  if (opts.staleSignature) expect(signature).toBe(profile.signature);
+  else expect(signature).not.toBe(profile.signature);
+}
+async function installDirect(sourceId: string, profile: Profile) {
+  const prepared = (await readProjectionSnapshot(engine, 'item', sourceId))!;
+  const vectors = profile.vectors(prepared.chunks.map(c => c.chunk_text));
+  return engine.transaction(tx => installPageEmbeddings(tx, prepared, prepared.chunks.map((chunk, i) => ({ chunk_index: chunk.chunk_index,
+    chunk_text: chunk.chunk_text, chunk_source: chunk.chunk_source, embedding: vectors[i], model: profile.model })), profile.signature));
+}
+/** The paid call and native installation committed, then the process died
+ * before effect completion: the claim lease expires with the effect running. */
+async function installWithoutCompletion(f: Awaited<ReturnType<typeof setup>>, effect: PersistenceEffect, profile: Profile) {
+  const claimed = (await claimPersistenceEffect(engine, localHostId(), f.sourceId))!;
+  expect(claimed.id).toBe(effect.id);
+  const prepared = (await readProjectionSnapshot(engine, 'item', f.sourceId))!;
+  const texts = wrapChunkTextsForStoredMode(prepared.snapshot.page, prepared.chunks);
+  const attempt = await reserveMaintenanceAttempt(engine, claimed, prepared, texts, profile, localHostId());
+  const vectors = profile.vectors(texts);
+  expect(await engine.transaction(async tx => {
+    expect(await guardMaintenanceInstallation(tx, claimed, attempt, localHostId())).toBe(true);
+    return installPageEmbeddings(tx, prepared, prepared.chunks.map((chunk, i) => ({ chunk_index: chunk.chunk_index,
+      chunk_text: chunk.chunk_text, chunk_source: chunk.chunk_source, embedding: vectors[i], model: profile.model })), profile.signature);
+  })).toBe(true);
+  await engine.executeRaw("UPDATE persistence_effects SET claim_expires_at=now()-interval '1 minute' WHERE id=$1", [effect.id]);
+  const crashed = await effectFor(effect.id);
+  expect(crashed.state).toBe('running'); expect(crashed.outcome).toBeNull();
+  await expectInstalledVectors(f.sourceId, profile, attempt.reserved_at);
+  return attempt;
+}
 
 test('explicit malformed budgets fail before admission; an old UUID cannot be silently armed', () => fixture(async f => {
   for (const invalid of [null, undefined, {}, budget(0), budget(9), budget(1, 0), budget(1, 16 * 1024 * 1024 + 1), { ...budget(), extra: true }]) {
@@ -225,7 +305,14 @@ test('armed DI reserves durably before callback and installs via native CAS with
   expect(calls).toBe(1); expect((await effectFor(effect.id)).state).toBe('committed');
   const after = (await engine.readPageSnapshot('item', { sourceId: f.sourceId }))!;
   expect(after.revision).toBe(before!.revision); expect(after.page.compiled_truth).toBe(before!.page.compiled_truth);
-  expect((await engine.getChunks('item', { sourceId: f.sourceId })).every(c => c.embedding != null)).toBe(true);
+  const installed = await effectFor(effect.id);
+  expect(installed.outcome).toMatchObject({ embedding: 'installed', model: profile.model, signature: profile.signature });
+  const [attempt] = attemptsOf(installed);
+  expect((await readProjectionSnapshot(engine, 'item', f.sourceId))?.embeddingColumn?.name).toBe((await vectorState(f.sourceId)).column.name);
+  await expectInstalledVectors(f.sourceId, profile, attempt.reserved_at);
+  // The enrollment receipt stays an enrollment fact; installation lives on the effect.
+  expect((await getWriteRequest(engine, f.principal, f.input.request_id))?.outcome?.maintenance)
+    .toEqual({ kind: 'retrieval_rebuild_v1', enrollment: 'committed', projection: 'queued', embedding: 'queued', attempt_budget_digest: digest(budget()) });
   await runPersistenceEffects(engine, { engine: 'pglite' }, { hostId: localHostId(), embeddingSourceId: f.sourceId,
     embedding: { ...profile, embed: async texts => { calls++; return profile.vectors(texts); } } });
   expect(calls).toBe(1);
@@ -260,7 +347,7 @@ test('provider failures spend exactly the finite reserved attempts and preserve 
   if (done.data.maintenance?.version !== 2) throw new Error('Missing original budget');
   expect(done.data.maintenance.attempts).toHaveLength(2);
   expect(new Set(done.data.maintenance.attempts.map(a => a.execution_token)).size).toBe(2);
-  expect((await engine.getChunks('item', { sourceId: f.sourceId })).every(c => !c.embedding)).toBe(true);
+  await expectNoVectors(f.sourceId, profile);
 }));
 
 test('external edit during provider callback never installs into a newer body', () => fixture(async f => {
@@ -284,7 +371,7 @@ test('revocation after reservation blocks installation and another paid invocati
   await engine.executeRaw('UPDATE persistence_effects SET next_attempt_at=now() WHERE id=$1', [effect.id]);
   await run(); expect(calls).toBe(1);
   const done = await effectFor(effect.id); expect(done.state).toBe('queued'); expect(done.error_code).toBe('permission_denied');
-  expect((await engine.getChunks('item', { sourceId: f.sourceId })).every(c => !c.embedding)).toBe(true);
+  await expectNoVectors(f.sourceId, profile);
 }));
 
 test('reclaimed token cannot install an old reservation; original slots remain charged', () => fixture(async f => {
@@ -332,5 +419,136 @@ test('source-job budget exhaustion remains the handler result with original rese
   expect(current.state).toBe('queued');
   if (current.data.maintenance?.version !== 2) throw new Error('Missing original maintenance budget');
   expect(current.data.maintenance.attempts).toHaveLength(1);
-  expect((await engine.getChunks('item', { sourceId: f.sourceId })).every(c => !c.embedding)).toBe(true);
+  await expectNoVectors(f.sourceId, profile);
 }));
+
+test('a pending rebuild parks maintenance over a sealed old projection with current-signature vectors', () => fixture(async f => {
+  const profile = await syntheticProfile();
+  // Production shape: the page is already sealed with current-signature vectors
+  // when the operator admits a forced rebuild. Enrollment queues the rebuild
+  // while the sealed old projection remains readable.
+  await engine.executeRaw('UPDATE pages SET text_projection_revision=knowledge_revision WHERE source_id=$1', [f.sourceId]);
+  expect(await installDirect(f.sourceId, profile)).toBe(true);
+  const { effect } = await armedEnrollment(f, budget(), false);
+  expect((await readProjectionSnapshot(engine, 'item', f.sourceId))?.snapshot.revision).toBe(effect.revision!);
+  expect(await engine.executeRaw('SELECT reason FROM page_projection_jobs WHERE source_incarnation=$1::uuid AND slug=$2', [effect.source_incarnation, 'item']))
+    .toEqual([{ reason: 'operator_retrieval_maintenance' }]);
+  const old = await vectorState(f.sourceId);
+  expect(old.rows.length).toBeGreaterThan(0); expect(old.rows.every(r => r.has_vector && r.model === profile.model)).toBe(true);
+  expect(old.signature).toBe(profile.signature);
+  let calls = 0;
+  const run = () => runPersistenceEffects(engine, { engine: 'pglite' }, { hostId: localHostId(), embeddingSourceId: f.sourceId,
+    embedding: { ...profile, embed: async texts => { calls++; return profile.vectors(texts); } } });
+  await run();
+  const parked = await effectFor(effect.id);
+  expect(calls).toBe(0); expect(parked.state).toBe('queued'); expect(parked.error_code).toBe('projection_pending');
+  expect(parked.outcome).toBeNull(); expect(attemptsOf(parked)).toEqual([]);
+  expect(await engine.executeRaw('SELECT 1 FROM page_projection_jobs WHERE source_incarnation=$1::uuid AND slug=$2', [effect.source_incarnation, 'item'])).toHaveLength(1);
+  await rebuildPendingPageProjections(engine, 100);
+  await expectNoVectors(f.sourceId, profile, { staleSignature: true });
+  await engine.executeRaw('UPDATE persistence_effects SET next_attempt_at=now() WHERE id=$1', [effect.id]);
+  await run();
+  const done = await effectFor(effect.id);
+  expect(calls).toBe(1); expect(done.state).toBe('committed'); expect(done.outcome).toMatchObject({ embedding: 'installed' });
+  const attempts = attemptsOf(done); expect(attempts).toHaveLength(1);
+  await expectInstalledVectors(f.sourceId, profile, attempts[0].reserved_at);
+}));
+
+test('crash after native installation replays to completion without another paid call', () => fixture(async f => {
+  const { effect } = await armedEnrollment(f); const profile = await syntheticProfile();
+  const attempt = await installWithoutCompletion(f, effect, profile);
+  let calls = 0;
+  await runPersistenceEffects(engine, { engine: 'pglite' }, { hostId: localHostId(), embeddingSourceId: f.sourceId,
+    embedding: { ...profile, embed: async texts => { calls++; return profile.vectors(texts); } } });
+  const done = await effectFor(effect.id);
+  expect(calls).toBe(0); expect(done.state).toBe('committed');
+  const { rows } = await vectorState(f.sourceId);
+  expect(done.outcome).toEqual({ embedding: 'already_current', page_id: effect.data.page_id, revision: effect.revision,
+    model: profile.model, signature: profile.signature, chunk_count: rows.length });
+  expect(attemptsOf(done)).toEqual([attempt]);
+  await expectInstalledVectors(f.sourceId, profile, attempt.reserved_at);
+  expect((await getWriteRequest(engine, f.principal, f.input.request_id))?.outcome?.maintenance)
+    .toMatchObject({ enrollment: 'committed', embedding: 'queued' });
+}));
+
+test('replay binds the original retained indexing context, not the freshly supplied snapshot', () => fixture(async f => {
+  const { effect } = await armedEnrollment(f); const profile = await syntheticProfile();
+  const attempt = await installWithoutCompletion(f, effect, profile);
+  let calls = 0;
+  const run = () => runPersistenceEffects(engine, { engine: 'pglite' }, { hostId: localHostId(), embeddingSourceId: f.sourceId,
+    embedding: { ...profile, embed: async texts => { calls++; return profile.vectors(texts); } } });
+  const [previous] = await engine.executeRaw<{ value: string }>("SELECT value FROM config WHERE key='contextual_retrieval.mode'");
+  try {
+    await engine.executeRaw("INSERT INTO config(key,value) VALUES('contextual_retrieval.mode',$1) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", [previous?.value === 'title' ? 'none' : 'title']);
+    const replaced = (await readProjectionSnapshot(engine, 'item', f.sourceId))!;
+    expect(replaced.indexingContext).not.toBe(attempt.indexing_context);
+    await run();
+    const held = await effectFor(effect.id);
+    expect(calls).toBe(0); expect(held.state).toBe('queued'); expect(held.error_code).toBe('revision_conflict');
+    expect(held.outcome).toBeNull(); expect(attemptsOf(held)).toEqual([attempt]);
+  } finally {
+    if (previous) await engine.executeRaw("UPDATE config SET value=$1 WHERE key='contextual_retrieval.mode'", [previous.value]);
+    else await engine.executeRaw("DELETE FROM config WHERE key='contextual_retrieval.mode'");
+  }
+  await engine.executeRaw('UPDATE persistence_effects SET next_attempt_at=now() WHERE id=$1', [effect.id]);
+  await run();
+  const done = await effectFor(effect.id);
+  expect(calls).toBe(0); expect(done.state).toBe('committed'); expect(done.outcome).toMatchObject({ embedding: 'already_current' });
+  expect(attemptsOf(done)).toEqual([attempt]);
+}));
+
+test('a NULL text-hash or timestamp row, or a foreign model row, cannot vanish from the installed proof', async () => {
+  // content_chunks.model is NOT NULL in this schema; a foreign label is its failure case.
+  for (const [column, value] of [['embedded_text_hash', 'NULL'], ['embedded_at', 'NULL'], ['model', "'synthetic:foreign-model'"]] as const) {
+    await fixture(async f => {
+      const { effect } = await armedEnrollment(f, budget(2)); const profile = await syntheticProfile();
+      await installWithoutCompletion(f, effect, profile);
+      const { rows } = await vectorState(f.sourceId);
+      // Nonvacuous: one failing row among otherwise complete rows.
+      expect(rows.length).toBeGreaterThanOrEqual(2);
+      await engine.executeRaw(`UPDATE content_chunks SET ${column}=${value} WHERE id=$1::bigint`, [rows[1].id]);
+      let calls = 0;
+      await runPersistenceEffects(engine, { engine: 'pglite' }, { hostId: localHostId(), embeddingSourceId: f.sourceId,
+        embedding: { ...profile, embed: async texts => { calls++; return profile.vectors(texts); } } });
+      const done = await effectFor(effect.id);
+      expect(calls).toBe(1); expect(done.state).toBe('committed'); expect(done.outcome).toMatchObject({ embedding: 'installed' });
+      const attempts = attemptsOf(done); expect(attempts).toHaveLength(2);
+      await expectInstalledVectors(f.sourceId, profile, attempts[1].reserved_at);
+    });
+  }
+});
+
+test('current-signature vectors without a covering paid reservation are never adopted', async () => {
+  // No reservation at all.
+  await fixture(async f => {
+    const { effect } = await armedEnrollment(f); const profile = await syntheticProfile();
+    expect(await installDirect(f.sourceId, profile)).toBe(true);
+    const preexisting = await vectorState(f.sourceId);
+    expect(preexisting.rows.length).toBeGreaterThan(0); expect(preexisting.signature).toBe(profile.signature);
+    let calls = 0;
+    await runPersistenceEffects(engine, { engine: 'pglite' }, { hostId: localHostId(), embeddingSourceId: f.sourceId,
+      embedding: { ...profile, embed: async texts => { calls++; return profile.vectors(texts); } } });
+    const done = await effectFor(effect.id);
+    expect(calls).toBe(1); expect(done.outcome).toMatchObject({ embedding: 'installed' });
+    const attempts = attemptsOf(done); expect(attempts).toHaveLength(1);
+    await expectInstalledVectors(f.sourceId, profile, attempts[0].reserved_at);
+  });
+  // A retained reservation made after the vectors were installed does not cover them.
+  await fixture(async f => {
+    const { effect } = await armedEnrollment(f, budget(2)); const profile = await syntheticProfile();
+    expect(await installDirect(f.sourceId, profile)).toBe(true);
+    const claimed = (await claimPersistenceEffect(engine, localHostId(), f.sourceId))!;
+    const prepared = (await readProjectionSnapshot(engine, 'item', f.sourceId))!;
+    const late = await reserveMaintenanceAttempt(engine, claimed, prepared, wrapChunkTextsForStoredMode(prepared.snapshot.page, prepared.chunks), profile, localHostId());
+    const stale = await vectorState(f.sourceId, late.reserved_at);
+    expect(stale.rows.length).toBeGreaterThan(0); expect(stale.rows.every(r => r.has_vector && r.after_since === false)).toBe(true);
+    await engine.executeRaw("UPDATE persistence_effects SET claim_expires_at=now()-interval '1 minute' WHERE id=$1", [effect.id]);
+    let calls = 0;
+    await runPersistenceEffects(engine, { engine: 'pglite' }, { hostId: localHostId(), embeddingSourceId: f.sourceId,
+      embedding: { ...profile, embed: async texts => { calls++; return profile.vectors(texts); } } });
+    const done = await effectFor(effect.id);
+    expect(calls).toBe(1); expect(done.outcome).toMatchObject({ embedding: 'installed' });
+    const attempts = attemptsOf(done); expect(attempts).toHaveLength(2); expect(attempts[0]).toEqual(late);
+    await expectInstalledVectors(f.sourceId, profile, attempts[1].reserved_at);
+  });
+});
