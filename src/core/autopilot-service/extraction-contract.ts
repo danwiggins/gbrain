@@ -169,6 +169,8 @@ export interface ExtractionStatus {
   factCount?: number;
   reservations?: readonly ExtractionReservation[];
   publicationBlocked?: 'extraction_disabled' | 'ownership_domain_unqualified';
+  /** Historical observation only; never execution/publication authority. */
+  replacementRequestId?: string;
   lease?: Lease;
 }
 /** Fixed owner-injected test/provider seam; it receives no engine or credentials. */

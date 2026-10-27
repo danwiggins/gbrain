@@ -14,17 +14,21 @@ import { BudgetExhausted } from '../budget/budget-tracker.ts';
 import { hashToken } from '../utils.ts';
 import { deny, lockService, serviceVerifier, type VerifiedService } from './authority.ts';
 import type { Lease } from './contracts.ts';
-import type { ExtractionApproval, ExtractionAuthority, ExtractionPlan, ExtractionProducer, ExtractionProvider, ExtractionSnapshot,
-  ExtractionStart, ExtractionStatus, FrozenDiscoveryOutcome } from './extraction-contract.ts';
+import { MAX_EXTRACTION_ATTEMPTS, type ExtractionApproval, type ExtractionAuthority, type ExtractionPlan,
+  type ExtractionProducer, type ExtractionProvider, type ExtractionReplacementInput, type ExtractionSnapshot,
+  type ExtractionStart, type ExtractionStatus, type FrozenDiscoveryOutcome, type RealtimeRecoveryProducer } from './extraction-contract.ts';
 import { buildExtractionPlan, EXTRACTION_CHILD_QUEUE, EXTRACTION_QUEUE, ExtractionIntegrityError,
   extractionScalar, freezeDiscoveryOutcome, insertExtractionArtifact, MAX_ARTIFACT_BYTES, PLAN_FILE, QUARANTINE_FILE, readExtractionArtifact, SNAPSHOT_FILE } from './extraction-plan.ts';
-import { captureRealtimeRecoveryOrigin, REALTIME_RECOVERY_TASK, RealtimeOriginChangedError,
+import { captureExactRealtimeRecoveryOrigin, captureRealtimeRecoveryOrigin, REALTIME_RECOVERY_TASK, RealtimeOriginChangedError,
   realtimeRecoveryOriginResolved, validateRealtimeRecoveryOrigin } from './extraction-realtime-origin.ts';
 import type { OwnerDomainConfig } from './extraction-origin-owner.ts';
-import { assertIndexedOwner, IndexedOwnerRefusal, ownerDomainConfig, reserveIndexedParent } from './extraction-owner-index.ts';
+import { advanceIndexedOwner, assertIndexedOwner, failedReplacementPlan, IndexedOwnerRefusal, ownerDomainConfig, reserveIndexedParent } from './extraction-owner-index.ts';
+import { originalReplacementInput } from './extraction-retry-contract.ts';
 interface Row {
   id: number; name: string; status: string; submission_authority: ExtractionAuthority;
   data: ExtractionStart; claim_generation: string | number; lock_token: string | null;
+  lock_until: Date | string | null;
+  replacementRequestId?: string;
   result: { planDigest?: string; quarantineDigest?: string; integrityFailure?: boolean; claimDigest?: string; providerClaim?: string } | null;
 }
 class QuarantineOriginFailure extends ExtractionIntegrityError {
@@ -87,7 +91,8 @@ function validateApproval(a: ExtractionApproval): void {
 function view(row: Row, plan?: ExtractionPlan, lease?: Lease): ExtractionStatus {
   const a = row.submission_authority;
   const result: ExtractionStatus = { id: Number(row.id), requestId: a.requestId, sourceId: a.sourceId,
-    state: row.status, snapshotDigest: a.snapshotDigest, ...(lease ? { lease } : {}) };
+    state: row.status, snapshotDigest: a.snapshotDigest, ...(lease ? { lease } : {}),
+    ...(row.replacementRequestId ? { replacementRequestId: row.replacementRequestId } : {}) };
   if (row.result?.integrityFailure) return { ...result, disposition: 'integrity-failure',
     ...(typeof row.result.quarantineDigest === 'string' && /^[0-9a-f]{64}$/.test(row.result.quarantineDigest)
       ? { quarantineDigest: row.result.quarantineDigest } : {}) };
@@ -114,10 +119,12 @@ export function createExtractionProducer(engine: BrainEngine, options: Extractio
   return createProducer(engine, options, 1);
 }
 /** Actual native failure selection, never caller-supplied origin metadata. */
-export function createRealtimeRecoveryProducer(engine: BrainEngine, options: ExtractionProducerOptions): ExtractionProducer {
+export function createRealtimeRecoveryProducer(engine: BrainEngine, options: ExtractionProducerOptions): RealtimeRecoveryProducer {
   return createProducer(engine, options, 2);
 }
-function createProducer(engine: BrainEngine, options: ExtractionProducerOptions, discoveryVersion: 1 | 2): ExtractionProducer {
+function createProducer(engine: BrainEngine, options: ExtractionProducerOptions, discoveryVersion: 1): ExtractionProducer;
+function createProducer(engine: BrainEngine, options: ExtractionProducerOptions, discoveryVersion: 2): RealtimeRecoveryProducer;
+function createProducer(engine: BrainEngine, options: ExtractionProducerOptions, discoveryVersion: 1 | 2): ExtractionProducer | RealtimeRecoveryProducer {
   const approvals = structuredClone(options.approvals);
   approvals.forEach(validateApproval);
   if (discoveryVersion === 2 && approvals.some(a => a.task !== REALTIME_RECOVERY_TASK || a.recipe.provenance !== 'mcp:put_page' || a.recipe.visibility !== 'private')) return invalid();
@@ -128,11 +135,13 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
     if (!domain) throw new OperationError('ownership_domain_unqualified', 'This native recovery source has no protected indexed ownership domain.');
     return domain;
   };
-  const indexed = async (tx: BrainEngine, row: Row, snapshot: ExtractionSnapshot) => {
+  const indexed = async (tx: BrainEngine, row: Row, snapshot: ExtractionSnapshot, allowHistorical = false) => {
     if (snapshot.version !== 2) return;
     if (!row.submission_authority.ownership) throw new OperationError('ownership_domain_unqualified',
       'This retained unindexed recovery intent requires explicit protected reconciliation; its bytes were not upgraded.');
-    await assertIndexedOwner(tx, snapshot, { id: Number(row.id), authority: row.submission_authority }, domainFor(snapshot));
+    const proof = await assertIndexedOwner(tx, snapshot, { id: Number(row.id), authority: row.submission_authority }, domainFor(snapshot), { allowHistorical });
+    row.replacementRequestId = proof.point.nextRequestId; // response hint only, never persisted authority
+    return proof;
   };
   const baseApprovals = approvals.map(a => ({ clientId: a.clientId, sourceId: a.sourceId, roles: a.roles,
     tasks: [{ name: a.task, requiresPublication: false, publicationOperations: [] }] }));
@@ -204,8 +213,8 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
     if (snap.version === 2) {
       validateRealtimeRecoveryOrigin(snap);
       if (digest(snap.origin) !== a.originDigest || a.originFailureId !== undefined && a.originFailureId !== snap.origin.failure.id
-        || a.originAttempt !== undefined && a.originAttempt !== 1
-        || snap.origin.policy.eligibilityInput !== undefined && (a.originFailureId === undefined || a.originAttempt !== 1)) throw new ExtractionIntegrityError();
+        || a.originAttempt !== undefined && (!Number.isInteger(a.originAttempt) || a.originAttempt < 1 || a.originAttempt > MAX_EXTRACTION_ATTEMPTS)
+        || snap.origin.policy.eligibilityInput !== undefined && (a.originFailureId === undefined || a.originAttempt === undefined)) throw new ExtractionIntegrityError();
     }
     return snap;
   };
@@ -256,6 +265,20 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
       || typeof page.compiled_truth !== 'string' || typeof page.revision !== 'string') return deny('The native input projection is not exact.');
     requireUuid(page.revision);
     return page;
+  };
+  // One actual request builder for new starts and explicit NEW replacement
+  // intents. Same-key replay never calls this or reads a newer page.
+  const snapshotFromPage = (page: Record<string, unknown>, prompt: string, input: ExtractionStart,
+    a: ExtractionApproval, v: VerifiedService, incarnation: string): ExtractionSnapshot => {
+    const dreamGenerated = (page.frontmatter as Record<string, unknown> | null)?.dream_generated === true;
+    const providerRequest = describeFactsExtractionRequest({ turnText: prompt, isDreamGenerated: dreamGenerated,
+      source: a.recipe.provenance, maxFactsPerTurn: a.recipe.maxFacts,
+      notabilityAdmission: { allowed: a.recipe.notability, invalid: 'drop' } }, a.recipe);
+    return { version: 1, requestId: input.requestId, clientId: v.clientId, sourceId: v.sourceId,
+      sourceIncarnation: incarnation, task: input.task, slug: input.slug, pageId: Number(page.id),
+      revision: String(page.revision), prompt, promptSha256: sha256(prompt), dreamGenerated,
+      projection: page, recipe: a.recipe, capturedAt: new Date().toISOString(), providerMode, providerRequest,
+      providerRouting: providerRequest.disposition === 'provider' ? factsExtractionRoutingDescriptor() : null };
   };
   const provider: ExtractionProvider = options.provider ?? (async (snap, signal) => {
     const described = describeFactsExtractionRequest({ turnText: snap.prompt, isDreamGenerated: snap.dreamGenerated,
@@ -321,7 +344,74 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
     }
     return result;
   };
-  return Object.freeze({
+  const findOriginal = async (db: BrainEngine, v: VerifiedService, requestId: string) => {
+    const rows = await db.executeRaw<{ id: number }>('SELECT id FROM minion_jobs WHERE idempotency_key=$1 LIMIT 2',
+      [`${EXTRACTION_QUEUE}:${v.clientId}:${requestId}`]);
+    if (rows.length > 1) throw new ExtractionIntegrityError();
+    return rows[0] ? Number(rows[0].id) : undefined;
+  };
+  const replacementReplay = async (tx: BrainEngine, row: Row, snap: ExtractionSnapshot, wire: Readonly<ExtractionReplacementInput>) => {
+    const retainedMethod = row.submission_authority.replacement;
+    // A UUID lookup is only a candidate. Exact original METHOD+wire and its
+    // authenticated private chain are mandatory before returning any state.
+    if (!retainedMethod || retainedMethod.version !== 1 || retainedMethod.method !== 'replace-failed-v1'
+      || retainedMethod.previousRequestId !== wire.previousRequestId || retainedMethod.inputDigest !== digest(wire)
+      || row.data.requestId !== wire.newRequestId) throw new OperationError('idempotency_conflict',
+      'This request UUID does not acknowledge this exact original replacement method and predecessor.');
+    const proof = await indexed(tx, row, snap, true);
+    if (!proof?.point.replacement || digest(proof.point.replacement) !== digest(retainedMethod)) throw new ExtractionIntegrityError();
+    return report(tx, row, await planFor(tx, row, snap));
+  };
+  async function replaceFailed(bearer: string, supplied: ExtractionReplacementInput): Promise<ExtractionStatus> {
+    if (arguments.length !== 2 || discoveryVersion !== 2) return invalid();
+    const wire = originalReplacementInput(supplied);
+    const { v, a } = await authenticated(bearer, 'scheduler');
+    const winner = await findOriginal(engine, v, wire.newRequestId);
+    if (winner !== undefined) return checked(v, a, winner, (tx, row, snap) => replacementReplay(tx, row, snap, wire));
+    const previousId = await findOriginal(engine, v, wire.previousRequestId);
+    if (previousId === undefined) return deny('The previous extraction is not accessible.');
+    // Preflight locks S/A/same-client J only, then releases ALL locks before the
+    // native read. No engine-bound dispatch nested inside a held transaction.
+    const prepared = await engine.transaction(async tx => {
+      const row = await retained(tx, v, a, previousId, false, true);
+      const snap = await snapshotFor(tx, row); const proof = await indexed(tx, row, snap);
+      if (!proof || snap.version !== 2) throw new ExtractionIntegrityError();
+      await failedReplacementPlan(tx, row, snap);
+      if (!await isFactsExtractionEnabled(tx)) throw new OperationError('extraction_disabled', 'Automatic extraction is disabled; no replacement was prepared.');
+      return { snapshot: snap, attempt: proof.point.attempt };
+    });
+    const currentAttempt = prepared.attempt;
+    if (currentAttempt === 5) throw new OperationError('replacement_attempts_exhausted',
+      'This exact native event has reached its five retained attempts; changing request UUID cannot reset it.');
+    const nextAttempt = ({ 1: 2, 2: 3, 3: 4, 4: 5 } as const)[currentAttempt];
+    const page = await nativeRead(bearer, a, prepared.snapshot.slug);
+    const prompt = extractionScalar(page.compiled_truth, 1024 * 1024);
+    return engine.transaction(async tx => {
+      await tx.executeRaw("SELECT set_config('synchronous_commit','on',true)");
+      const incarnation = await live(tx, v, false, true);
+      // Resolve a concurrent same-key winner before P/E or any old J. Exact
+      // method replay locks only the new winner and reads old links unlocked.
+      const currentWinner = await findOriginal(tx, v, wire.newRequestId);
+      if (currentWinner !== undefined) {
+        const row = await retained(tx, v, a, currentWinner);
+        return replacementReplay(tx, row, await snapshotFor(tx, row), wire);
+      }
+      const row = await retained(tx, v, a, previousId, false, true);
+      const previous = await snapshotFor(tx, row);
+      if (digest(previous) !== digest(prepared.snapshot)) throw new ExtractionIntegrityError();
+      const input: ExtractionStart = { requestId: wire.newRequestId, task: previous.task, slug: previous.slug };
+      let snap = snapshotFromPage(page, prompt, input, a, v, incarnation);
+      await sourceUnchanged(tx, snap); // P: NEW explicit snapshot CAS, never a same-key refresh
+      snap = { ...snap, version: 2, origin: await captureExactRealtimeRecoveryOrigin(tx, snap, previous) }; // exact E
+      const authority: ExtractionAuthority = { version: 1, kind: 'autopilot_extraction', clientId: v.clientId,
+        sourceId: v.sourceId, sourceIncarnation: incarnation, requestId: input.requestId, requestDigest: digest(input),
+        snapshotDigest: digest(snap), approvalDigest: digest(a), discoveryVersion: 2,
+        originDigest: digest(snap.origin), originFailureId: snap.origin.failure.id, originAttempt: nextAttempt };
+      const parent = await advanceIndexedOwner(tx, row, previous, snap, input, authority, wire, domainFor(snap), v);
+      return report(tx, parent);
+    });
+  }
+  const api: ExtractionProducer = {
     async start(bearer: string, supplied: ExtractionStart) {
       const { v, a } = await authenticated(bearer, 'scheduler');
       const input = originalInput(supplied);
@@ -331,8 +421,9 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
       // not replace its original prompt with a later native page projection.
       const existing = await engine.executeRaw<{ id: number }>('SELECT id FROM minion_jobs WHERE idempotency_key=$1', [key]);
       if (existing.length) return checked(v, a, existing[0].id, async (tx, row, snap) => {
+        if (row.submission_authority.replacement) throw new OperationError('idempotency_conflict', 'This UUID belongs to an explicit replacement; replay its original two-UUID method.');
         if (digest(input) !== row.submission_authority.requestDigest) throw new OperationError('idempotency_conflict', 'This extraction identity already names different original input.');
-        await indexed(tx, row, snap);
+        await indexed(tx, row, snap, true);
         return report(tx, row, await planFor(tx, row, snap));
       });
       const page = await nativeRead(bearer, a, input.slug);
@@ -343,9 +434,10 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
         const [winner] = await tx.executeRaw<{ id: number }>('SELECT id FROM minion_jobs WHERE idempotency_key=$1', [key]);
         if (winner) {
           const row = await retained(tx, v, a, winner.id);
+          if (row.submission_authority.replacement) throw new OperationError('idempotency_conflict', 'This UUID belongs to an explicit replacement; replay its original two-UUID method.');
           if (digest(input) !== row.submission_authority.requestDigest) throw new OperationError('idempotency_conflict', 'This extraction identity already names different original input.');
           try {
-            const snap = await snapshotFor(tx, row); await indexed(tx, row, snap);
+            const snap = await snapshotFor(tx, row); await indexed(tx, row, snap, true);
             return report(tx, row, await planFor(tx, row, snap));
           }
           catch (error) {
@@ -354,17 +446,7 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
           }
         }
         if (discoveryVersion === 2 && !await isFactsExtractionEnabled(tx)) throw new OperationError('extraction_disabled', 'Automatic extraction is currently disabled; no recovery origin was captured.');
-        let snapshot: ExtractionSnapshot = { version: 1, requestId: input.requestId, clientId: v.clientId,
-          sourceId: v.sourceId, sourceIncarnation: incarnation, task: input.task, slug: input.slug,
-          pageId: Number(page.id), revision: String(page.revision), prompt, promptSha256: sha256(prompt),
-          dreamGenerated: (page.frontmatter as Record<string, unknown> | null)?.dream_generated === true,
-          projection: page, recipe: a.recipe, capturedAt: new Date().toISOString(), providerMode,
-          providerRequest: describeFactsExtractionRequest({ turnText: prompt,
-            isDreamGenerated: (page.frontmatter as Record<string, unknown> | null)?.dream_generated === true,
-            source: a.recipe.provenance, maxFactsPerTurn: a.recipe.maxFacts,
-            notabilityAdmission: { allowed: a.recipe.notability, invalid: 'drop' } }, a.recipe),
-          providerRouting: null };
-        if (snapshot.providerRequest.disposition === 'provider') snapshot.providerRouting = factsExtractionRoutingDescriptor();
+        let snapshot = snapshotFromPage(page, prompt, input, a, v, incarnation);
         await sourceUnchanged(tx, snapshot);
         if (discoveryVersion === 2) {
           snapshot = { ...snapshot, version: 2, origin: await captureRealtimeRecoveryOrigin(tx, snapshot) };
@@ -539,9 +621,10 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
         if (snap.version === 2 && !row.submission_authority.ownership) return {
           ...await report(tx, row, await planFor(tx, row, snap)), publicationBlocked: 'ownership_domain_unqualified' as const,
         };
-        await indexed(tx, row, snap); // read-only exact control proof; never repairs a missing index
+        await indexed(tx, row, snap, true); // historical observation only; never repairs or revives a tip
         return report(tx, row, await planFor(tx, row, snap));
       });
     },
-  });
+  };
+  return discoveryVersion === 2 ? Object.freeze({ ...api, replaceFailed }) : Object.freeze(api);
 }
