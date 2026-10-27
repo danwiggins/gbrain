@@ -50,6 +50,23 @@ async function edit(content: string, title?: string) {
   await engine.putPage(slug, { ...before!.page, compiled_truth: content, ...(title === undefined ? {} : { title }) },
     { sourceId: 'default', expectedRevision: before!.revision });
 }
+async function admitNative(id: string) {
+  await oauth.rescopeClient(approval.clientId, { allowedOperations: ['get_page', 'extract_facts', 'put_page'] });
+  const auth = await oauth.verifyAccessToken(bearer) as unknown as AuthInfo;
+  const ctx: OperationContext = { engine, config: { engine: 'pglite', embedding_disabled: true }, auth,
+    sourceId: 'default', remote: true, dryRun: false, transport: 'http', logger: { info() {}, warn() {}, error() {} } };
+  try {
+    await submitPageMutation(ctx, { operation: 'put_page', params: { slug: `input/collision-${randomUUID()}`,
+      content: 'An unrelated synthetic native request is not the failed extraction intent.', source_id: 'default',
+      request_id: id, expected_revision: null } });
+  } catch (error) {
+    if (!(error instanceof OperationError && error.code === 'write_pending')) throw error;
+  }
+  await disposePersistenceConsumer(engine);
+  const journal = await engine.executeRaw<{ principal_id: string; operation: string }>(`SELECT principal_id,operation
+    FROM persistence_requests WHERE principal_kind='oauth_client' AND principal_id=$1 AND request_id=$2::uuid`, [approval.clientId, id]);
+  expect(journal).toHaveLength(1); expect(journal[0]).toMatchObject({ principal_id: approval.clientId, operation: 'put_page' });
+}
 beforeAll(async () => {
   directory = await mkdtemp(join(tmpdir(), 'autopilot-explicit-retry-'));
   config = { engine: 'pglite', database_path: join(directory, 'db') };
@@ -102,7 +119,7 @@ test('explicit new intent captures current authorized CAS for SAME event and pre
   const completed = await service.discover(bearer, (await service.claim(bearer))!.lease!);
   expect(completed).toMatchObject({ id: next.id, state: 'completed', disposition: 'provider-empty' }); expect(calls).toBe(2);
   expect(await service.replaceFailed(bearer, wire)).toEqual(completed); expect(calls).toBe(2);
-  expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
+  expect(await engine.executeRaw("SELECT id FROM persistence_requests WHERE principal_kind='oauth_client' AND principal_id=$1", [approval.clientId])).toHaveLength(0);
   expect(await engine.executeRaw('SELECT id FROM facts')).toHaveLength(0);
   expect(await engine.executeRaw("SELECT id FROM ingest_log WHERE source_ref=$1 AND source_type='facts:absorb-recovered'", [slug])).toHaveLength(0);
 });
@@ -213,7 +230,7 @@ test.each(['revoked', 'read-only', 'operation', 'disabled'] as const)('current %
   expect(await jobs()).toEqual(beforeJobs); expect(await files()).toEqual(beforeFiles); expect(calls).toBe(1);
 });
 
-test.each(['active', 'expired', 'completed', 'waiting-children', 'skipped', 'quarantine', 'handoff', 'child'] as const)('unknown/nonfailed %s state cannot be replaced', async mode => {
+test.each(['active', 'expired', 'failed-stale-lease', 'completed', 'waiting-children', 'skipped', 'quarantine', 'handoff', 'child'] as const)('unknown/nonfailed %s state cannot be replaced', async mode => {
   const fact: ExtractionProvider = async snap => { calls++; return { ok: true, completion: 'provider', facts: [{
     fact: 'A synthetic prepared fact is still pending publication.', kind: 'fact', confidence: 0.37, notability: 'high',
     entity_slug: null, source: snap.recipe.provenance, source_session: null, embedding: null }] }; };
@@ -230,7 +247,12 @@ test.each(['active', 'expired', 'completed', 'waiting-children', 'skipped', 'qua
   const started = await service.start(bearer, input()); const lease = (await service.claim(bearer))!.lease!;
   if (mode === 'quarantine') await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'extraction_integrity' });
   else if (!['active', 'expired'].includes(mode)) await service.discover(bearer, lease);
-  if (mode === 'expired') await engine.executeRaw("UPDATE minion_jobs SET lock_until=clock_timestamp()-interval '1 second' WHERE id=$1", [started.id]);
+  if (mode === 'expired' || mode === 'failed-stale-lease') await engine.executeRaw("UPDATE minion_jobs SET lock_until=clock_timestamp()-interval '1 second' WHERE id=$1", [started.id]);
+  if (mode === 'failed-stale-lease') {
+    // Status/result/lock_token are a normal failed zero-publication attempt;
+    // only the ambiguous retained deadline makes this ineligible.
+    expect(await row(started.id)).toMatchObject({ status: 'failed', lock_token: null });
+  }
   if (mode === 'handoff') await insertExtractionArtifact(engine, started.id, `${RESERVED_EXTRACTION_PREFIX}unreviewed-handoff.json`, { unknownPublication: true });
   if (mode === 'child') await engine.executeRaw(`INSERT INTO minion_jobs(name,queue,status,parent_job_id,data,submission_authority)
     VALUES('synthetic-unknown-child','default','paused',$1,'{}','{"version":1}')`, [started.id]);
@@ -275,8 +297,32 @@ test.each(['missing', 'tampered'] as const)('broken immutable %s link cannot be 
     await engine.executeRaw('UPDATE minion_attachments SET content=$3,size_bytes=$4 WHERE job_id=$1 AND filename=$2', [started.id, REPLACEMENT_FILE, damaged, damaged.length]);
   }
   const beforeJobs = await jobs(); const beforeFiles = await files();
-  await expect(service.replaceFailed(bearer, { previousRequestId: wire.newRequestId, newRequestId: randomUUID() })).rejects.toMatchObject({ code: 'recovery_origin_integrity' });
+  await expect(service.replaceFailed(bearer, { previousRequestId: wire.newRequestId, newRequestId: randomUUID() })).rejects.toMatchObject({ code: 'extraction_integrity' });
   expect(await jobs()).toEqual(beforeJobs); expect(await files()).toEqual(beforeFiles); expect(calls).toBe(2);
+});
+
+for (const phase of ['before', 'during'] as const) test.each(['missing', 'tampered'] as const)(`direct own predecessor link %s damage ${phase} provider never grants custody`, async mode => {
+  const first = await failOne();
+  const oldBody = await bytes(first.started.id, SNAPSHOT_FILE); const oldPlan = await bytes(first.started.id, PLAN_FILE);
+  const damage = async () => {
+    if (mode === 'missing') await engine.executeRaw('DELETE FROM minion_attachments WHERE job_id=$1 AND filename=$2', [first.started.id, REPLACEMENT_FILE]);
+    else {
+      const content = Buffer.concat([await bytes(first.started.id, REPLACEMENT_FILE), Buffer.from('tampered')]);
+      await engine.executeRaw('UPDATE minion_attachments SET content=$3,size_bytes=$4 WHERE job_id=$1 AND filename=$2', [first.started.id, REPLACEMENT_FILE, content, content.length]);
+    }
+  };
+  const service = make(async () => {
+    calls++; if (phase === 'during') await damage();
+    return { ok: true, completion: 'provider', facts: [] };
+  });
+  const next = await service.replaceFailed(bearer, { previousRequestId: requestId, newRequestId: randomUUID() });
+  const lease = (await service.claim(bearer))!.lease!;
+  if (phase === 'before') await damage();
+  await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'extraction_integrity' });
+  expect(calls).toBe(phase === 'before' ? 1 : 2);
+  expect(await service.status(bearer, next.requestId)).toMatchObject({ state: 'failed', disposition: 'integrity-failure' });
+  expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=ANY($2::text[])', [next.id, [PLAN_FILE, QUARANTINE_FILE]])).toHaveLength(0);
+  expect(await bytes(first.started.id, SNAPSHOT_FILE)).toEqual(oldBody); expect(await bytes(first.started.id, PLAN_FILE)).toEqual(oldPlan);
 });
 
 test('tampered own replacement method after paid provider is own integrity, never foreign custody', async () => {
@@ -394,21 +440,19 @@ test('fresh process replays accepted original method before first new provider, 
 
 test('an actual unrelated native admission under the parent UUID cannot become retry completion evidence', async () => {
   const { service } = await failOne();
-  await oauth.rescopeClient(approval.clientId, { allowedOperations: ['get_page', 'extract_facts', 'put_page'] });
-  const auth = await oauth.verifyAccessToken(bearer) as unknown as AuthInfo;
-  const ctx: OperationContext = { engine, config: { engine: 'pglite', embedding_disabled: true }, auth,
-    sourceId: 'default', remote: true, dryRun: false, transport: 'http', logger: { info() {}, warn() {}, error() {} } };
-  try {
-    await submitPageMutation(ctx, { operation: 'put_page', params: { slug: `input/collision-${randomUUID()}`,
-      content: 'An unrelated synthetic native request is not the failed extraction intent.', source_id: 'default',
-      request_id: requestId, expected_revision: null } });
-  } catch (error) {
-    if (!(error instanceof OperationError && error.code === 'write_pending')) throw error;
-  }
-  await disposePersistenceConsumer(engine);
-  const journal = await engine.executeRaw<{ principal_id: string; operation: string }>('SELECT principal_id,operation FROM persistence_requests WHERE request_id=$1::uuid', [requestId]);
-  expect(journal).toHaveLength(1); expect(journal[0]).toMatchObject({ principal_id: approval.clientId, operation: 'put_page' });
+  await admitNative(requestId);
   const beforeJobs = await jobs(); const beforeFiles = await files();
   await expect(service.replaceFailed(bearer, { previousRequestId: requestId, newRequestId: randomUUID() })).rejects.toMatchObject({ code: 'replacement_not_eligible' });
   expect(await jobs()).toEqual(beforeJobs); expect(await files()).toEqual(beforeFiles); expect(calls).toBe(1);
+});
+
+test.each(['start', 'replace'] as const)('a new %s UUID already admitted natively refuses before private insertion or provider', async method => {
+  const service = make();
+  if (method === 'replace') await failOne(service);
+  const id = randomUUID(); await admitNative(id);
+  const beforeJobs = await jobs(); const beforeFiles = await files(); const priorCalls = calls;
+  const operation = method === 'start' ? service.start(bearer, input(id))
+    : service.replaceFailed(bearer, { previousRequestId: requestId, newRequestId: id });
+  await expect(operation).rejects.toMatchObject({ code: 'idempotency_conflict' });
+  expect(await jobs()).toEqual(beforeJobs); expect(await files()).toEqual(beforeFiles); expect(calls).toBe(priorCalls);
 });
