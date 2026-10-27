@@ -9,7 +9,10 @@ import { serviceVerifier } from './authority.ts';
 import { createExtractionProducer } from './extraction-producer.ts';
 import { ownerDomainConfig } from './extraction-owner-index.ts';
 import { normalizeServiceControlJson } from './queue-control.ts';
-import { runWorkerExtractionPump, runWorkerEmbeddingMaintenancePump } from './worker-extraction-permit.ts';
+import { runWorkerExtractionPump, runWorkerEmbeddingMaintenancePump, readWorkerExecutionBinding } from './worker-extraction-permit.ts';
+import { tryAcquireDbLock } from '../db-lock.ts';
+import { embedBackfillLockId, EMBED_BACKFILL_LOCK_TTL_MIN } from '../embed-backfill-lock.ts';
+import { recordSpend } from '../spend-log.ts';
 import { createWorkerQueueScope, lockWorkerQueueCall, prepareWorkerQueueCall, readWorkerQueueCall,
   workerQueueBinding, workerQueuePredicate, type WorkerQueueScope } from './worker-control-authority.ts';
 import { validateWorkerPrivateInventory, type WorkerPrivateDomains } from './worker-private-inventory.ts';
@@ -50,6 +53,12 @@ export function createWorkerControlPort(engine: BrainEngine, options: {
       }
       throw error;
     }
+  };
+  /** The permit's own binding, never the handler's selector. */
+  const embeddingBinding = async (id: number, token: string) => {
+    const binding = readWorkerExecutionBinding(engine, await required().prepareWorkerExtraction(id, token));
+    if (binding.task !== 'embed-backfill') throw new OperationError('permission_denied', 'Only the protected embed-backfill task holds an embedding source lock or spend ledger.');
+    return binding;
   };
   const waitingTtlTick = async (): Promise<WaitingTtlTickResult> => {
     const current = required(); const scope = selectedScope!;
@@ -134,6 +143,20 @@ export function createWorkerControlPort(engine: BrainEngine, options: {
       runWorkerExtractionPump(engine, await required().prepareWorkerExtraction(id, token), signal, shutdown)),
     runEmbeddingMaintenance: (id, token, signal, shutdown) => native(async () =>
       runWorkerEmbeddingMaintenancePump(engine, await required().prepareWorkerExtraction(id, token), signal, shutdown)),
+    acquireEmbeddingSourceLock: (id, token, sourceId) => native(async () => {
+      const binding = await embeddingBinding(id, token);
+      if (sourceId !== binding.sourceId) throw new OperationError('permission_denied', 'The embedding source differs from the original native binding.');
+      const lock = await tryAcquireDbLock(engine, embedBackfillLockId(binding.sourceId), EMBED_BACKFILL_LOCK_TTL_MIN);
+      return lock ? Object.freeze({ id: lock.id, acquiredAt: lock.acquiredAt, acquisitionToken: lock.acquisitionToken,
+        release: () => lock.release(), refresh: (opts?: { signal?: AbortSignal }) => lock.refresh(opts) }) : null;
+    }),
+    settleEmbeddingSpend: (id, token, spendCents) => native(async () => {
+      if (!Number.isSafeInteger(spendCents) || spendCents < 0 || spendCents > 100_000_000) {
+        throw new OperationError('invalid_params', 'Embedding spend must be a bounded whole number of cents.');
+      }
+      const binding = await embeddingBinding(id, token);
+      if (spendCents > 0) await recordSpend(engine, { clientId: binding.clientId, tokenName: null, operation: 'embed-backfill', spendCents });
+    }),
     readClaimedJob: (...args) => native(() => required().readClaimedWorkerJob(...args)),
     appendLog: (...args) => native(() => required().appendWorkerLog(...args)),
     isActive: (...args) => native(() => required().isWorkerJobActive(...args)),

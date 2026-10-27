@@ -69,6 +69,29 @@ export interface NativeEmbedBackfillPort {
   recordSpend(input: NativeEmbedBackfillInput, spendCents: number): Promise<void>;
 }
 
+/** The controlled native worker context's port. No engine, SQL, source selector
+ * or credential crosses it: lock/drain/spend each re-derive the job's permit
+ * binding, and the drain result is the native pump's bounded effect count. */
+export function protectedEmbedBackfillPort(job: MinionJobContext): NativeEmbedBackfillPort | undefined {
+  const run = job.runProtectedEmbeddingMaintenance, lock = job.acquireProtectedEmbeddingSourceLock,
+    settle = job.settleProtectedEmbeddingSpend;
+  if (!run || !lock || !settle) return undefined;
+  const own = (input: NativeEmbedBackfillInput) => {
+    if (input.jobId !== job.id) throw new OperationError('permission_denied', 'The native embedding port is bound to its own job.');
+  };
+  return Object.freeze({
+    async acquireSourceLock(input: NativeEmbedBackfillInput) { own(input); return lock(input.sourceId); },
+    async drain(input: NativeEmbedBackfillInput, options: Omit<EmbedStaleOpts, 'embedFn'>): Promise<EmbedStaleResult> {
+      own(input);
+      const result = await run(options.signal);
+      // Parked native work already threw WorkerTaskParkedError; this is completion.
+      return { embedded: result.committedCount, chunksProcessed: result.requestCount, pagesProcessed: result.committedCount,
+        invalidated: 0, lastCursor: null, done: result.state === 'completed', aborted: false };
+    },
+    async recordSpend(input: NativeEmbedBackfillInput, spendCents: number) { own(input); await settle(spendCents); },
+  });
+}
+
 export interface EmbedBackfillJobData {
   sourceId: string;
   batchSize?: number;

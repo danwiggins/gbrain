@@ -29,14 +29,26 @@ test('controlled context binds exact original job/lease/signals and keeps embedd
     async isActive() { return true; }, async readInbox() { return []; },
     async runExtraction(...args) { calls.push(['extract', ...args]); return { state: 'parked', parentCount: 1, committedCount: 0, reason: 'native_work_pending' }; },
     async runEmbeddingMaintenance(...args) { calls.push(['embed', ...args]); return { state: 'completed', requestCount: 2, committedCount: 2 }; },
+    async acquireEmbeddingSourceLock(...args) { calls.push(['lock', ...args]); return null; },
+    async settleEmbeddingSpend(...args) { calls.push(['spend', ...args]); },
   };
   // Context projection only; this fixture never claims native authority.
   const job = { id: 71, name: 'embed-backfill', data: {}, submission_authority: null, attempts_made: 0, timeout_at: null } as MinionJob;
   const ctx = buildControlledJobContext(control, job, 'original-lease', signal, shutdown);
   await expect(ctx.runProtectedExtraction!()).rejects.toBeInstanceOf(WorkerTaskParkedError);
   expect(await ctx.runProtectedEmbeddingMaintenance!()).toMatchObject({ requestCount: 2, committedCount: 2 });
-  expect(calls).toEqual([
+  expect(await ctx.acquireProtectedEmbeddingSourceLock!('hint')).toBeNull();
+  await ctx.settleProtectedEmbeddingSpend!(7);
+  // A handler-supplied extra signal only adds cancellation; the lease signal still binds.
+  const extra = new AbortController();
+  await ctx.runProtectedEmbeddingMaintenance!(extra.signal);
+  const combined = calls[4][3] as AbortSignal;
+  expect(combined).not.toBe(signal); expect(combined.aborted).toBe(false);
+  extra.abort(); expect(combined.aborted).toBe(true);
+  expect(calls.slice(0, 4)).toEqual([
     ['extract', 71, 'original-lease', signal, shutdown], ['embed', 71, 'original-lease', signal, shutdown],
+    ['lock', 71, 'original-lease', 'hint'], ['spend', 71, 'original-lease', 7],
   ]);
+  expect(calls[4]).toEqual(['embed', 71, 'original-lease', combined, shutdown]);
   expect('engine' in ctx).toBe(false); expect('credential' in ctx).toBe(false);
 });

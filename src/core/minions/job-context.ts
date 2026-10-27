@@ -45,11 +45,14 @@ export function buildControlledJobContext(
       if (result.state === 'parked') throw new WorkerTaskParkedError(result.reason);
       return result;
     },
-    runProtectedEmbeddingMaintenance: async () => {
-      const result = await control.runEmbeddingMaintenance(job.id, lockToken, signal, shutdownSignal);
+    runProtectedEmbeddingMaintenance: async (extra?: AbortSignal) => {
+      const combined = extra ? AbortSignal.any([signal, extra]) : signal;
+      const result = await control.runEmbeddingMaintenance(job.id, lockToken, combined, shutdownSignal);
       if (result.state === 'parked') throw new WorkerTaskParkedError(result.reason);
       return result;
     },
+    acquireProtectedEmbeddingSourceLock: sourceId => control.acquireEmbeddingSourceLock(job.id, lockToken, sourceId),
+    settleProtectedEmbeddingSpend: spendCents => control.settleEmbeddingSpend(job.id, lockToken, spendCents),
   };
 }
 

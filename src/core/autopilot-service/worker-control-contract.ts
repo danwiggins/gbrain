@@ -3,6 +3,7 @@ import type { MinionQueue } from '../minions/queue.ts';
 import type { MinionJob } from '../minions/types.ts';
 import type { runWaitingTtlTick } from '../minions/admission.ts';
 import type { WorkerExtractionResult, WorkerEmbeddingMaintenanceResult } from './worker-extraction-permit.ts';
+import type { DbLockHandle } from '../db-lock.ts';
 
 /** Protected deployment configuration; never inferred from job data or caller flags. */
 export interface WorkerControlApproval {
@@ -54,6 +55,10 @@ export interface WorkerControlPort extends Pick<MinionQueue,
   authorizeExecution(id: number, lockToken: string): Promise<void>;
   runExtraction(id: number, lockToken: string, signal?: AbortSignal, shutdownSignal?: AbortSignal): Promise<WorkerExtractionResult>;
   runEmbeddingMaintenance(id: number, lockToken: string, signal?: AbortSignal, shutdownSignal?: AbortSignal): Promise<WorkerEmbeddingMaintenanceResult>;
+  /** embed-backfill only: D2 source lock for the permit's bound source (hint must match). */
+  acquireEmbeddingSourceLock(id: number, lockToken: string, sourceId: string): Promise<DbLockHandle | null>;
+  /** embed-backfill only: spend settlement attributed to the permit's OAuth principal. */
+  settleEmbeddingSpend(id: number, lockToken: string, spendCents: number): Promise<void>;
   readClaimedJob(id: number, lockToken: string): Promise<MinionJob | null>;
   appendLog(id: number, lockToken: string, message: string | Record<string, unknown>): Promise<void>;
   isActive(id: number, lockToken: string): Promise<boolean>;
@@ -64,4 +69,5 @@ export interface WorkerControlPort extends Pick<MinionQueue,
 
 /** All mutable JobContext callbacks use the same finite authenticated port. */
 export type WorkerJobContextControl = Pick<WorkerControlPort,
-  'updateProgress' | 'updateTokens' | 'appendLog' | 'isActive' | 'readInbox' | 'runExtraction' | 'runEmbeddingMaintenance'>;
+  'updateProgress' | 'updateTokens' | 'appendLog' | 'isActive' | 'readInbox' | 'runExtraction' | 'runEmbeddingMaintenance'
+  | 'acquireEmbeddingSourceLock' | 'settleEmbeddingSpend'>;

@@ -295,7 +295,12 @@ export interface MinionJobContext {
   readInbox(): Promise<InboxMessage[]>;
   /** Available only on the authenticated native worker context. No routing/body selectors. */
   runProtectedExtraction?(): Promise<import('../autopilot-service/worker-extraction-permit.ts').WorkerExtractionResult>;
-  runProtectedEmbeddingMaintenance?(): Promise<import('../autopilot-service/worker-extraction-permit.ts').WorkerEmbeddingMaintenanceResult>;
+  /** The optional signal only adds cancellation (e.g. the stall watchdog); it is never authority. */
+  runProtectedEmbeddingMaintenance?(signal?: AbortSignal): Promise<import('../autopilot-service/worker-extraction-permit.ts').WorkerEmbeddingMaintenanceResult>;
+  /** D2 per-source lock for the job's OWN bound source; the source hint must equal it. */
+  acquireProtectedEmbeddingSourceLock?(sourceId: string): Promise<import('../db-lock.ts').DbLockHandle | null>;
+  /** Settle this job's existing tracker spend against its authenticated principal. */
+  settleProtectedEmbeddingSpend?(spendCents: number): Promise<void>;
 }
 
 export type MinionHandler = (job: MinionJobContext) => Promise<unknown>;
