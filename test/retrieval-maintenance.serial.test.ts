@@ -209,6 +209,7 @@ test('explicit malformed budgets fail before admission; an old UUID cannot be si
 test('armed DI reserves durably before callback and installs via native CAS without canonical edits', () => fixture(async f => {
   const before = await engine.readPageSnapshot('item', { sourceId: f.sourceId });
   const { effect } = await armedEnrollment(f); const profile = await syntheticProfile();
+  expect((await readProjectionSnapshot(engine, 'item', f.sourceId))?.embeddingDimensions).toBe(profile.vectors(['synthetic'])[0].length);
   let calls = 0;
   await runPersistenceEffects(engine, { engine: 'pglite' }, { hostId: localHostId(), embeddingSourceId: f.sourceId,
     embedding: { ...profile, embed: async texts => {

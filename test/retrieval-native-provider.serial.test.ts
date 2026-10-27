@@ -4,7 +4,7 @@ import { BudgetTracker } from '../src/core/budget/budget-tracker.ts';
 import { nativeMaintenanceEmbedding } from '../src/core/persistence/retrieval-provider.ts';
 
 const model = 'openai:text-embedding-3-small', dimensions = 8;
-const prepared = { embeddingModel: model };
+const prepared = { embeddingModel: model, embeddingDimensions: dimensions };
 function configure(selected = model) {
   configureGateway({ embedding_model: selected, embedding_dimensions: dimensions, env: { OPENAI_API_KEY: 'synthetic-no-network' } });
 }
@@ -26,7 +26,8 @@ test('sealed route mismatch and changed budget scope refuse before transport', a
   __setEmbedTransportForTests(async () => { calls++; throw new Error('Unexpected transport'); });
   const original = tracker();
   await withBudgetTracker(original, async () => {
-    expect(() => nativeMaintenanceEmbedding({ embeddingModel: 'voyage:voyage-4' })).toThrow('sealed maintenance projection');
+    expect(() => nativeMaintenanceEmbedding({ ...prepared, embeddingModel: 'voyage:voyage-4' })).toThrow('sealed maintenance projection');
+    expect(() => nativeMaintenanceEmbedding({ ...prepared, embeddingDimensions: dimensions + 1 })).toThrow('sealed maintenance projection');
     const provider = nativeMaintenanceEmbedding(prepared);
     await withBudgetTracker(tracker(), async () => {
       await expect(provider.embed(['synthetic'])).rejects.toMatchObject({ code: 'embedding_configuration_changed' });

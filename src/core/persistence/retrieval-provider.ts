@@ -8,11 +8,12 @@ import { OperationError } from '../ops/contract.ts';
  * This binds the requested/resolved native route; it is not vendor attestation.
  * The gateway has no embedding fallback chain. Every subbatch gets the exact
  * captured provider:model and dimensions, including after async scheduling. */
-export function nativeMaintenanceEmbedding(prepared: Pick<ProjectionSnapshot, 'embeddingModel'>) {
+export function nativeMaintenanceEmbedding(prepared: Pick<ProjectionSnapshot, 'embeddingModel' | 'embeddingDimensions'>) {
   const tracker = getCurrentBudgetTracker();
   if (!tracker) throw new OperationError('maintenance_job_budget_required', 'Maintenance provider work requires the existing source-job budget scope.');
   const model = getEmbeddingModel(), dimensions = getEmbeddingDimensions();
-  if (!prepared.embeddingModel || prepared.embeddingModel !== model || !Number.isSafeInteger(dimensions) || dimensions < 1) {
+  if (!prepared.embeddingModel || prepared.embeddingModel !== model || !Number.isSafeInteger(dimensions) || dimensions < 1
+    || prepared.embeddingDimensions !== dimensions) {
     throw new OperationError('embedding_configuration_changed', 'The native embedding route differs from the sealed maintenance projection.');
   }
   const signature = `${model}:${dimensions}`;
