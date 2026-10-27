@@ -268,10 +268,10 @@ export async function assertRemoteJobControl(ctx: OperationContext, job: MinionJ
 
 /** Startup and claim gate: do not let sweeps silently destroy unresolved legacy dependency graphs. */
 export async function assertNoUnreviewedJobs(engine: BrainEngine): Promise<void> {
-  const rows = await engine.executeRaw<{ id: number; submission_authority: unknown }>(
-    `SELECT id, submission_authority FROM minion_jobs
+  const rows = await engine.executeRaw<{ id: number; submission_authority: unknown; authority_type: string | null }>(
+    `SELECT id, submission_authority, jsonb_typeof(submission_authority) AS authority_type FROM minion_jobs
       WHERE status IN ('waiting','active','delayed','waiting-children','paused')
         AND submission_authority IS DISTINCT FROM '{"version":1,"kind":"application"}'::jsonb`);
-  const invalid = rows.filter(row => !parseSubmissionAuthority(row.submission_authority));
+  const invalid = rows.filter(row => row.authority_type !== 'object' || !parseSubmissionAuthority(row.submission_authority));
   if (invalid.length) deny(`${invalid.length} legacy jobs have missing or unsupported authority; stop producers/workers. Review SQL NULL rows with jobs authorize-legacy --ids ...; unsupported non-NULL authority requires matching application/database versions or explicit local cancellation before workers start`);
 }

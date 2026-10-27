@@ -14,8 +14,16 @@ import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { loadRetentionPolicy, withAutomaticRetention } from '../src/core/retention-policy.ts';
 import { runRetentionPurge } from '../src/core/retention-maintenance.ts';
+import { initializeGenericRetentionSweep } from '../src/core/minions/retention-sweep.ts';
 let engine: PGLiteEngine;
-beforeAll(async () => { engine = new PGLiteEngine(); await engine.connect({}); await engine.initSchema(); }, 120_000);
+beforeAll(async () => {
+  engine = new PGLiteEngine(); await engine.connect({}); await engine.initSchema();
+  // Explicit protected installation arrangement for this disposable database;
+  // ordinary maintenance must still refuse missing or corrupt control state.
+  const initialized = await withAutomaticRetention('receipt-history', () => initializeGenericRetentionSweep(engine));
+  if (!('header' in initialized)) throw new Error('Approved retention fixture initialization was held');
+  expect(initialized.header).toMatchObject({ version: 1, afterId: 0, upperId: 0, state: 'running' });
+}, 120_000);
 afterAll(() => engine.disconnect());
 test('synthetic mounted operator policy drives actual engine strict non-default 96h boundary; manual callers still denied', async () => {
   expect(loadRetentionPolicy().state).toBe('approved-window');

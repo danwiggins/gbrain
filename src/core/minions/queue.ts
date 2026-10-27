@@ -4,6 +4,12 @@ import { OperationError } from '../ops/contract.ts';
 import { assertWorkerQueueRow, lockWorkerQueueCall, prepareWorkerQueueCall, readWorkerQueueCall, workerQueueBinding, workerQueuePredicate,
   type WorkerControlRow, type WorkerQueueCall, type WorkerQueueScope } from '../autopilot-service/worker-control-authority.ts';
 import { normalizeServiceControlJson } from '../autopilot-service/queue-control.ts';
+import { assertGenericJobDomain, assertGenericJobKey, genericJobDomainSql } from './generic-domain.ts';
+import { originalGenericAuthority, type GenericAuthorityRow } from './generic-authority.ts';
+import { lockGenericJobGraph } from './generic-graph.ts';
+import { recheckGenericCancelSeeds, selectGenericCancelSeeds } from './generic-cancel.ts';
+import { emptyGenericPruneReport, pruneGenericBatch, conservativeGenericRetentionCutoff, type GenericPruneReport } from './generic-retention.ts';
+import { assertReplaySource, captureReplaySource, lockReplayAuthority, REPLAY_SOURCE_TUPLE, type GenericReplaySource } from './generic-replay.ts';
 /**
  * MinionQueue — Postgres-native job queue inspired by BullMQ.
  *
@@ -54,6 +60,8 @@ export interface TrustedSubmitOpts {
   allowPgliteInlineWorker?: boolean;
   /** Authenticated submit_agent identity, never read from agent job parameters. */
   delegatedClientId?: string;
+  /** Restrictive original-source condition for replay, never user-spread opts. */
+  replaySource?: GenericReplaySource;
 }
 
 const MIGRATION_VERSION = 7;
@@ -269,6 +277,22 @@ export class MinionQueue {
     if (externalParents.length) await this.lockParentsOrdered(tx, externalParents.map(parent_job_id => ({ parent_job_id })), call);
   }
 
+  /** Validate the stored object, then CAS these ORIGINAL bytes at mutation.
+   * No authority normalization or implicit legacy review is persisted. Renewal
+   * keeps both statements on the direct session route with the caller signal.
+   * Protected worker calls pass their controlSingle transaction engine. */
+  private async genericMutationSnapshot(id: number, direct = false, opts?: { signal?: AbortSignal },
+    engine: BrainEngine = this.engine): Promise<{ queue: string; authority: Record<string, unknown> } | null> {
+    const sql = `SELECT queue, submission_authority, jsonb_typeof(submission_authority) AS authority_type
+      FROM minion_jobs WHERE id = $1`;
+    const rows = direct
+      ? await engine.executeRawDirect<{ queue: string; submission_authority: unknown; authority_type: string | null }>(sql, [id], opts)
+      : await engine.executeRaw<{ queue: string; submission_authority: unknown; authority_type: string | null }>(sql, [id]);
+    const row = rows[0];
+    if (!row) return null;
+    return { queue: row.queue, authority: originalGenericAuthority(row) };
+  }
+
   /** Verify minion_jobs table exists (migration v5+). Call before first operation. */
   async ensureSchema(): Promise<void> {
     const ver = await this.engine.getConfig('version');
@@ -302,6 +326,11 @@ export class MinionQueue {
     // canonical form. Without the trim-before-check, `queue.add(' shell ', ...)`
     // would evade the guard and insert a job literally named 'shell'.
     if (currentSubmissionAuthority() && currentSubmissionAuthority()!.kind !== 'application') throw new Error('Remote jobs cannot submit descendant jobs');
+    const parentJobId = opts?.parent_job_id;
+    const idempotencyKey = opts?.idempotency_key;
+    assertGenericJobKey(idempotencyKey);
+    const replaySource = trusted?.replaySource ? structuredClone(trusted.replaySource) : undefined;
+    assertGenericJobDomain({ queue: opts?.queue ?? 'default', submission_authority: trusted?.submissionAuthority ?? APPLICATION_AUTHORITY });
     const authority = parseSubmissionAuthority(trusted?.submissionAuthority ?? APPLICATION_AUTHORITY);
     if (!authority) throw new Error('Unsupported submission authority');
     const delegatedClientId = authority.kind === 'remote_agent' ? authority.principal.id : trusted?.delegatedClientId;
@@ -388,8 +417,8 @@ export class MinionQueue {
     const coalesceActive =
       authority.kind === 'application' &&
       (opts?.coalesce_params ?? policy.coalesceParams) &&
-      !opts?.parent_job_id &&
-      !opts?.idempotency_key &&
+      !parentJobId &&
+      !idempotencyKey &&
       hashablePayload &&
       childStatus === 'waiting';
     let paramHash: string | null = null;
@@ -423,7 +452,16 @@ export class MinionQueue {
 
     const result = await this.engine.transaction(async (tx) => {
       // Client lock spans grant validation, capacity check and insertion.
-      const delegatedLimit = await lockDelegatedSubmission(tx, delegatedClientId, jobName, data);
+      const delegatedLimit = replaySource
+        ? await lockReplayAuthority(tx, replaySource, delegatedClientId, jobName, data)
+        : await lockDelegatedSubmission(tx, delegatedClientId, jobName, data);
+      // Discover every potentially mutated graph before acquiring its first
+      // row lock. A retry may carry a parent in a different component.
+      const keyed = idempotencyKey ? await tx.executeRaw<{ id: number }>(
+        'SELECT id FROM minion_jobs WHERE idempotency_key = $1', [idempotencyKey]) : [];
+      const roots = [...new Set([...(replaySource ? [replaySource.id] : []), ...(parentJobId ? [parentJobId] : []), ...keyed.map(row => Number(row.id))])];
+      if (roots.length) await lockGenericJobGraph(tx, roots, 'owner-admission');
+      if (replaySource) await assertReplaySource(tx, replaySource);
       // 1. Idempotency fast path — if a row already exists for this key, return it
       //    without doing any other work. The unique partial index guarantees
       //    no second row can be inserted with the same non-null key.
@@ -432,18 +470,22 @@ export class MinionQueue {
       //    idempotency slot must be freed so a fresh attempt can be inserted.
       //    We NULL the key (preserving the row for audit) and fall through
       //    to the INSERT path below.
-      if (opts?.idempotency_key) {
+      if (idempotencyKey && keyed.length) {
+        // Re-read the prefetched row under its graph lock. If its key moved,
+        // the INSERT/ON CONFLICT path below preserves the original race behavior.
         const existing = await tx.executeRaw<Record<string, unknown>>(
-          `SELECT * FROM minion_jobs WHERE idempotency_key = $1`,
-          [opts.idempotency_key]
+          `SELECT * FROM minion_jobs WHERE id = $1 AND idempotency_key = $2`,
+          [keyed[0].id, idempotencyKey]
         );
         if (existing.length > 0) {
           const existingJob = rowToMinionJob(existing[0]);
           assertSameAuthority(existingJob.submission_authority, authority);
           if (existingJob.status === 'dead' || existingJob.status === 'cancelled') {
             await tx.executeRaw(
-              `UPDATE minion_jobs SET idempotency_key = NULL WHERE id = $1`,
-              [existingJob.id]
+              `UPDATE minion_jobs SET idempotency_key = NULL WHERE id = $1 AND idempotency_key = $2
+                AND status IN ('dead','cancelled') AND ${genericJobDomainSql()}
+                AND submission_authority = $3::text::jsonb`,
+              [existingJob.id, idempotencyKey, JSON.stringify(existing[0].submission_authority)]
             );
           } else {
             existingJob.coalesced = true;
@@ -640,14 +682,15 @@ export class MinionQueue {
 
       // 2. Parent lock + depth/cap validation
       let depth = 0;
-      if (opts?.parent_job_id) {
+      if (parentJobId) {
         const parentRows = await tx.executeRaw<Record<string, unknown>>(
           `SELECT * FROM minion_jobs WHERE id = $1 FOR UPDATE`,
-          [opts.parent_job_id]
+          [parentJobId]
         );
         if (parentRows.length === 0) {
-          throw new Error(`parent_job_id ${opts.parent_job_id} not found`);
+          throw new Error(`parent_job_id ${parentJobId} not found`);
         }
+        assertGenericJobDomain(parentRows[0] as { queue: unknown; submission_authority: unknown });
         const parent = rowToMinionJob(parentRows[0]);
         if (parent.submission_authority && parent.submission_authority.kind !== 'application') throw new Error('Remote jobs cannot have descendants');
 
@@ -660,11 +703,11 @@ export class MinionQueue {
           const countRows = await tx.executeRaw<{ count: string }>(
             `SELECT count(*)::text as count FROM minion_jobs
              WHERE parent_job_id = $1 AND status NOT IN ('completed','failed','dead','cancelled')`,
-            [opts.parent_job_id]
+            [parentJobId]
           );
           const live = parseInt(countRows[0]?.count ?? '0', 10);
           if (live >= parent.max_children) {
-            throw new Error(`parent ${opts.parent_job_id} already has ${live} live children (max_children=${parent.max_children})`);
+            throw new Error(`parent ${parentJobId} already has ${live} live children (max_children=${parent.max_children})`);
           }
         }
       }
@@ -700,7 +743,7 @@ export class MinionQueue {
       const cols = hasMaxStalled ? `${baseCols}, max_stalled` : baseCols;
       const vals = hasMaxStalled ? `${baseValsWithOwner}, $26` : baseValsWithOwner;
 
-      const insertSql = opts?.idempotency_key
+      const insertSql = idempotencyKey
         ? `INSERT INTO minion_jobs (${cols})
            VALUES (${vals})
            ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
@@ -720,7 +763,7 @@ export class MinionQueue {
         opts?.backoff_delay ?? 1000,
         opts?.backoff_jitter ?? 0.2,
         delayUntil?.toISOString() ?? null,
-        opts?.parent_job_id ?? null,
+        parentJobId ?? null,
         opts?.on_child_fail ?? 'fail_parent',
         depth,
         opts?.max_children ?? null,
@@ -738,7 +781,7 @@ export class MinionQueue {
           : defaultLockDurationMsFor(jobName),
         opts?.remove_on_complete ?? false,
         opts?.remove_on_fail ?? false,
-        opts?.idempotency_key ?? null,
+        idempotencyKey ?? null,
         opts?.quiet_hours ?? null,
         opts?.stagger_key ?? null,
         opts?.private_queue_owner_job_id ?? null,
@@ -752,14 +795,15 @@ export class MinionQueue {
 
       // ON CONFLICT DO NOTHING returns 0 rows — fall back to SELECT to fetch the
       // existing row that won the race.
-      if (inserted.length === 0 && opts?.idempotency_key) {
+      if (inserted.length === 0 && idempotencyKey) {
         const existing = await tx.executeRaw<Record<string, unknown>>(
           `SELECT * FROM minion_jobs WHERE idempotency_key = $1`,
-          [opts.idempotency_key]
+          [idempotencyKey]
         );
         if (existing.length === 0) {
-          throw new Error(`idempotency_key ${opts.idempotency_key} insert returned no row and no existing row found`);
+          throw new Error(`idempotency_key ${idempotencyKey} insert returned no row and no existing row found`);
         }
+        assertGenericJobDomain(existing[0] as { queue: unknown; submission_authority: unknown });
         const raced = rowToMinionJob(existing[0]);
         assertSameAuthority(raced.submission_authority, authority);
         raced.coalesced = true; // third coalesce path: lost the insert race
@@ -770,11 +814,11 @@ export class MinionQueue {
 
       // 4. Flip parent to waiting-children if this is a fresh child insert.
       //    Only transition from non-terminal, non-already-waiting-children states.
-      if (opts?.parent_job_id) {
+      if (parentJobId) {
         await tx.executeRaw(
           `UPDATE minion_jobs SET status = 'waiting-children', updated_at = now()
-           WHERE id = $1 AND status IN ('waiting','active','delayed')`,
-          [opts.parent_job_id]
+           WHERE id = $1 AND status IN ('waiting','active','delayed') AND ${genericJobDomainSql()}`,
+          [parentJobId]
         );
       }
 
@@ -1161,6 +1205,12 @@ export class MinionQueue {
       await this.controlEntry(tx, call);
       if (opts?.workerLease) await this.controlTarget(tx, call, opts.workerLease.id, opts.workerLease.lockToken);
       await this.controlGraph(tx, call, ids);
+      // Foreign/missing seeds never enter discovery or expose graph domain.
+      const seeds = await selectGenericCancelSeeds(tx, ids, rootStatuses, ownerClientId);
+      if (!seeds.length) return [];
+      await lockGenericJobGraph(tx, seeds.map(row => row.id), 'owner-cancel');
+      const authorizedIds = await recheckGenericCancelSeeds(tx, seeds, rootStatuses);
+      if (!authorizedIds.length) return [];
       const rows = await tx.executeRaw<Record<string, unknown>>(
         `WITH RECURSIVE descendants AS (
           SELECT id, 0 AS d FROM minion_jobs
@@ -1188,8 +1238,9 @@ export class MinionQueue {
           updated_at = now()
          WHERE id IN (SELECT id FROM descendants)
            AND status IN ('waiting','active','delayed','waiting-children','paused')
+           AND ${genericJobDomainSql()}
          RETURNING *`,
-        [ids, opts?.reason ?? null, rootStatuses, ownerClientId, ...scope.params]
+        [authorizedIds, opts?.reason ?? null, rootStatuses, ownerClientId, ...scope.params]
       );
       if (rows.length === 0) return [];
       if (this.workerScope && call) for (const row of rows) await assertWorkerQueueRow(tx, this.workerScope, call, row as unknown as WorkerControlRow);
@@ -1224,7 +1275,7 @@ export class MinionQueue {
            SELECT $1, 'minions', $2::jsonb
            WHERE EXISTS (
              SELECT 1 FROM minion_jobs
-             WHERE id = $1 AND status NOT IN ('completed','failed','dead','cancelled')
+             WHERE id = $1 AND ${genericJobDomainSql()} AND status NOT IN ('completed','failed','dead','cancelled')
            )`,
           [parentJobId, childDone]
         );
@@ -1235,7 +1286,7 @@ export class MinionQueue {
       for (const parentId of parentIds) {
         await tx.executeRaw(
           `UPDATE minion_jobs SET status = 'waiting', started_at = NULL, updated_at = now()
-           WHERE id = $1 AND status = 'waiting-children'
+           WHERE id = $1 AND ${genericJobDomainSql()} AND status = 'waiting-children'
              AND NOT EXISTS (
                SELECT 1 FROM minion_jobs
                WHERE parent_job_id = $1
@@ -1335,18 +1386,24 @@ export class MinionQueue {
    */
   async retryJob(id: number): Promise<MinionJob | null> {
     return this.engine.transaction(async tx => {
-      const [prior] = await tx.executeRaw<Record<string, unknown>>('SELECT * FROM minion_jobs WHERE id = $1', [id]);
+      const [prior] = await tx.executeRaw<Record<string, unknown> & GenericAuthorityRow>('SELECT *,jsonb_typeof(submission_authority) AS authority_type FROM minion_jobs WHERE id = $1', [id]);
       if (!prior) return null;
+      const originalAuthority = originalGenericAuthority(prior);
       await authorizeJobExecution(tx, rowToMinionJob(prior));
       if (!await admitDelegatedRetry(tx, id)) return null;
+      await lockGenericJobGraph(tx, [id], 'worker');
+      const [current] = await tx.executeRaw<Record<string, unknown>>('SELECT * FROM minion_jobs WHERE id=$1', [id]);
+      if (!current) return null;
+      await authorizeJobExecution(tx, rowToMinionJob(current));
       const rows = await tx.executeRaw<Record<string, unknown>>(
         `UPDATE minion_jobs SET status = 'waiting', error_text = NULL,
           lock_token = NULL, lock_until = NULL, delay_until = NULL,
           finished_at = NULL, started_at = NULL, attempts_made = 0,
           attempts_started = 0, stalled_counter = 0, updated_at = now()
-         WHERE id = $1 AND status IN ('failed', 'dead')
+         WHERE id = $1 AND status IN ('failed', 'dead') AND ${genericJobDomainSql()}
+           AND submission_authority=$2::jsonb AND queue=$3
          RETURNING *`,
-        [id]
+        [id, originalAuthority, prior.queue]
       );
       return rows.length > 0 ? rowToMinionJob(rows[0]) : null;
     });
@@ -1354,40 +1411,28 @@ export class MinionQueue {
 
   /** Prune old jobs in terminal statuses. Returns count of deleted rows. */
   async prune(opts?: { olderThan?: Date; status?: MinionJobStatus[]; dryRun?: boolean }): Promise<number> {
+    const report = await this.pruneWithReport(opts);
+    return opts?.dryRun ? report.eligible : report.deleted;
+  }
+
+  /** One bounded low-level page. Automatic maintenance uses its separately
+   * reserved durable cursor; this API never claims a whole-inventory sweep. */
+  async pruneWithReport(opts?: { olderThan?: Date; status?: MinionJobStatus[]; dryRun?: boolean; afterId?: number; upperId?: number }): Promise<GenericPruneReport> {
     const statuses = opts?.status ?? ['completed', 'dead', 'cancelled'];
     let olderThan = opts?.olderThan ?? new Date(Date.now() - 30 * 86400000);
+    const decision = currentRetentionDecision('receipt-history');
     if (!opts?.dryRun) {
-      const decision = currentRetentionDecision('receipt-history');
-      if (decision.status === 'retention-held') return 0;
+      if (decision.status === 'retention-held') return emptyGenericPruneReport({ ...opts, status: statuses, olderThan }, true);
       assertAutomaticRetention('receipt-history');
-      olderThan = new Date(Math.min(olderThan.getTime(), Date.now() - decision.hours! * 3600_000));
     }
-
-    // #2712: dryRun counts the would-be-pruned rows without deleting.
-    // Silent-ignoring a safety flag on a delete path is data loss.
-    if (opts?.dryRun) {
-      const rows = await this.engine.executeRaw<{ count: string }>(
-        `SELECT count(*)::text as count FROM minion_jobs
-         WHERE status = ANY($1) AND updated_at < $2
-         AND queue <> ALL($3::text[])
-         AND NOT EXISTS (SELECT 1 FROM minion_attachments a WHERE a.job_id=minion_jobs.id)`,
-        [statuses, olderThan.toISOString(), [EXTRACTION_QUEUE, EXTRACTION_CHILD_QUEUE]]
-      );
-      return parseInt(rows[0]?.count ?? '0', 10);
+    if (decision.status === 'approved-window') {
+      olderThan = new Date(await conservativeGenericRetentionCutoff(this.engine, olderThan, decision.hours));
     }
-
-    const rows = await this.engine.executeRaw<{ count: string }>(
-      `WITH pruned AS (
-         DELETE FROM minion_jobs
-         WHERE status = ANY($1) AND updated_at < $2
-         AND queue <> ALL($3::text[])
-         AND NOT EXISTS (SELECT 1 FROM minion_attachments a WHERE a.job_id=minion_jobs.id)
-         RETURNING id
-       )
-       SELECT count(*)::text as count FROM pruned`,
-      [statuses, olderThan.toISOString(), [EXTRACTION_QUEUE, EXTRACTION_CHILD_QUEUE]]
-    );
-    return parseInt(rows[0]?.count ?? '0', 10);
+    const report = await pruneGenericBatch(this.engine, { ...opts, status: statuses, olderThan });
+    // Legacy numeric dry-run preview remains available under hold, but the
+    // structured report must not suggest current deletion permission.
+    if (decision.status === 'retention-held') report.status = 'retention-held';
+    return report;
   }
 
   /** Get job statistics. */
@@ -1857,6 +1902,10 @@ export class MinionQueue {
     return this.engine.transaction(async (tx) => {
       await this.controlEntry(tx, call);
       await this.controlTarget(tx, call, id, lockToken, true);
+      const graph = await lockGenericJobGraph(tx, [id], 'worker');
+      const target = graph.get(id);
+      if (!target) return null;
+      const originalAuthority = originalGenericAuthority(target);
       // Peek at parent_job_id before the UPDATE so we can lock the parent row
       // FIRST. Without this SELECT FOR UPDATE, two siblings completing
       // concurrently each see the other as still active (pre-commit snapshot
@@ -1877,9 +1926,10 @@ export class MinionQueue {
       const rows = await tx.executeRaw<Record<string, unknown>>(
         `UPDATE minion_jobs SET status = 'completed', result = $1::jsonb,
           finished_at = now(), lock_token = NULL, lock_until = NULL, updated_at = now()
-         WHERE id = $2 AND status = 'active' AND lock_token = $3
+         WHERE id = $2 AND ${genericJobDomainSql()} AND status = 'active' AND lock_token = $3
+           AND submission_authority = $4::jsonb
          RETURNING *`,
-        [result ?? null, id, lockToken]
+        [result ?? null, id, lockToken, originalAuthority]
       );
       if (rows.length === 0) return null;
 
@@ -1894,7 +1944,7 @@ export class MinionQueue {
               tokens_output = tokens_output + $2,
               tokens_cache_read = tokens_cache_read + $3,
               updated_at = now()
-             WHERE id = $4 AND status NOT IN ('completed', 'failed', 'dead', 'cancelled')`,
+             WHERE id = $4 AND ${genericJobDomainSql()} AND status NOT IN ('completed', 'failed', 'dead', 'cancelled')`,
             [completed.tokens_input, completed.tokens_output, completed.tokens_cache_read, completed.parent_job_id]
           );
         }
@@ -1914,7 +1964,7 @@ export class MinionQueue {
            SELECT $1, 'minions', $2::jsonb
            WHERE EXISTS (
              SELECT 1 FROM minion_jobs
-             WHERE id = $1 AND status NOT IN ('completed','failed','dead','cancelled')
+             WHERE id = $1 AND ${genericJobDomainSql()} AND status NOT IN ('completed','failed','dead','cancelled')
            )`,
           [completed.parent_job_id, childDone]
         );
@@ -1925,7 +1975,7 @@ export class MinionQueue {
         // parent in waiting-children forever (v0.15 aggregator fix).
         await tx.executeRaw(
           `UPDATE minion_jobs SET status = 'waiting', started_at = NULL, updated_at = now()
-           WHERE id = $1 AND status = 'waiting-children'
+           WHERE id = $1 AND ${genericJobDomainSql()} AND status = 'waiting-children'
              AND NOT EXISTS (
                SELECT 1 FROM minion_jobs
                WHERE parent_job_id = $1
@@ -1972,6 +2022,10 @@ export class MinionQueue {
     return this.engine.transaction(async (tx) => {
       await this.controlEntry(tx, call);
       await this.controlTarget(tx, call, id, lockToken);
+      const graph = await lockGenericJobGraph(tx, [id], 'worker');
+      const target = graph.get(id);
+      if (!target) return null;
+      const originalAuthority = originalGenericAuthority(target);
       // Lock the parent row first so concurrent sibling completions/failures
       // serialize on the parent — same race fix as completeJob.
       const peek = await tx.executeRaw<{ parent_job_id: number | null }>(
@@ -1994,9 +2048,10 @@ export class MinionQueue {
           finished_at = CASE WHEN $1 IN ('failed', 'dead') THEN now() ELSE NULL END,
           started_at = CASE WHEN $1 = 'delayed' THEN NULL ELSE started_at END,
           lock_token = NULL, lock_until = NULL, updated_at = now()
-         WHERE id = $5 AND status = 'active' AND lock_token = $6
+         WHERE id = $5 AND ${genericJobDomainSql()} AND status = 'active' AND lock_token = $6
+           AND submission_authority = $7::jsonb
          RETURNING *`,
-        [newStatus, errorText, errorText, backoffMs ?? 0, id, lockToken]
+        [newStatus, errorText, errorText, backoffMs ?? 0, id, lockToken, originalAuthority]
       );
       if (rows.length === 0) return null;
 
@@ -2023,7 +2078,7 @@ export class MinionQueue {
            SELECT $1, 'minions', $2::jsonb
            WHERE EXISTS (
              SELECT 1 FROM minion_jobs
-             WHERE id = $1 AND status NOT IN ('completed','failed','dead','cancelled')
+             WHERE id = $1 AND ${genericJobDomainSql()} AND status NOT IN ('completed','failed','dead','cancelled')
            )`,
           [failed.parent_job_id, childDone]
         );
@@ -2032,19 +2087,19 @@ export class MinionQueue {
           await tx.executeRaw(
             `UPDATE minion_jobs SET status = 'failed',
               error_text = $1, finished_at = now(), updated_at = now()
-             WHERE id = $2 AND status = 'waiting-children'`,
+             WHERE id = $2 AND ${genericJobDomainSql()} AND status = 'waiting-children'`,
             [`child job ${failed.id} failed: ${errorText}`, failed.parent_job_id]
           );
         } else if (failed.on_child_fail === 'remove_dep') {
           await tx.executeRaw(
-            `UPDATE minion_jobs SET parent_job_id = NULL, updated_at = now() WHERE id = $1`,
+            `UPDATE minion_jobs SET parent_job_id = NULL, updated_at = now() WHERE id = $1 AND ${genericJobDomainSql()}`,
             [failed.id]
           );
           // After dropping the dep, try to resolve the parent if all OTHER
           // kids are terminal. Terminal set includes 'failed' (v0.15).
           await tx.executeRaw(
             `UPDATE minion_jobs SET status = 'waiting', started_at = NULL, updated_at = now()
-             WHERE id = $1 AND status = 'waiting-children'
+             WHERE id = $1 AND ${genericJobDomainSql()} AND status = 'waiting-children'
                AND NOT EXISTS (
                  SELECT 1 FROM minion_jobs
                  WHERE parent_job_id = $1
@@ -2062,7 +2117,7 @@ export class MinionQueue {
           // via THIS code path still unblocks the parent.
           await tx.executeRaw(
             `UPDATE minion_jobs SET status = 'waiting', started_at = NULL, updated_at = now()
-             WHERE id = $1 AND status = 'waiting-children'
+             WHERE id = $1 AND ${genericJobDomainSql()} AND status = 'waiting-children'
                AND NOT EXISTS (
                  SELECT 1 FROM minion_jobs
                  WHERE parent_job_id = $1
@@ -2114,6 +2169,8 @@ export class MinionQueue {
     backoffMs: number,
   ): Promise<MinionJob | null> {
     return this.controlSingle(id, lockToken, async tx => {
+    const original = await this.genericMutationSnapshot(id, false, undefined, tx);
+    if (!original) return null;
     const rows = await tx.executeRaw<Record<string, unknown>>(
       `UPDATE minion_jobs SET
         status = 'delayed',
@@ -2123,8 +2180,10 @@ export class MinionQueue {
         started_at = NULL,
         lock_token = NULL, lock_until = NULL, updated_at = now()
        WHERE id = $3 AND status = 'active' AND lock_token = $4
+         AND ${genericJobDomainSql()}
+         AND submission_authority = $5::jsonb AND queue = $6
        RETURNING *`,
-      [errorText, backoffMs, id, lockToken],
+      [errorText, backoffMs, id, lockToken, original.authority, original.queue],
     );
     if (rows.length === 0) return null;
     return rowToMinionJob(rows[0]);
@@ -2135,11 +2194,15 @@ export class MinionQueue {
   async updateProgress(id: number, lockToken: string, progress: unknown): Promise<boolean> {
     if (this.workerScope) progress = normalizeServiceControlJson(progress);
     return this.controlSingle(id, lockToken, async tx => {
+    const original = await this.genericMutationSnapshot(id, false, undefined, tx);
+    if (!original) return false;
     const rows = await tx.executeRaw<Record<string, unknown>>(
       `UPDATE minion_jobs SET progress = $1::jsonb, updated_at = now()
        WHERE id = $2 AND status = 'active' AND lock_token = $3
+         AND ${genericJobDomainSql()}
+         AND submission_authority = $4::jsonb AND queue = $5
        RETURNING id`,
-      [progress, id, lockToken]
+      [progress, id, lockToken, original.authority, original.queue]
     );
     return rows.length > 0;
     });
@@ -2170,11 +2233,15 @@ export class MinionQueue {
     // Direct (session-mode) pool — see claim(). The heartbeat that keeps a job
     // alive for minutes cannot run on the transaction pooler without periodic
     // CONNECTION_ENDED drops that look like lock-expiry and orphan the job.
+    const original = await this.genericMutationSnapshot(id, true, opts, tx);
+    if (!original) return false;
     const rows = await tx.executeRawDirect<Record<string, unknown>>(
       `UPDATE minion_jobs SET lock_until = ${clock} + ($1::double precision * interval '1 millisecond'), updated_at = ${clock}
        WHERE id = $2 AND lock_token = $3 AND status = 'active'
+         AND ${genericJobDomainSql()}
+         AND submission_authority = $4::jsonb AND queue = $5
        RETURNING id`,
-      [lockDurationMs, id, lockToken],
+      [lockDurationMs, id, lockToken, original.authority, original.queue],
       opts
     );
     return rows.length > 0;
@@ -2360,99 +2427,112 @@ export class MinionQueue {
    * on_child_fail='continue'/'ignore' doesn't strand the parent.
    */
   async resolveParent(parentId: number): Promise<MinionJob | null> {
-    const rows = await this.engine.executeRaw<Record<string, unknown>>(
-      `UPDATE minion_jobs SET status = 'waiting', started_at = NULL, updated_at = now()
-       WHERE id = $1 AND status = 'waiting-children'
-         AND NOT EXISTS (
-           SELECT 1 FROM minion_jobs
-           WHERE parent_job_id = $1
-             AND status NOT IN ('completed', 'failed', 'dead', 'cancelled')
-         )
-       RETURNING *`,
-      [parentId]
-    );
-    return rows.length > 0 ? rowToMinionJob(rows[0]) : null;
+    return this.engine.transaction(async tx => {
+      const graph = await lockGenericJobGraph(tx, [parentId], 'worker');
+      const target = graph.get(parentId);
+      if (!target) return null;
+      const authority = originalGenericAuthority(target);
+      const rows = await tx.executeRaw<Record<string, unknown>>(
+        `UPDATE minion_jobs SET status = 'waiting', started_at = NULL, updated_at = now()
+         WHERE id = $1 AND status = 'waiting-children' AND ${genericJobDomainSql()}
+           AND submission_authority=$2::jsonb
+           AND NOT EXISTS (
+             SELECT 1 FROM minion_jobs
+             WHERE parent_job_id = $1 AND status NOT IN ('completed', 'failed', 'dead', 'cancelled')
+           ) RETURNING *`, [parentId, authority]);
+      return rows.length > 0 ? rowToMinionJob(rows[0]) : null;
+    });
   }
 
   /** Fail the parent when a child fails with fail_parent policy. */
   async failParent(parentId: number, childId: number, errorText: string): Promise<MinionJob | null> {
-    const rows = await this.engine.executeRaw<Record<string, unknown>>(
-      `UPDATE minion_jobs SET status = 'failed',
-        error_text = $1, finished_at = now(), updated_at = now()
-       WHERE id = $2 AND status = 'waiting-children'
-       RETURNING *`,
-      [`child job ${childId} failed: ${errorText}`, parentId]
-    );
-    return rows.length > 0 ? rowToMinionJob(rows[0]) : null;
+    return this.engine.transaction(async tx => {
+      const graph = await lockGenericJobGraph(tx, [parentId, childId], 'worker');
+      const target = graph.get(parentId);
+      if (!target) return null;
+      const authority = originalGenericAuthority(target);
+      const rows = await tx.executeRaw<Record<string, unknown>>(
+        `UPDATE minion_jobs SET status = 'failed', error_text = $1, finished_at = now(), updated_at = now()
+         WHERE id = $2 AND status = 'waiting-children' AND ${genericJobDomainSql()}
+           AND submission_authority=$3::jsonb RETURNING *`,
+        [`child job ${childId} failed: ${errorText}`, parentId, authority]);
+      return rows.length > 0 ? rowToMinionJob(rows[0]) : null;
+    });
   }
 
   /** Pause a waiting or active job. For active jobs, clears the lock so the worker's
    *  AbortController fires and the handler stops gracefully. */
   async pauseJob(id: number): Promise<MinionJob | null> {
+    const original = await this.genericMutationSnapshot(id);
+    if (!original) return null;
     const rows = await this.engine.executeRaw<Record<string, unknown>>(
       `UPDATE minion_jobs SET status = 'paused',
         lock_token = NULL, lock_until = NULL, updated_at = now()
        WHERE id = $1 AND status IN ('waiting', 'active', 'delayed')
+         AND ${genericJobDomainSql()}
+         AND submission_authority = $2::jsonb AND queue = $3
        RETURNING *`,
-      [id]
+      [id, original.authority, original.queue]
     );
     return rows.length > 0 ? rowToMinionJob(rows[0]) : null;
   }
 
   /** Resume a paused job back to waiting. */
   async resumeJob(id: number): Promise<MinionJob | null> {
-    const prior = await this.getJob(id);
-    if (!prior) return null;
-    await authorizeJobExecution(this.engine, prior);
-    const rows = await this.engine.executeRaw<Record<string, unknown>>(
-      `UPDATE minion_jobs SET status = 'waiting',
-        lock_token = NULL, lock_until = NULL, updated_at = now()
-       WHERE id = $1 AND status = 'paused'
-       RETURNING *`,
-      [id]
-    );
-    return rows.length > 0 ? rowToMinionJob(rows[0]) : null;
+    return this.engine.transaction(async tx => {
+      const [prior] = await tx.executeRaw<Record<string, unknown> & GenericAuthorityRow>(
+        'SELECT *,jsonb_typeof(submission_authority) AS authority_type FROM minion_jobs WHERE id=$1', [id]);
+      if (!prior) return null;
+      const originalAuthority = originalGenericAuthority(prior);
+      await authorizeJobExecution(tx, rowToMinionJob(prior));
+      await lockGenericJobGraph(tx, [id], 'worker');
+      const [current] = await tx.executeRaw<Record<string, unknown>>('SELECT * FROM minion_jobs WHERE id=$1', [id]);
+      if (!current) return null;
+      await authorizeJobExecution(tx, rowToMinionJob(current));
+      const rows = await tx.executeRaw<Record<string, unknown>>(
+        `UPDATE minion_jobs SET status = 'waiting', lock_token = NULL, lock_until = NULL, updated_at = now()
+         WHERE id = $1 AND status = 'paused' AND ${genericJobDomainSql()}
+           AND submission_authority=$2::jsonb AND queue=$3 RETURNING *`,
+        [id, originalAuthority, prior.queue]);
+      return rows.length > 0 ? rowToMinionJob(rows[0]) : null;
+    });
   }
 
   /** Send a message to a job's inbox. Sender must be the parent job or 'admin'. */
   async sendMessage(jobId: number, payload: unknown, sender: string): Promise<InboxMessage | null> {
-    // Validate job exists and is in a messageable state
-    const job = await this.getJob(jobId);
-    if (!job) return null;
-    if (['completed', 'dead', 'cancelled', 'failed'].includes(job.status)) return null;
-
-    // Sender validation: must be parent job ID or 'admin'
-    if (sender !== 'admin' && sender !== String(job.parent_job_id)) {
-      return null;
-    }
-
-    const rows = await this.engine.executeRaw<Record<string, unknown>>(
-      `INSERT INTO minion_inbox (job_id, sender, payload)
-       VALUES ($1, $2, $3)
-       RETURNING *`,
-      [jobId, sender, payload]
-    );
-    return rows.length > 0 ? rowToInboxMessage(rows[0]) : null;
+    return this.engine.transaction(async tx => {
+      const graph = await lockGenericJobGraph(tx, [jobId], 'worker');
+      const job = graph.get(jobId);
+      if (!job || ['completed', 'dead', 'cancelled', 'failed'].includes(job.status)) return null;
+      if (sender !== 'admin' && (job.parent_job_id === null || sender !== String(job.parent_job_id))) return null;
+      const authority = originalGenericAuthority(job);
+      const rows = await tx.executeRaw<Record<string, unknown>>(
+        `INSERT INTO minion_inbox (job_id, sender, payload)
+         SELECT $1,$2,$3 WHERE EXISTS (
+           SELECT 1 FROM minion_jobs WHERE id=$1 AND ${genericJobDomainSql()}
+             AND submission_authority=$4::jsonb AND status NOT IN ('completed','dead','cancelled','failed')
+             AND ($2='admin' OR parent_job_id::text=$2)
+         ) RETURNING *`, [jobId, sender, payload, authority]);
+      return rows.length > 0 ? rowToInboxMessage(rows[0]) : null;
+    });
   }
 
   /** Read unread inbox messages for a job. Token-fenced. Marks messages as read. */
   async readInbox(jobId: number, lockToken: string): Promise<InboxMessage[]> {
-    return this.controlSingle(jobId, lockToken, async tx => {
-    // Verify lock ownership
-    const lockCheck = await tx.executeRaw<{ id: number }>(
-      `SELECT id FROM minion_jobs WHERE id = $1 AND lock_token = $2 AND status = 'active'`,
-      [jobId, lockToken]
-    );
-    if (lockCheck.length === 0) return [];
-
-    const rows = await tx.executeRaw<Record<string, unknown>>(
-      `UPDATE minion_inbox SET read_at = now()
-       WHERE job_id = $1 AND read_at IS NULL
-       RETURNING *`,
-      [jobId]
-    );
-    return rows.map(rowToInboxMessage);
-    });
+    const read = async (tx: BrainEngine): Promise<InboxMessage[]> => {
+      const graph = await lockGenericJobGraph(tx, [jobId], 'worker');
+      const job = graph.get(jobId);
+      if (!job) return [];
+      const authority = originalGenericAuthority(job);
+      const rows = await tx.executeRaw<Record<string, unknown>>(
+        `UPDATE minion_inbox SET read_at=now()
+         WHERE job_id=$1 AND read_at IS NULL AND EXISTS (
+           SELECT 1 FROM minion_jobs WHERE id=$1 AND status='active' AND lock_token=$2
+             AND ${genericJobDomainSql()} AND submission_authority=$3::jsonb
+         ) RETURNING *`, [jobId, lockToken, authority]);
+      return rows.map(rowToInboxMessage);
+    };
+    return this.workerScope ? this.controlSingle(jobId, lockToken, read) : this.engine.transaction(read);
   }
 
   /** Update token counts for a job. Accumulates (adds to existing). Token-fenced. */
@@ -2464,6 +2544,8 @@ export class MinionQueue {
         || Object.values(tokens).some(value => !Number.isSafeInteger(value) || value < 0)) throw new OperationError('invalid_params', 'Invalid native token counts.');
     }
     return this.controlSingle(id, lockToken, async tx => {
+    const original = await this.genericMutationSnapshot(id, false, undefined, tx);
+    if (!original) return false;
     const rows = await tx.executeRaw<Record<string, unknown>>(
       `UPDATE minion_jobs SET
         tokens_input = tokens_input + $1,
@@ -2471,8 +2553,10 @@ export class MinionQueue {
         tokens_cache_read = tokens_cache_read + $3,
         updated_at = now()
        WHERE id = $4 AND status = 'active' AND lock_token = $5
+         AND ${genericJobDomainSql()}
+         AND submission_authority = $6::jsonb AND queue = $7
        RETURNING id`,
-      [tokens.input ?? 0, tokens.output ?? 0, tokens.cache_read ?? 0, id, lockToken]
+      [tokens.input ?? 0, tokens.output ?? 0, tokens.cache_read ?? 0, id, lockToken, original.authority, original.queue]
     );
     return rows.length > 0;
     });
@@ -2552,8 +2636,11 @@ export class MinionQueue {
 
   /** Replay a completed/failed/dead job with optional data overrides. Creates a new job. */
   async replayJob(id: number, dataOverrides?: Record<string, unknown>): Promise<MinionJob | null> {
-    const source = await this.getJob(id);
-    if (!source) return null;
+    const [stored] = await this.engine.executeRaw<Record<string, unknown> & GenericAuthorityRow>(
+      `SELECT *,jsonb_typeof(submission_authority) AS authority_type,${REPLAY_SOURCE_TUPLE}::text AS replay_tuple FROM minion_jobs WHERE id=$1`, [id]);
+    if (!stored) return null;
+    originalGenericAuthority(stored);
+    const source = rowToMinionJob(stored);
     if (!['completed', 'failed', 'dead'].includes(source.status)) return null;
     const authority = await authorizeJobExecution(this.engine, source);
     if (authority.kind !== 'application' && dataOverrides && Object.keys(dataOverrides).length) throw new Error('Remote job replay cannot override accepted data; submit a new job');
@@ -2567,16 +2654,22 @@ export class MinionQueue {
       backoff_type: source.backoff_type,
       backoff_delay: source.backoff_delay,
       backoff_jitter: source.backoff_jitter,
-    }, { submissionAuthority: authority, delegatedClientId: clientId,
+    }, { submissionAuthority: authority, delegatedClientId: clientId, replaySource: captureReplaySource(stored, source),
       allowProtectedSubmit: authority.kind === 'remote_agent' || (authority.kind === 'application' && isProtectedJobName(source.name)) });
   }
 
   /** Remove a child's dependency on its parent. */
   async removeChildDependency(childId: number): Promise<void> {
-    await this.engine.executeRaw(
-      `UPDATE minion_jobs SET parent_job_id = NULL, updated_at = now() WHERE id = $1`,
-      [childId]
-    );
+    return this.engine.transaction(async tx => {
+      const graph = await lockGenericJobGraph(tx, [childId], 'worker');
+      const target = graph.get(childId);
+      if (!target) return;
+      const authority = originalGenericAuthority(target);
+      await tx.executeRaw(
+        `UPDATE minion_jobs SET parent_job_id = NULL, updated_at = now()
+         WHERE id = $1 AND ${genericJobDomainSql()} AND submission_authority=$2::jsonb`,
+        [childId, authority]);
+    });
   }
 
   /**
@@ -2643,56 +2736,70 @@ export class MinionQueue {
       throw new OperationError('permission_denied', 'Reserved extraction artifacts require the authenticated producer.');
     }
 
-    // Verify job exists (FK guarantees this on insert too, but explicit error is clearer)
-    const exists = await this.engine.executeRaw<{ id: number; queue: string }>(
-      `SELECT id,queue FROM minion_jobs WHERE id = $1`,
-      [jobId]
-    );
-    if (exists.length === 0) {
-      throw new Error(`job ${jobId} not found`);
-    }
-    if ([EXTRACTION_QUEUE, EXTRACTION_CHILD_QUEUE].includes(exists[0].queue)) {
-      throw new OperationError('permission_denied', 'Extraction artifacts are owned by their authenticated producer.');
-    }
+    return this.engine.transaction(async tx => {
+      const graph = await lockGenericJobGraph(tx, [jobId], 'worker');
+      const target = graph.get(jobId);
+      if (!target) throw new Error(`job ${jobId} not found`);
+      const authority = originalGenericAuthority(target);
+      // Verify job exists (FK remains authoritative too).
 
-    const existingRows = await this.engine.executeRaw<{ filename: string }>(
-      `SELECT filename FROM minion_attachments WHERE job_id = $1`,
-      [jobId]
-    );
-    const existingFilenames = new Set(existingRows.map(r => r.filename));
+      const exists = await tx.executeRaw<{ id: number; queue: string }>(
+        `SELECT id,queue FROM minion_jobs WHERE id = $1`,
+        [jobId]
+      );
+      if (exists.length === 0) {
+        throw new Error(`job ${jobId} not found`);
+      }
+      if ([EXTRACTION_QUEUE, EXTRACTION_CHILD_QUEUE].includes(exists[0].queue)) {
+        throw new OperationError('permission_denied', 'Extraction artifacts are owned by their authenticated producer.');
+      }
 
-    const result = validateAttachment(input, {
-      maxBytes: this.maxAttachmentBytes,
-      existingFilenames,
+      const existingRows = await tx.executeRaw<{ filename: string }>(
+        `SELECT filename FROM minion_attachments WHERE job_id = $1`,
+        [jobId]
+      );
+      const existingFilenames = new Set(existingRows.map(r => r.filename));
+
+      const result = validateAttachment(input, {
+        maxBytes: this.maxAttachmentBytes,
+        existingFilenames,
+      });
+      if (!result.ok) {
+        throw new Error(`attachment validation failed: ${result.error}`);
+      }
+      const { filename, content_type, bytes, size_bytes, sha256 } = result.normalized;
+      if (filename.startsWith(RESERVED_EXTRACTION_PREFIX)) {
+        throw new OperationError('permission_denied', 'Reserved extraction artifacts require the authenticated producer.');
+      }
+
+      const rows = await tx.executeRaw<Record<string, unknown>>(
+        `INSERT INTO minion_attachments (job_id, filename, content_type, content, size_bytes, sha256)
+         SELECT $1, $2, $3, $4, $5, $6 WHERE EXISTS (
+           SELECT 1 FROM minion_jobs WHERE id=$1 AND ${genericJobDomainSql()} AND submission_authority=$7::jsonb
+         )
+         RETURNING id, job_id, filename, content_type, storage_uri, size_bytes, sha256, created_at`,
+        [jobId, filename, content_type, bytes, size_bytes, sha256, authority]
+      );
+      if (!rows.length) throw new OperationError('permission_denied', 'Attachment target authority changed.');
+      return rowToAttachment(rows[0]);
     });
-    if (!result.ok) {
-      throw new Error(`attachment validation failed: ${result.error}`);
-    }
-    const { filename, content_type, bytes, size_bytes, sha256 } = result.normalized;
-    if (filename.startsWith(RESERVED_EXTRACTION_PREFIX)) {
-      throw new OperationError('permission_denied', 'Reserved extraction artifacts require the authenticated producer.');
-    }
-
-    const rows = await this.engine.executeRaw<Record<string, unknown>>(
-      `INSERT INTO minion_attachments (job_id, filename, content_type, content, size_bytes, sha256)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       RETURNING id, job_id, filename, content_type, storage_uri, size_bytes, sha256, created_at`,
-      [jobId, filename, content_type, bytes, size_bytes, sha256]
-    );
-    return rowToAttachment(rows[0]);
   }
 
   /** List attachments for a job (metadata only, no bytes). */
   async listAttachments(jobId: number): Promise<Attachment[]> {
-    await this.assertGenericAttachmentJob(jobId);
+    const snapshot = await this.assertGenericAttachmentJob(jobId);
+    if (!snapshot) return [];
     const rows = await this.engine.executeRaw<Record<string, unknown>>(
-      `SELECT id, job_id, filename, content_type, storage_uri, size_bytes, sha256, created_at
-       FROM minion_attachments
-       WHERE job_id = $1 AND left(filename,length($2::text))<>$2
-       ORDER BY created_at ASC, id ASC`,
-      [jobId, RESERVED_EXTRACTION_PREFIX]
+      `SELECT j.id AS authorized_job_id,a.id,a.job_id,a.filename,a.content_type,a.storage_uri,a.size_bytes,a.sha256,a.created_at
+       FROM minion_jobs j LEFT JOIN minion_attachments a
+         ON a.job_id=j.id AND left(a.filename,length($2::text))<>$2
+       WHERE j.id=$1 AND ${genericJobDomainSql('j')}
+         AND j.queue=$3 AND j.submission_authority IS NOT DISTINCT FROM $4::text::jsonb
+       ORDER BY a.created_at ASC,a.id ASC`,
+      [jobId, RESERVED_EXTRACTION_PREFIX, snapshot.queue, snapshot.authorityJson]
     );
-    return rows.map(rowToAttachment);
+    if (!rows.length) throw new OperationError('permission_denied', 'Attachment target authority changed.');
+    return rows.filter(row => row.id !== null).map(rowToAttachment);
   }
 
   /**
@@ -2702,14 +2809,17 @@ export class MinionQueue {
   async getAttachment(jobId: number, filename: string): Promise<{ meta: Attachment; bytes: Buffer } | null> {
     if (typeof filename !== 'string') throw new OperationError('invalid_params', 'An attachment filename must be a string.');
     if (filename.startsWith(RESERVED_EXTRACTION_PREFIX)) throw new OperationError('permission_denied', 'Reserved extraction artifacts require the authenticated producer.');
-    await this.assertGenericAttachmentJob(jobId);
+    const snapshot = await this.assertGenericAttachmentJob(jobId);
+    if (!snapshot) return null;
     const rows = await this.engine.executeRaw<Record<string, unknown>>(
-      `SELECT id, job_id, filename, content_type, storage_uri, size_bytes, sha256, created_at, content
-       FROM minion_attachments
-       WHERE job_id = $1 AND filename = $2`,
-      [jobId, filename]
+      `SELECT j.id AS authorized_job_id,a.id,a.job_id,a.filename,a.content_type,a.storage_uri,a.size_bytes,a.sha256,a.created_at,a.content
+       FROM minion_jobs j LEFT JOIN minion_attachments a ON a.job_id=j.id AND a.filename=$2
+       WHERE j.id=$1 AND ${genericJobDomainSql('j')}
+         AND j.queue=$3 AND j.submission_authority IS NOT DISTINCT FROM $4::text::jsonb`,
+      [jobId, filename, snapshot.queue, snapshot.authorityJson]
     );
-    if (rows.length === 0) return null;
+    if (rows.length === 0) throw new OperationError('permission_denied', 'Attachment target authority changed.');
+    if (rows[0].id === null) return null;
     const row = rows[0];
     const meta = rowToAttachment(row);
     const raw = row.content;
@@ -2726,11 +2836,14 @@ export class MinionQueue {
     return { meta, bytes };
   }
 
-  private async assertGenericAttachmentJob(jobId: number): Promise<void> {
-    const [job] = await this.engine.executeRaw<{ queue: string }>('SELECT queue FROM minion_jobs WHERE id=$1', [jobId]);
-    if (job && [EXTRACTION_QUEUE, EXTRACTION_CHILD_QUEUE].includes(job.queue)) {
-      throw new OperationError('permission_denied', 'Extraction artifacts require their authenticated producer.');
-    }
+  private async assertGenericAttachmentJob(jobId: number): Promise<{ queue: string; authorityJson: string | null } | null> {
+    const [job] = await this.engine.executeRaw<GenericAuthorityRow>(
+      'SELECT queue,submission_authority,jsonb_typeof(submission_authority) AS authority_type FROM minion_jobs WHERE id=$1', [jobId]);
+    if (!job) return null;
+    assertGenericJobDomain(job);
+    const authorityJson = job.authority_type === null ? null : JSON.stringify(job.submission_authority);
+    if (authorityJson === undefined) throw new OperationError('permission_denied', 'Malformed attachment authority snapshot.');
+    return { queue: job.queue, authorityJson };
   }
 
   /** Delete an attachment by job + filename. Returns true if a row was removed. */
