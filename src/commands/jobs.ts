@@ -1028,12 +1028,14 @@ export async function runJobs(engineOrNull: BrainEngine | null, args: string[]):
       // silently ignored (the destructive default ran anyway).
       const dryRun = hasFlag(args, '--dry-run');
       if (!dryRun) denyManualPurge();
-      const count = await queue.prune({ olderThan: new Date(Date.now() - days * 86400000), dryRun });
+      const report = await queue.pruneWithReport({ olderThan: new Date(Date.now() - days * 86400000), dryRun });
+      const count = dryRun ? report.eligible : report.deleted;
       if (dryRun) {
         console.log(`[dry-run] Would prune ${count} jobs older than ${days} days. Nothing deleted.`);
       } else {
         console.log(`Pruned ${count} jobs older than ${days} days.`);
       }
+      console.log(`Retention batch: ${report.status}; visited ${report.visited}, candidates ${report.scanned}, eligible ${report.eligible}, deleted ${report.deleted}, excluded ${JSON.stringify(report.excluded)}; more ID scope ${report.remaining ? 'yes' : 'no'}, cursor ${report.nextCursorId}.`);
       break;
     }
 

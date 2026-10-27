@@ -5,6 +5,7 @@ import { assertGenericJobDomain, assertGenericJobKey, genericJobDomainSql } from
 import { originalGenericAuthority, type GenericAuthorityRow } from './generic-authority.ts';
 import { lockGenericJobGraph } from './generic-graph.ts';
 import { recheckGenericCancelSeeds, selectGenericCancelSeeds } from './generic-cancel.ts';
+import { emptyGenericPruneReport, pruneGenericBatch, type GenericPruneReport } from './generic-retention.ts';
 import { assertReplaySource, captureReplaySource, lockReplayAuthority, REPLAY_SOURCE_TUPLE, type GenericReplaySource } from './generic-replay.ts';
 /**
  * MinionQueue — Postgres-native job queue inspired by BullMQ.
@@ -1313,40 +1314,34 @@ export class MinionQueue {
 
   /** Prune old jobs in terminal statuses. Returns count of deleted rows. */
   async prune(opts?: { olderThan?: Date; status?: MinionJobStatus[]; dryRun?: boolean }): Promise<number> {
+    const report = await this.pruneWithReport(opts);
+    return opts?.dryRun ? report.eligible : report.deleted;
+  }
+
+  /** One bounded low-level page. Automatic maintenance uses its separately
+   * reserved durable cursor; this API never claims a whole-inventory sweep. */
+  async pruneWithReport(opts?: { olderThan?: Date; status?: MinionJobStatus[]; dryRun?: boolean; afterId?: number; upperId?: number }): Promise<GenericPruneReport> {
     const statuses = opts?.status ?? ['completed', 'dead', 'cancelled'];
     let olderThan = opts?.olderThan ?? new Date(Date.now() - 30 * 86400000);
+    const decision = currentRetentionDecision('receipt-history');
     if (!opts?.dryRun) {
-      const decision = currentRetentionDecision('receipt-history');
-      if (decision.status === 'retention-held') return 0;
+      if (decision.status === 'retention-held') return emptyGenericPruneReport({ ...opts, status: statuses, olderThan }, true);
       assertAutomaticRetention('receipt-history');
-      olderThan = new Date(Math.min(olderThan.getTime(), Date.now() - decision.hours! * 3600_000));
     }
-
-    // #2712: dryRun counts the would-be-pruned rows without deleting.
-    // Silent-ignoring a safety flag on a delete path is data loss.
-    if (opts?.dryRun) {
-      const rows = await this.engine.executeRaw<{ count: string }>(
-        `SELECT count(*)::text as count FROM minion_jobs
-         WHERE status = ANY($1) AND updated_at < $2
-         AND ${genericJobDomainSql()}
-         AND NOT EXISTS (SELECT 1 FROM minion_attachments a WHERE a.job_id=minion_jobs.id)`,
-        [statuses, olderThan.toISOString()]
-      );
-      return parseInt(rows[0]?.count ?? '0', 10);
+    if (decision.status === 'approved-window') {
+      const [window] = await this.engine.executeRaw<{ cutoff: unknown }>(
+        "SELECT LEAST($1::text::timestamptz,statement_timestamp()-($2::double precision*interval '1 hour'))::text AS cutoff",
+        [olderThan.toISOString(), decision.hours]);
+      if (typeof window?.cutoff !== 'string' || !Number.isFinite(Date.parse(window.cutoff))) {
+        throw new OperationError('permission_denied', 'Generic retention cutoff is unavailable.');
+      }
+      olderThan = new Date(window.cutoff);
     }
-
-    const rows = await this.engine.executeRaw<{ count: string }>(
-      `WITH pruned AS (
-         DELETE FROM minion_jobs
-         WHERE status = ANY($1) AND updated_at < $2
-         AND ${genericJobDomainSql()}
-         AND NOT EXISTS (SELECT 1 FROM minion_attachments a WHERE a.job_id=minion_jobs.id)
-         RETURNING id
-       )
-       SELECT count(*)::text as count FROM pruned`,
-      [statuses, olderThan.toISOString()]
-    );
-    return parseInt(rows[0]?.count ?? '0', 10);
+    const report = await pruneGenericBatch(this.engine, { ...opts, status: statuses, olderThan });
+    // Legacy numeric dry-run preview remains available under hold, but the
+    // structured report must not suggest current deletion permission.
+    if (decision.status === 'retention-held') report.status = 'retention-held';
+    return report;
   }
 
   /** Get job statistics. */
