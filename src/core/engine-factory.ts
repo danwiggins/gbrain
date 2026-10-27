@@ -2,6 +2,8 @@ import { deploymentRuntime } from './persistence/deployment-runtime.ts';
 import type { BrainEngine } from './engine.ts';
 import type { EngineConfig } from './types.ts';
 import { registerChatUsageSink, makeEngineChatUsageSink } from './ai/chat-usage.ts';
+import { installFactoryAutopilotBootstrap } from './autopilot-service/factory-bootstrap.ts';
+import { bindFactoryAutopilotRuntime } from './autopilot-service/runtime.ts';
 
 /**
  * Create an engine instance based on config.
@@ -49,7 +51,15 @@ async function createOperatorEngineInternal(config: EngineConfig): Promise<Brain
 
 /** Ordinary application runtime: compiled policy cannot be selected by config. */
 export async function createEngine(config: EngineConfig): Promise<BrainEngine> {
-  return deploymentRuntime(await createOperatorEngineInternal(config));
+  const engine = await createOperatorEngineInternal(config);
+  // Register before any consumer can start. Bootstrap is lazy: schema/admin
+  // lifecycle can connect without reading owner files or minting credentials.
+  const autopilot = installFactoryAutopilotBootstrap(engine);
+  const disconnect = engine.disconnect.bind(engine);
+  engine.disconnect = async () => { autopilot.close(); await disconnect(); };
+  const facade = deploymentRuntime(engine);
+  bindFactoryAutopilotRuntime(engine, facade, autopilot);
+  return facade;
 }
 /** Explicit isolated schema/bootstrap lifecycle. Never pass to ordinary handlers. */
 export async function createOperatorEngine(config: EngineConfig): Promise<BrainEngine> {
