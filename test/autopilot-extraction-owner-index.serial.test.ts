@@ -217,3 +217,62 @@ test('current read-only status verifies exact retained index without writing or 
   expect(await jobs()).toEqual(beforeJobs); expect(await files()).toEqual(beforeFiles); expect(calls).toBe(0);
   expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE filename=$1', [PLAN_FILE])).toHaveLength(0);
 });
+
+test('wrong configured epoch refuses existing claim without rewriting healthy work; original configuration still succeeds', async () => {
+  const originalService = make(); const started = await originalService.start(bearer, input());
+  const beforeJobs = await jobs(); const beforeFiles = await files();
+  const changed = createRealtimeRecoveryProducer(engine, { enabled: true, approvals: [approval], provider: empty,
+    ownerDomains: [{ ...domain, deploymentEpoch: randomUUID() }] });
+  await expect(changed.claim(bearer)).rejects.toMatchObject({ code: 'recovery_origin_integrity' });
+  expect(await jobs()).toEqual(beforeJobs); expect(await files()).toEqual(beforeFiles); expect(calls).toBe(0);
+  const lease = (await originalService.claim(bearer))!.lease!;
+  expect(lease.jobId).toBe(started.id);
+  expect(await originalService.discover(bearer, lease)).toMatchObject({ state: 'completed', disposition: 'provider-empty' });
+  expect(calls).toBe(1);
+});
+
+test.each(['gateId', 'indexId', 'presenceDigest', 'deploymentEpoch'] as const)('paid result with tampered own %s is own integrity, never quarantine permission', async field => {
+  let parentId = 0;
+  const service = make(async snapshot => {
+    const a = await authority(parentId); const b = a.ownership;
+    if (!b) throw new Error('Expected original native ownership binding');
+    const replacement = field === 'gateId' || field === 'indexId' ? b[field] + 1000000
+      : field === 'deploymentEpoch' ? randomUUID() : '0'.repeat(64);
+    await engine.executeRaw('UPDATE minion_jobs SET submission_authority=jsonb_set(submission_authority,$2::text[],$3::text::jsonb) WHERE id=$1',
+      [parentId, ['ownership', field], JSON.stringify(replacement)]);
+    return empty(snapshot);
+  });
+  const started = await service.start(bearer, input()); parentId = started.id;
+  const bytes = await original(parentId); const lease = (await service.claim(bearer))!.lease!;
+  await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'extraction_integrity' });
+  expect(await service.status(bearer, requestId)).toMatchObject({ state: 'failed', disposition: 'integrity-failure' });
+  expect(await original(parentId)).toEqual(bytes); expect(calls).toBe(1);
+  expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=ANY($2::text[])',
+    [parentId, [PLAN_FILE, QUARANTINE_FILE]])).toHaveLength(0);
+  expect(await engine.executeRaw('SELECT id FROM minion_jobs WHERE parent_job_id=$1', [parentId])).toHaveLength(0);
+});
+
+test.each(['missing-control', 'unindexed-shape'] as const)('refusing oldest %s blocks two claims without leasing or touching a later healthy job', async mode => {
+  const service = make(); const first = await service.start(bearer, input()); const a = await authority(first.id);
+  if (!a.ownership) throw new Error('Expected native indexed first owner');
+  const nextSlug = `input/${randomUUID()}`;
+  await engine.putPage(nextSlug, { type: 'note', title: 'Synthetic healthy later input', compiled_truth:
+    'An independent sufficiently long synthetic decision with evidence for a separate native failure and extraction input.' }, { sourceId: 'default' });
+  await writeFactsAbsorbFailure(engine, nextSlug, new Error('SYNTHETIC_LATER_FAILURE'), 'default');
+  const later = await service.start(bearer, { ...input(), slug: nextSlug, requestId: randomUUID() });
+  if (mode === 'missing-control') await engine.executeRaw('DELETE FROM minion_jobs WHERE id=$1', [a.ownership.indexId]);
+  else {
+    // Direct synthetic reconstruction of an unindexed retained shape. This is
+    // NOT an authorized upgrade/retag or a measured-empty migration claim.
+    await engine.executeRaw("UPDATE minion_jobs SET submission_authority=submission_authority-'ownership' WHERE id=$1", [first.id]);
+  }
+  const beforeJobs = await jobs(); const beforeFiles = await files();
+  for (let poll = 0; poll < 2; poll++) await expect(service.claim(bearer)).rejects.toMatchObject({
+    code: mode === 'missing-control' ? 'recovery_origin_integrity' : 'ownership_domain_unqualified',
+  });
+  expect(await jobs()).toEqual(beforeJobs); expect(await files()).toEqual(beforeFiles); expect(calls).toBe(0);
+  const [healthy] = await engine.executeRaw<{ status: string; claim_generation: string | number; attempts_started: number; lock_token: string | null }>(
+    'SELECT status,claim_generation,attempts_started,lock_token FROM minion_jobs WHERE id=$1', [later.id]);
+  expect(healthy.status).toBe('waiting'); expect(Number(healthy.claim_generation)).toBe(0);
+  expect(healthy.attempts_started).toBe(0); expect(healthy.lock_token).toBeNull();
+});
