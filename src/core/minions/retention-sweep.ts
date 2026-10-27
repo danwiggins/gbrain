@@ -30,9 +30,9 @@ async function captureScope(engine: BrainEngine): Promise<{ header: RetentionSwe
     databaseRole: rows[0].database_role };
 }
 async function readLocked(engine: BrainEngine): Promise<RetentionSweepHeader> {
-  const rows = await engine.executeRaw<{ fingerprint: unknown; completed_keys: unknown }>(
-    'SELECT fingerprint,completed_keys FROM op_checkpoints WHERE op=$1 ORDER BY fingerprint LIMIT 2 FOR UPDATE', [RETENTION_SWEEP_OP]);
-  if (!Array.isArray(rows) || rows.length !== 1 || rows[0].fingerprint !== RETENTION_SWEEP_FINGERPRINT) retentionSweepUnavailable();
+  const rows = await engine.executeRaw<{ fingerprint: unknown; completed_keys: unknown; state_type: unknown }>(
+    'SELECT fingerprint,completed_keys,jsonb_typeof(completed_keys) AS state_type FROM op_checkpoints WHERE op=$1 ORDER BY fingerprint LIMIT 2 FOR UPDATE', [RETENTION_SWEEP_OP]);
+  if (!Array.isArray(rows) || rows.length !== 1 || rows[0].fingerprint !== RETENTION_SWEEP_FINGERPRINT || rows[0].state_type !== 'array') retentionSweepUnavailable();
   const children = await engine.executeRaw('SELECT 1 FROM op_checkpoint_paths WHERE op=$1 LIMIT 1', [RETENTION_SWEEP_OP]);
   if (!Array.isArray(children) || children.length) retentionSweepUnavailable();
   return parseRetentionSweepHeader(rows[0].completed_keys);

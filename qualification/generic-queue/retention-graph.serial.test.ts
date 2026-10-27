@@ -126,7 +126,7 @@ test('the actual ordinary factory cannot initialize the reserved state through i
     await ordinary.initSchema();
     verifyGenericRetentionCatalog(await ordinary.executeRaw<Record<string, unknown>>(GENERIC_RETENTION_CATALOG_SQL));
     // The façade opens a real READ ONLY transaction. Its FOR UPDATE setup
-    // query is denied by PostgreSQL25006 before any control INSERT can land.
+    // query is denied by PostgreSQL SQLSTATE25006 before any control INSERT can land.
     await expect(withAutomaticRetention('receipt-history', () => initializeGenericRetentionSweep(ordinary)))
       .rejects.toMatchObject({ code: '25006' });
     expect(await ordinary.executeRaw('SELECT fingerprint FROM op_checkpoints WHERE op=$1', [RETENTION_SWEEP_OP])).toEqual([]);

@@ -15,8 +15,8 @@ export interface GenericPruneReport {
   scope: { afterId: number; throughId: number; upperId: number; cutoff: string; batchSize: number };
 }
 const TERMINAL = new Set(['completed', 'failed', 'dead', 'cancelled']);
-const META = `id,queue,status,submission_authority,jsonb_typeof(submission_authority) AS authority_type,
-  jsonb_build_object('queue',queue,'authority',submission_authority,'status',status,'updated_at',updated_at)::text AS original_tuple`;
+const TUPLE = "jsonb_build_object('queue',queue,'authority',submission_authority,'status',status,'updated_at',updated_at)::text";
+const META = `id,queue,status,submission_authority,jsonb_typeof(submission_authority) AS authority_type,${TUPLE} AS original_tuple`;
 type Candidate = GenericAuthorityRow & { id: number; status: string; original_tuple: string };
 type Ref = { table: string; column: string; action: 'n' | 'c'; reason: 'connectedJobs' | 'attachments' | 'dependentHistory' };
 // Source-owned lifecycle census. Enumeration below validates it, never widens it.
@@ -170,8 +170,9 @@ export async function pruneGenericBatch(engine: BrainEngine, opts: GenericPruneO
         const currentHours = checkPolicy();
         const deleted = await tx.executeRaw<{ id: number }>(`DELETE FROM minion_jobs WHERE id=$1 AND queue=$2
           AND submission_authority=$3::jsonb AND status=ANY($4::text[]) AND updated_at<$5::text::timestamptz
-          AND $5::text::timestamptz<=statement_timestamp()-($6::double precision*interval '1 hour') RETURNING id`,
-        [row.id, row.queue, row.submission_authority, statuses, report.scope.cutoff, currentHours]);
+          AND $5::text::timestamptz<=statement_timestamp()-($6::double precision*interval '1 hour')
+          AND ${TUPLE}=$7 RETURNING id`,
+        [row.id, row.queue, row.submission_authority, statuses, report.scope.cutoff, currentHours, row.original_tuple]);
         if (!Array.isArray(deleted) || deleted.length !== 1 || id(deleted[0].id) !== row.id) refuse();
         report.deleted++;
       }
