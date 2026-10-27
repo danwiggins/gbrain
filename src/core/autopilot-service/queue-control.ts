@@ -7,7 +7,7 @@ import { isWriteRequestId } from '../persistence/types.ts';
 import type { AutopilotControlService, Lease, RequiredPublication, ScheduleInput, ServiceApproval, ServiceJob, TaskPolicy } from './contracts.ts';
 import { deny, lockService, QUEUE, serviceVerifier, type VerifiedService } from './authority.ts';
 
-interface Authority {
+export interface ServiceTaskAuthority {
   version: 1;
   kind: 'autopilot_service';
   clientId: string;
@@ -18,6 +18,7 @@ interface Authority {
   policy: TaskPolicy;
   publications: readonly RequiredPublication[];
 }
+type Authority = ServiceTaskAuthority;
 interface Row {
   id: number; name: string; status: string; data: Record<string, unknown>;
   submission_authority: Authority; claim_generation: string | number;
@@ -89,12 +90,26 @@ function uuid(value: string): string {
   if (!isWriteRequestId(value)) throw new OperationError('invalid_params', 'A retained UUID is required.');
   return value.toLowerCase();
 }
-function authority(row: Row, v: VerifiedService): Authority {
+export function assertServiceTaskAuthority(row: Pick<Row, 'name' | 'data' | 'submission_authority'>, v: VerifiedService): Authority {
   const a = row.submission_authority;
   if (a?.version !== 1 || a.kind !== 'autopilot_service' || a.clientId !== v.clientId
     || a.sourceId !== v.sourceId || a.policy?.name !== row.name || !v.approval.tasks.some(t => digest(t) === digest(a.policy))
     || a.inputDigest !== digest({ task: row.name, input: row.data, publications: a.publications })) deny('The retained service task authority differs from its original input.');
   return a;
+}
+const authority = assertServiceTaskAuthority;
+
+/** The native journal remains the sole publication completion authority. */
+export async function assertServicePublicationReceipts(tx: BrainEngine, v: VerifiedService, a: ServiceTaskAuthority): Promise<void> {
+  if (a.policy.requiresPublication && !a.publications.length) deny('This task requires authenticated publication evidence.');
+  for (const p of a.publications) {
+    const [native] = await tx.executeRaw<{ state: string; operation: string; source_id: string;
+      source_incarnation: string; slug: string; digest: string }>(
+      'SELECT state,operation,source_id,source_incarnation,slug,digest FROM persistence_requests WHERE principal_kind=$1 AND principal_id=$2 AND request_id=$3::uuid',
+      ['oauth_client', v.clientId, p.requestId]);
+    if (!native || native.state !== 'committed' || native.operation !== p.operation || native.source_id !== a.sourceId
+      || native.source_incarnation !== p.sourceIncarnation || native.slug !== p.slug || native.digest !== p.intentDigest) deny('A required original publication is not authenticated and committed.');
+  }
 }
 function view(row: Row, includeLease = false): ServiceJob {
   const a = row.submission_authority;
@@ -151,17 +166,7 @@ export function createAutopilotControlService(engine: BrainEngine, options: {
       }
       const row = await leased(tx, v, lease);
       const a = row.submission_authority;
-      if (!failure) {
-        if (a.policy.requiresPublication && !a.publications.length) deny('This task requires authenticated publication evidence.');
-        for (const p of a.publications) {
-          const [native] = await tx.executeRaw<{ state: string; operation: string; source_id: string;
-            source_incarnation: string; slug: string; digest: string }>(
-            'SELECT state,operation,source_id,source_incarnation,slug,digest FROM persistence_requests WHERE principal_kind=$1 AND principal_id=$2 AND request_id=$3::uuid',
-            ['oauth_client', v.clientId, p.requestId]);
-          if (!native || native.state !== 'committed' || native.operation !== p.operation || native.source_id !== a.sourceId
-            || native.source_incarnation !== p.sourceIncarnation || native.slug !== p.slug || native.digest !== p.intentDigest) deny('A required original publication is not authenticated and committed.');
-        }
-      }
+      if (!failure) await assertServicePublicationReceipts(tx, v, a);
       const [done] = await tx.executeRaw<Row>(`UPDATE minion_jobs SET status=$2,result=$3::text::jsonb,
         attempts_made=attempts_made+1,finished_at=now(),updated_at=now(),lock_until=NULL,lock_token=NULL WHERE id=$1 RETURNING *`,
         [row.id, failure ? 'failed' : 'completed', JSON.stringify({ claimDigest, ...(failure ? { failure } : { publicationRequestIds: a.publications.map(p => p.requestId) }) })]);

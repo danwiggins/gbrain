@@ -1,6 +1,8 @@
 import { assertAutomaticRetention, currentRetentionDecision, denyManualPurge } from '../retention-policy.ts';
 import { EXTRACTION_CHILD_QUEUE, EXTRACTION_QUEUE, RESERVED_EXTRACTION_PREFIX } from '../autopilot-service/extraction-contract.ts';
 import { OperationError } from '../ops/contract.ts';
+import { assertWorkerQueueRow, lockWorkerQueueCall, prepareWorkerQueueCall, workerQueueBinding, workerQueuePredicate,
+  type WorkerControlRow, type WorkerQueueCall, type WorkerQueueScope } from '../autopilot-service/worker-control-authority.ts';
 /**
  * MinionQueue — Postgres-native job queue inspired by BullMQ.
  *
@@ -182,9 +184,53 @@ export class MinionQueue {
   readonly maxSpawnDepth: number;
   readonly maxAttachmentBytes: number;
 
-  constructor(private engine: BrainEngine, opts: MinionQueueOpts = {}) {
+  constructor(private engine: BrainEngine, opts: MinionQueueOpts = {}, private readonly workerScope?: WorkerQueueScope) {
+    if (workerScope) workerQueueBinding(workerScope); // Reject copied/forged options at runtime.
     this.maxSpawnDepth = opts.maxSpawnDepth ?? DEFAULT_MAX_SPAWN_DEPTH;
     this.maxAttachmentBytes = opts.maxAttachmentBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES;
+  }
+
+  private controlCall(): Promise<WorkerQueueCall | undefined> {
+    return this.workerScope ? prepareWorkerQueueCall(this.workerScope, this.engine) : Promise.resolve(undefined);
+  }
+  private controlPredicate(offset: number, alias: '' | 'j' | 'c' | 'p' = '') {
+    return this.workerScope ? workerQueuePredicate(this.workerScope, offset, alias) : { sql: 'TRUE', params: [] as unknown[] };
+  }
+  private async controlEntry(tx: BrainEngine, call?: WorkerQueueCall): Promise<void> {
+    if (this.workerScope) {
+      if (!call) throw new OperationError('permission_denied', 'Missing native worker transaction authority.');
+      await tx.executeRaw("SELECT set_config('lock_timeout','1000ms',true),set_config('statement_timeout','5000ms',true)");
+      await lockWorkerQueueCall(tx, this.workerScope, call);
+    }
+  }
+  /** Only native methods without their own transaction use this single wrapper. */
+  private async controlSingle<T>(id: number, lockToken: string | undefined, run: (tx: BrainEngine) => Promise<T>): Promise<T> {
+    if (!this.workerScope) return run(this.engine);
+    const call = await this.controlCall();
+    return this.engine.transactionDirect(async tx => {
+      await this.controlEntry(tx, call);
+      await this.controlTarget(tx, call, id, lockToken);
+      return run(tx);
+    });
+  }
+  /** Parent then child, matching the native complete/fail graph lock order. */
+  private async controlTarget(tx: BrainEngine, call: WorkerQueueCall | undefined, id: number,
+    lockToken?: string, completion = false): Promise<void> {
+    if (!this.workerScope) return;
+    if (!call) throw new OperationError('permission_denied', 'Missing native worker call.');
+    const scope = this.controlPredicate(1);
+    const [peek] = await tx.executeRaw<{ parent_job_id: number | null }>(
+      `SELECT parent_job_id FROM minion_jobs WHERE id=$1 AND (${scope.sql})`, [id, ...scope.params]);
+    if (!peek) throw new OperationError('permission_denied', 'This job is outside the protected worker scope.');
+    if (peek.parent_job_id != null) {
+      const [parent] = await tx.executeRaw<WorkerControlRow>(`SELECT * FROM minion_jobs WHERE id=$1 AND (${scope.sql}) FOR UPDATE`, [peek.parent_job_id, ...scope.params]);
+      if (!parent) throw new OperationError('permission_denied', 'The job graph crosses its protected worker scope.');
+      await assertWorkerQueueRow(tx, this.workerScope, call, parent);
+    }
+    const [row] = await tx.executeRaw<WorkerControlRow>(`SELECT * FROM minion_jobs WHERE id=$1 AND (${scope.sql}) FOR UPDATE`, [id, ...scope.params]);
+    if (!row) throw new OperationError('permission_denied', 'This job is outside the protected worker scope.');
+    await assertWorkerQueueRow(tx, this.workerScope, call, row, { lockToken, completion });
+    if (row.parent_job_id !== peek.parent_job_id) throw new OperationError('permission_denied', 'The protected job graph changed.');
   }
 
   /** Verify minion_jobs table exists (migration v5+). Call before first operation. */
@@ -1471,7 +1517,11 @@ export class MinionQueue {
    */
   async claim(lockToken: string, lockDurationMs: number, queue: string, registeredNames: string[]): Promise<MinionJob | null> {
     if (registeredNames.length === 0) return null;
-    await assertNoUnreviewedJobs(this.engine);
+    const call = await this.controlCall();
+    if (!this.workerScope) await assertNoUnreviewedJobs(this.engine);
+    const scope = this.controlPredicate(6);
+    const run = async (engine: BrainEngine) => {
+    await this.controlEntry(engine, call);
 
     // Direct (session-mode) pool: claim opens the lock that renewLock then
     // heartbeats. Both must live on a connection the transaction-mode pooler
@@ -1488,7 +1538,7 @@ export class MinionQueue {
     // submit surfaces clamp already, but a bypass-written row (direct SQL
     // repair, foreign tooling) must not grant a ~24-day lease to a worker
     // that crashes before its first renewal (or a 1ms one that thrashes).
-    const rows = await this.engine.executeRawDirect<Record<string, unknown>>(
+    const rows = await engine.executeRawDirect<Record<string, unknown>>(
       `UPDATE minion_jobs SET
         status = 'active',
         claim_generation = claim_generation + 1,
@@ -1507,14 +1557,20 @@ export class MinionQueue {
        WHERE id = (
          SELECT id FROM minion_jobs
          WHERE queue = $3 AND status = 'waiting' AND submission_authority IS NOT NULL AND name = ANY($4)
+           AND (${scope.sql})
          ORDER BY priority ASC, created_at ASC
          FOR UPDATE SKIP LOCKED
          LIMIT 1
        )
        RETURNING *`,
-      [lockToken, lockDurationMs, queue, registeredNames, HANDLER_DEFAULT_TIMEOUT_MS, HANDLER_DEFAULT_LOCK_DURATION_MS]
+      [lockToken, lockDurationMs, queue, registeredNames, HANDLER_DEFAULT_TIMEOUT_MS, HANDLER_DEFAULT_LOCK_DURATION_MS, ...scope.params]
     );
+    if (rows[0] && this.workerScope && call) await assertWorkerQueueRow(engine, this.workerScope, call, rows[0] as unknown as WorkerControlRow, { lockToken });
     return rows.length > 0 ? rowToMinionJob(rows[0]) : null;
+    };
+    // Only the protected path adds a native transaction; the reserved direct
+    // connection remains the claim/heartbeat lane and no nested TX is invented.
+    return this.workerScope ? this.engine.transactionDirect(run) : run(this.engine);
   }
 
   /**
@@ -1732,7 +1788,10 @@ export class MinionQueue {
    * stranding the parent in waiting-children forever.
    */
   async completeJob(id: number, lockToken: string, result?: Record<string, unknown>): Promise<MinionJob | null> {
+    const call = await this.controlCall();
     return this.engine.transaction(async (tx) => {
+      await this.controlEntry(tx, call);
+      await this.controlTarget(tx, call, id, lockToken, true);
       // Peek at parent_job_id before the UPDATE so we can lock the parent row
       // FIRST. Without this SELECT FOR UPDATE, two siblings completing
       // concurrently each see the other as still active (pre-commit snapshot
@@ -1844,7 +1903,10 @@ export class MinionQueue {
     newStatus: 'delayed' | 'failed' | 'dead',
     backoffMs?: number
   ): Promise<MinionJob | null> {
+    const call = await this.controlCall();
     return this.engine.transaction(async (tx) => {
+      await this.controlEntry(tx, call);
+      await this.controlTarget(tx, call, id, lockToken);
       // Lock the parent row first so concurrent sibling completions/failures
       // serialize on the parent — same race fix as completeJob.
       const peek = await tx.executeRaw<{ parent_job_id: number | null }>(
@@ -1986,7 +2048,8 @@ export class MinionQueue {
     errorText: string,
     backoffMs: number,
   ): Promise<MinionJob | null> {
-    const rows = await this.engine.executeRaw<Record<string, unknown>>(
+    return this.controlSingle(id, lockToken, async tx => {
+    const rows = await tx.executeRaw<Record<string, unknown>>(
       `UPDATE minion_jobs SET
         status = 'delayed',
         error_text = $1,
@@ -2000,17 +2063,20 @@ export class MinionQueue {
     );
     if (rows.length === 0) return null;
     return rowToMinionJob(rows[0]);
+    });
   }
 
   /** Update job progress (token-fenced). */
   async updateProgress(id: number, lockToken: string, progress: unknown): Promise<boolean> {
-    const rows = await this.engine.executeRaw<Record<string, unknown>>(
+    return this.controlSingle(id, lockToken, async tx => {
+    const rows = await tx.executeRaw<Record<string, unknown>>(
       `UPDATE minion_jobs SET progress = $1::jsonb, updated_at = now()
        WHERE id = $2 AND status = 'active' AND lock_token = $3
        RETURNING id`,
       [progress, id, lockToken]
     );
     return rows.length > 0;
+    });
   }
 
   /**
@@ -2031,10 +2097,12 @@ export class MinionQueue {
     lockDurationMs: number,
     opts?: { signal?: AbortSignal },
   ): Promise<boolean> {
+    if (opts?.signal?.aborted) throw new DOMException('aborted', 'AbortError');
+    return this.controlSingle(id, lockToken, async tx => {
     // Direct (session-mode) pool — see claim(). The heartbeat that keeps a job
     // alive for minutes cannot run on the transaction pooler without periodic
     // CONNECTION_ENDED drops that look like lock-expiry and orphan the job.
-    const rows = await this.engine.executeRawDirect<Record<string, unknown>>(
+    const rows = await tx.executeRawDirect<Record<string, unknown>>(
       `UPDATE minion_jobs SET lock_until = now() + ($1::double precision * interval '1 millisecond'), updated_at = now()
        WHERE id = $2 AND lock_token = $3 AND status = 'active'
        RETURNING id`,
@@ -2042,6 +2110,7 @@ export class MinionQueue {
       opts
     );
     return rows.length > 0;
+    });
   }
 
   /**
