@@ -12,8 +12,8 @@ import { GBrainOAuthProvider } from '../src/core/oauth-provider.ts';
 import { sqlQueryForEngine } from '../src/core/sql-query.ts';
 import { hashToken } from '../src/core/utils.ts';
 import { createExtractionProducer } from '../src/core/autopilot-service/extraction-producer.ts';
-import type { ExtractionApproval } from '../src/core/autopilot-service/extraction-contract.ts';
-import { createPreparedFactAdapter } from '../src/core/persistence/extracted-fact-admission.ts';
+import type { ExtractionApproval, ExtractionProvider } from '../src/core/autopilot-service/extraction-contract.ts';
+import { createPreparedFactAdapter, readOriginalExtractionPlan } from '../src/core/persistence/extracted-fact-admission.ts';
 import { PREPARED_FACT_FILE, type PreparedFactAdapter, type PreparedFactOwner, type PreparedFactRefs } from '../src/core/persistence/extracted-fact-contract.ts';
 import { getWriteRequest, admitWrite, claimNextWrite } from '../src/core/persistence/journal.ts';
 import { waitForWrite, disposePersistenceConsumer, startPersistenceConsumer } from '../src/core/persistence/service.ts';
@@ -218,3 +218,41 @@ test('two real same-input fenced facts advance only through exact committed pred
   expect(await engine.executeRaw('SELECT * FROM minion_attachments WHERE filename=$1 ORDER BY id', [PREPARED_FACT_FILE])).toEqual(before);
   expect((await engine.readPageSnapshot(original.page.slug, { sourceId: 'default' }))!.revision).toBe(current.revision);
 });
+
+for (const disposition of ['provider-empty', 'native-skipped', 'provider-failed'] as const) {
+  test(`canonical zero-child parent proof remains readonly and truthful: ${disposition}`, async () => {
+    const slug = disposition === 'native-skipped' ? 'input/empty' : 'input/original';
+    if (disposition === 'native-skipped') {
+      await engine.putPage(slug, { type: 'note', title: 'Empty input', compiled_truth: '' }, { sourceId: 'default' });
+    }
+    const approval: ExtractionApproval = { clientId, sourceId: 'default', roles: ['scheduler', 'worker'],
+      task: 'zero-child-facts', inputPrefixes: ['input/'], recipe: { version: 1, model: 'synthetic:fixed',
+        maxFacts: 2, maxTokens: 1000, promptAppendix: null, junkFilter: true,
+        notability: ['high'], visibility: 'private', provenance: 'synthetic:zero-child' } };
+    let provider: ExtractionProvider | undefined;
+    if (disposition === 'provider-empty') provider = async () => ({ ok: true, completion: 'provider', facts: [] });
+    if (disposition === 'provider-failed') provider = async () => ({ ok: false, reason: 'provider_error' });
+    // The skipped case exercises the actual native empty-input path, without
+    // an injected provider or any paid transport.
+    const producer = createExtractionProducer(engine, { enabled: true, approvals: [approval], ...(provider ? { provider } : {}) });
+    const parent = await producer.start(bearer, { requestId: randomUUID(), task: approval.task, slug });
+    const lease = (await producer.claim(bearer))!.lease!;
+    const ready = await producer.discover(bearer, lease);
+    expect(ready.factCount ?? 0).toBe(0);
+    const jobs = await engine.executeRaw('SELECT * FROM minion_jobs ORDER BY id');
+    const artifacts = await engine.executeRaw('SELECT * FROM minion_attachments ORDER BY id');
+    const proof = await engine.transaction(tx => readOriginalExtractionPlan(tx, parent.id, ready.planDigest!, ready.snapshotDigest));
+    expect(proof.roster).toEqual([]); expect(proof.plan.reservations).toEqual([]);
+    if (disposition === 'provider-failed') {
+      expect(proof.plan.outcome).toEqual({ ok: false, reason: 'provider_error' });
+      expect(proof.parent.status).toBe('failed');
+    } else {
+      expect(proof.plan.outcome).toMatchObject({ ok: true, completion: disposition === 'native-skipped' ? 'skipped' : 'provider', facts: [] });
+      expect(proof.parent.status).toBe('completed');
+    }
+    await expect(readOriginalExtractionPlan(engine, parent.id, 'b'.repeat(64), ready.snapshotDigest)).rejects.toMatchObject({ code: 'extraction_integrity' });
+    expect(await engine.executeRaw('SELECT * FROM minion_jobs ORDER BY id')).toEqual(jobs);
+    expect(await engine.executeRaw('SELECT * FROM minion_attachments ORDER BY id')).toEqual(artifacts);
+    expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
+  });
+}
