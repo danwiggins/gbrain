@@ -5,6 +5,7 @@ import { assertWorkerQueueRow, lockWorkerQueueCall, prepareWorkerQueueCall, read
   type WorkerControlRow, type WorkerQueueCall, type WorkerQueueScope } from '../autopilot-service/worker-control-authority.ts';
 import { normalizeServiceControlJson } from '../autopilot-service/queue-control.ts';
 import { issueWorkerExecutionPermit, type WorkerExecutionPermit } from '../autopilot-service/worker-extraction-permit.ts';
+import { verifyWorkerTaskCompletion } from '../autopilot-service/worker-completion.ts';
 /**
  * MinionQueue — Postgres-native job queue inspired by BullMQ.
  *
@@ -212,11 +213,11 @@ export class MinionQueue {
     }
     normalizeServiceControlJson(token);
   }
-  private async controlEntry(tx: BrainEngine, call?: WorkerQueueCall): Promise<void> {
+  private async controlEntry(tx: BrainEngine, call?: WorkerQueueCall, sourceWrite = false): Promise<void> {
     if (this.workerScope) {
       if (!call) throw new OperationError('permission_denied', 'Missing native worker transaction authority.');
       await tx.executeRaw("SELECT set_config('lock_timeout','1000ms',true),set_config('statement_timeout','5000ms',true)");
-      await lockWorkerQueueCall(tx, this.workerScope, call);
+      await lockWorkerQueueCall(tx, this.workerScope, call, sourceWrite);
     }
   }
   /** Only native methods without their own transaction use this single wrapper. */
@@ -1856,8 +1857,9 @@ export class MinionQueue {
     if (this.workerScope && result !== undefined) result = normalizeServiceControlJson(result);
     const call = await this.controlCall();
     return this.engine.transaction(async (tx) => {
-      await this.controlEntry(tx, call);
+      await this.controlEntry(tx, call, true);
       await this.controlTarget(tx, call, id, lockToken, true);
+      if (this.workerScope && call) await verifyWorkerTaskCompletion(this.engine, tx, this.workerScope, call, id, lockToken);
       // Peek at parent_job_id before the UPDATE so we can lock the parent row
       // FIRST. Without this SELECT FOR UPDATE, two siblings completing
       // concurrently each see the other as still active (pre-commit snapshot

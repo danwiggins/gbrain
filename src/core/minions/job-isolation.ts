@@ -37,6 +37,7 @@ import { readFile, stat } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { UnrecoverableError } from './types.ts';
 import { RateLeaseUnavailableError } from './handlers/subagent.ts';
+import { WorkerTaskParkedError } from '../autopilot-service/worker-task-parked.ts';
 
 /** Grace between group-SIGTERM and group-SIGKILL on abort. Deliberately
  *  inside the worker's 30s force-evict window so the evict path stays a
@@ -69,7 +70,7 @@ export const CHILD_ENV = {
   childPoolSize: 'GBRAIN_JOB_CHILD_POOL_SIZE',
 } as const;
 
-export type ChildErrorKind = 'unrecoverable' | 'rate_lease' | 'generic';
+export type ChildErrorKind = 'unrecoverable' | 'rate_lease' | 'worker_parked' | 'generic';
 
 export type ChildOutcome =
   | { outcome: 'success'; result: unknown }
@@ -79,10 +80,14 @@ export type ChildOutcome =
       message: string;
       stack?: string;
       lease?: { key: string; active: number; max: number };
+      parkedReason?: string;
     };
 
 /** Child-side: classify a handler throw into the wire shape. */
 export function encodeHandlerError(err: unknown): ChildOutcome {
+  if (err instanceof WorkerTaskParkedError) {
+    return { outcome: 'error', errorKind: 'worker_parked', message: err.message, parkedReason: err.reason };
+  }
   if (err instanceof RateLeaseUnavailableError) {
     return {
       outcome: 'error',
@@ -111,6 +116,7 @@ export function encodeHandlerError(err: unknown): ChildOutcome {
  * file is same-user-written but a malformed kind must not crash the worker).
  */
 export function reconstructHandlerError(o: Extract<ChildOutcome, { outcome: 'error' }>): Error {
+  if (o.errorKind === 'worker_parked') return new WorkerTaskParkedError(o.parkedReason);
   if (o.errorKind === 'rate_lease' && o.lease) {
     return new RateLeaseUnavailableError(o.lease.key, o.lease.active, o.lease.max);
   }
@@ -171,11 +177,14 @@ export function parseChildOutcome(raw: string, size: number, maxBytes = CHILD_OU
     const errorKind =
       kind === 'unrecoverable' ? 'unrecoverable'
       : kind === 'rate_lease' && leaseValid ? 'rate_lease'
+      : kind === 'worker_parked' && typeof (o as { parkedReason?: unknown }).parkedReason === 'string'
+        && /^[a-z][a-z0-9_-]{0,79}$/.test((o as { parkedReason: string }).parkedReason) ? 'worker_parked'
       : 'generic';
     return {
       outcome: 'error',
       errorKind,
       message: (o as { message: string }).message,
+      ...(errorKind === 'worker_parked' ? { parkedReason: (o as { parkedReason: string }).parkedReason } : {}),
       ...((o as { stack?: unknown }).stack && typeof (o as { stack?: unknown }).stack === 'string'
         ? { stack: (o as { stack: string }).stack }
         : {}),

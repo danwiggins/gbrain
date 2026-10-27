@@ -16,6 +16,7 @@ import type { BrainEngine } from '../engine.ts';
 import type { MinionQueue } from './queue.ts';
 import type { MinionJob, MinionJobContext, TokenUpdate } from './types.ts';
 import type { WorkerJobContextControl } from '../autopilot-service/worker-control-contract.ts';
+import { WorkerTaskParkedError } from '../autopilot-service/worker-task-parked.ts';
 
 /** Protected worker/child path: no engine or credential is given to a handler. */
 export function buildControlledJobContext(
@@ -39,6 +40,16 @@ export function buildControlledJobContext(
     log: message => control.appendLog(job.id, lockToken, message),
     isActive: () => control.isActive(job.id, lockToken),
     readInbox: () => control.readInbox(job.id, lockToken),
+    runProtectedExtraction: async () => {
+      const result = await control.runExtraction(job.id, lockToken, signal, shutdownSignal);
+      if (result.state === 'parked') throw new WorkerTaskParkedError(result.reason);
+      return result;
+    },
+    runProtectedEmbeddingMaintenance: async () => {
+      const result = await control.runEmbeddingMaintenance(job.id, lockToken, signal, shutdownSignal);
+      if (result.state === 'parked') throw new WorkerTaskParkedError(result.reason);
+      return result;
+    },
   };
 }
 

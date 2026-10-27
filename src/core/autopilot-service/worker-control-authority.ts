@@ -69,9 +69,12 @@ export async function prepareWorkerQueueCall(scope: WorkerQueueScope, engine: Br
   return call;
 }
 /** Acquire S -> A -> individual token at the actual native transaction entry. */
-export async function lockWorkerQueueCall(tx: BrainEngine, scope: WorkerQueueScope, call: WorkerQueueCall): Promise<void> {
+export async function lockWorkerQueueCall(tx: BrainEngine, scope: WorkerQueueScope, call: WorkerQueueCall, sourceWrite = false): Promise<void> {
   const { verified } = callState(scope, call);
   const current = state(scope);
+  // Completion may stamp fixed source freshness. Acquire stronger S BEFORE A,
+  // rather than upgrading a shared source lock after another waiter holds S.
+  if (sourceWrite) await tx.executeRaw('SELECT id FROM sources WHERE id=$1 FOR NO KEY UPDATE', [verified.sourceId]);
   if (await lockService(tx, verified) !== current.approval.sourceIncarnation) return deny('The protected worker source was replaced.');
 }
 /** Status has a read-only current authorization point, never a lease/control write. */

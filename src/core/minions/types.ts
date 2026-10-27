@@ -293,6 +293,9 @@ export interface MinionJobContext {
   isActive(): Promise<boolean>;
   /** Read unread inbox messages (marks as read). */
   readInbox(): Promise<InboxMessage[]>;
+  /** Available only on the authenticated native worker context. No routing/body selectors. */
+  runProtectedExtraction?(): Promise<import('../autopilot-service/worker-extraction-permit.ts').WorkerExtractionResult>;
+  runProtectedEmbeddingMaintenance?(): Promise<import('../autopilot-service/worker-extraction-permit.ts').WorkerEmbeddingMaintenanceResult>;
 }
 
 export type MinionHandler = (job: MinionJobContext) => Promise<unknown>;

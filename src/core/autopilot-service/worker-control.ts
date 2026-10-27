@@ -9,6 +9,7 @@ import { serviceVerifier } from './authority.ts';
 import { createExtractionProducer } from './extraction-producer.ts';
 import { ownerDomainConfig } from './extraction-owner-index.ts';
 import { normalizeServiceControlJson } from './queue-control.ts';
+import { runWorkerExtractionPump, runWorkerEmbeddingMaintenancePump } from './worker-extraction-permit.ts';
 import { createWorkerQueueScope, lockWorkerQueueCall, prepareWorkerQueueCall, readWorkerQueueCall,
   workerQueueBinding, workerQueuePredicate, type WorkerQueueScope } from './worker-control-authority.ts';
 import { validateWorkerPrivateInventory, type WorkerPrivateDomains } from './worker-private-inventory.ts';
@@ -129,6 +130,10 @@ export function createWorkerControlPort(engine: BrainEngine, options: {
     updateTokens: (...args) => native(() => required().updateTokens(...args)),
     readInbox: (...args) => native(() => required().readInbox(...args)),
     authorizeExecution: (...args) => native(() => required().authorizeWorkerExecution(...args)),
+    runExtraction: (id, token, signal, shutdown) => native(async () =>
+      runWorkerExtractionPump(engine, await required().prepareWorkerExtraction(id, token), signal, shutdown)),
+    runEmbeddingMaintenance: (id, token, signal, shutdown) => native(async () =>
+      runWorkerEmbeddingMaintenancePump(engine, await required().prepareWorkerExtraction(id, token), signal, shutdown)),
     readClaimedJob: (...args) => native(() => required().readClaimedWorkerJob(...args)),
     appendLog: (...args) => native(() => required().appendWorkerLog(...args)),
     isActive: (...args) => native(() => required().isWorkerJobActive(...args)),

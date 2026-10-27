@@ -2,6 +2,7 @@ import type { TaskPolicy } from './contracts.ts';
 import type { MinionQueue } from '../minions/queue.ts';
 import type { MinionJob } from '../minions/types.ts';
 import type { runWaitingTtlTick } from '../minions/admission.ts';
+import type { WorkerExtractionResult, WorkerEmbeddingMaintenanceResult } from './worker-extraction-permit.ts';
 
 /** Protected deployment configuration; never inferred from job data or caller flags. */
 export interface WorkerControlApproval {
@@ -51,6 +52,8 @@ export interface WorkerControlPort extends Pick<MinionQueue,
 > {
   startup(input: WorkerStartupInput): Promise<WorkerStartupState>;
   authorizeExecution(id: number, lockToken: string): Promise<void>;
+  runExtraction(id: number, lockToken: string, signal?: AbortSignal, shutdownSignal?: AbortSignal): Promise<WorkerExtractionResult>;
+  runEmbeddingMaintenance(id: number, lockToken: string, signal?: AbortSignal, shutdownSignal?: AbortSignal): Promise<WorkerEmbeddingMaintenanceResult>;
   readClaimedJob(id: number, lockToken: string): Promise<MinionJob | null>;
   appendLog(id: number, lockToken: string, message: string | Record<string, unknown>): Promise<void>;
   isActive(id: number, lockToken: string): Promise<boolean>;
@@ -61,4 +64,4 @@ export interface WorkerControlPort extends Pick<MinionQueue,
 
 /** All mutable JobContext callbacks use the same finite authenticated port. */
 export type WorkerJobContextControl = Pick<WorkerControlPort,
-  'updateProgress' | 'updateTokens' | 'appendLog' | 'isActive' | 'readInbox'>;
+  'updateProgress' | 'updateTokens' | 'appendLog' | 'isActive' | 'readInbox' | 'runExtraction' | 'runEmbeddingMaintenance'>;
