@@ -2,7 +2,8 @@
 
 The base is qualified source b690777d657cb2982acdd3368814e6571e6badc9,
 schema 159. Current work contains a closed source-derived inventory and native
-read-only catalog capture/metadata validation. It does not export data, import, activate serving, replay a
+read-only catalog capture/metadata validation and a low-level full row-image
+capture. It does not publish a qualified export, import, activate serving, replay a
 request, initialize recovery state, or qualify G5. No production data belongs
 in this repository or its tests.
 
@@ -27,8 +28,27 @@ must remain exact. Ordinary API resubmission would generate different revisions
 and is not recovery. Missing compacted/GC material or unknown pending outcomes
 keeps serving fenced. No old145 rollback is allowed after an acknowledged write.
 
-The new tests are pure metadata checks. They have not executed at this checkpoint;
+Row capture uses one ordered native `TYPE::text` value per column inside a JSON
+string/null array. It validates this envelope without re-encoding row values,
+casting a
+whole row to JSONB, select only newer sequence IDs, or deduplicate equal rows.
+This retains JSON-column whitespace/duplicate keys, bigint/numeric precision,
+bytea and microsecond timestamp text. Native round-trip testing is still needed.
+`ONLY` captures partition/inheritance storage once per physical table; provider
+tables and materialized views remain explicit. Foreign tables currently refuse
+because their remote snapshot consistency has no qualified adapter. RLS-filtered
+reads refuse rather than exporting a role-visible subset.
+
+The row reader rechecks actual read-only/RR state, snapshot, schema, brain and
+UTF8 encoding. It requires empty private caller-owned POSIX staging, writes
+bounded 0600 streams, and preserves failed partial captures. Sequence values are
+separate because they are not MVCC: these reads do not prove writer quiescence.
+No importer may treat this capture as a complete or authenticated recovery
+package. External assets, pending-family closure, producer quiescence and
+concurrent-DDL exclusion are still unqualified prerequisites.
+
+The new tests are pure metadata/encoding checks. They have not executed at this checkpoint;
 Ubuntu/native execution remains separately scheduled. The inventory supplies no
-row mutation, filesystem, credential or administration capability. The fixed
+row mutation, credential or administration capability. The fixed
 catalog SQL requires an actual read-only repeatable-read transaction and has
 not executed at this checkpoint.
