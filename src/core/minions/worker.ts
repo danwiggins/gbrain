@@ -47,7 +47,8 @@ import {
   type DbProbeResult,
   type PoolDiagnostics,
 } from './db-probe.ts';
-import { buildJobContext } from './job-context.ts';
+import { buildControlledJobContext, buildJobContext } from './job-context.ts';
+import type { WorkerControlPort } from '../autopilot-service/worker-control-contract.ts';
 import {
   runJobInChild,
   ChildSpawnInfraError,
@@ -188,7 +189,10 @@ export interface MinionWorker {
 }
 
 export class MinionWorker extends EventEmitter {
-  private queue: MinionQueue;
+  private queue: MinionQueue | WorkerControlPort;
+  private readonly legacyQueue?: MinionQueue;
+  private readonly workerControl?: WorkerControlPort;
+  private protectedNames?: ReadonlySet<string>;
   private handlers = new Map<string, MinionHandler>();
   private running = false;
   /** Log the pause/resume transition once each, not every poll. */
@@ -258,13 +262,18 @@ export class MinionWorker extends EventEmitter {
 
   constructor(
     private engine: BrainEngine,
-    opts?: MinionWorkerOpts & MinionQueueOpts,
+    opts?: MinionWorkerOpts & MinionQueueOpts & { workerControl?: WorkerControlPort },
   ) {
     super();
-    this.queue = new MinionQueue(engine, {
-      maxSpawnDepth: opts?.maxSpawnDepth,
-      maxAttachmentBytes: opts?.maxAttachmentBytes,
-    });
+    this.workerControl = opts?.workerControl;
+    if (this.workerControl) this.queue = this.workerControl;
+    else {
+      this.legacyQueue = new MinionQueue(engine, {
+        maxSpawnDepth: opts?.maxSpawnDepth,
+        maxAttachmentBytes: opts?.maxAttachmentBytes,
+      });
+      this.queue = this.legacyQueue;
+    }
     let cores = 0;
     try { cores = cpus().length; } catch { /* telemetry best-effort */ }
     this.cpuCores = cores;
@@ -338,7 +347,7 @@ export class MinionWorker extends EventEmitter {
 
   /** Get registered handler names (used by claim query). */
   get registeredNames(): string[] {
-    return Array.from(this.handlers.keys());
+    return Array.from(this.handlers.keys()).filter(name => !this.workerControl || this.protectedNames?.has(name));
   }
 
   /**
@@ -381,8 +390,21 @@ export class MinionWorker extends EventEmitter {
       throw new Error('No handlers registered. Call worker.register(name, handler) before start().');
     }
 
-    await this.queue.ensureSchema();
-    await assertNoUnreviewedJobs(this.engine);
+    if (this.workerControl) {
+      // Child bootstrap must be implemented before the protected path can
+      // support process isolation; never fall back to generic child authority.
+      if (this.opts.jobIsolation === 'process') throw new Error('Protected worker process bootstrap is not supported.');
+      const state = await this.workerControl.startup({ queue: this.opts.queue, registeredNames: Array.from(this.handlers.keys()) });
+      if (state.state !== 'ready') throw new Error(`Protected worker startup refused: ${state.code}`);
+      if (state.protocol !== 'worker-control-v1' || state.queue !== this.opts.queue || !/^[0-9a-f]{64}$/.test(state.bindingDigest)
+        || !state.supportedNames.length || new Set(state.supportedNames).size !== state.supportedNames.length
+        || state.supportedNames.some(name => !this.handlers.has(name))) throw new Error('Invalid protected worker readiness proof.');
+      this.protectedNames = new Set(state.supportedNames);
+    } else {
+      if (!this.legacyQueue) throw new Error('Worker control is unavailable.');
+      await this.legacyQueue.ensureSchema();
+      await assertNoUnreviewedJobs(this.engine);
+    }
     this.running = true;
     // R2-9 lifecycle: (re-)enable the event-loop-delay histogram for this
     // run; stop() disables it so embedding hosts / test suites that cycle
@@ -452,7 +474,9 @@ export class MinionWorker extends EventEmitter {
       // the cancellation on EVERY channel, and the worker log is the daemon
       // channel.
       try {
-        const tick = await runWaitingTtlTick(this.engine, this.queue);
+        const tick = this.workerControl ? await this.workerControl.waitingTtlTick()
+          : this.legacyQueue ? await runWaitingTtlTick(this.engine, this.legacyQueue)
+          : (() => { throw new Error('Worker control is unavailable.'); })();
         if (tick.phase === 'notice') {
           console.log(
             `⚠ Waiting-TTL is now active: ${tick.affected ?? 0} queued job(s) currently exceed their TTL and ` +
@@ -812,6 +836,10 @@ export class MinionWorker extends EventEmitter {
    */
   private async releaseClaimForPause(job: MinionJob, lockToken: string): Promise<void> {
     try {
+      if (this.workerControl) {
+        await this.workerControl.releaseForPause(job.id, lockToken);
+        return;
+      }
       await this.engine.executeRaw(
         `UPDATE minion_jobs
          SET status = 'delayed', lock_token = NULL, lock_until = NULL,
@@ -830,6 +858,10 @@ export class MinionWorker extends EventEmitter {
 
   private async handleQuietHoursDefer(job: MinionJob, lockToken: string, verdict: 'skip' | 'defer'): Promise<void> {
     try {
+      if (this.workerControl) {
+        await this.workerControl.deferQuietHours(job.id, lockToken, verdict);
+        return;
+      }
       if (verdict === 'skip') {
         // Route through MinionQueue.cancelJob so parent jobs in waiting-children
         // see the cancellation and roll up correctly. A direct status='cancelled'
@@ -1296,17 +1328,24 @@ export class MinionWorker extends EventEmitter {
     // process-isolation child wires the exact same DB-backed callbacks.
     const context: MinionJobContext | null = isolated
       ? null
-      : buildJobContext(
+      : this.workerControl ? buildControlledJobContext(this.workerControl, job, lockToken, abort.signal, this.shutdownAbort.signal)
+      : this.legacyQueue ? buildJobContext(
           this.engine,
-          this.queue,
+          this.legacyQueue,
           job,
           lockToken,
           abort.signal,
           this.shutdownAbort.signal,
-        );
+        ) : null;
 
     try {
-      const authority = await authorizeJobExecution(this.engine, job);
+      let invokeHandler = () => withChatPhase(`job:${job.name}`, () => handler(context as MinionJobContext));
+      if (this.workerControl) await this.workerControl.authorizeExecution(job.id, lockToken);
+      else {
+        const authority = await authorizeJobExecution(this.engine, job);
+        const invoke = invokeHandler;
+        invokeHandler = () => withSubmissionAuthority(authority, invoke, abort.signal);
+      }
       const result = isolated
         ? await runJobInChild({
             jobId: job.id,
@@ -1319,7 +1358,7 @@ export class MinionWorker extends EventEmitter {
           })
         // #4218: attribute every gateway.chat() the handler makes to this
         // job so chat_usage_log rows carry `phase = 'job:<name>'`.
-        : await withSubmissionAuthority(authority, () => withChatPhase(`job:${job.name}`, () => handler(context as MinionJobContext)), abort.signal);
+        : await invokeHandler();
 
       // The child spawned and ran — the spawn path is healthy again.
       this._consecutiveChildSpawnFailures = 0;
