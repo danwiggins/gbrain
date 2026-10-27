@@ -44,6 +44,9 @@ import {
 } from '../../budget/budget-tracker.ts';
 import { getEmbeddingModel, withBudgetTracker } from '../../ai/gateway.ts';
 import { embedStaleForSource } from '../../embed-stale.ts';
+import type { EmbedStaleOpts, EmbedStaleResult } from '../../embed-stale.ts';
+import { requiresDeploymentWriter } from '../../persistence/deployment-runtime.ts';
+import { OperationError } from '../../ops/contract.ts';
 import { createEmbedStallWatchdog, resolveEmbedStallAbortSeconds } from '../../embed-stall.ts';
 import { currentEmbeddingSignature } from '../../embedding.ts';
 import { type DbPacer, createDbPacer, createNoopPacer } from '../../db-pacer.ts';
@@ -214,13 +217,22 @@ export function makeEmbedBackfillHandler(
   engine: BrainEngine,
   // Test seam: inject the stale-drain so the honesty gates below are unit-
   // testable without a fake gateway. Production callers leave it unset.
-  deps: { runStale?: typeof embedStaleForSource } = {},
+  deps: {
+    runStale?: typeof embedStaleForSource;
+    /** Exact factory-owned native maintenance port; no raw engine is passed. */
+    runMaintenance?: (sourceId: string, options: Omit<EmbedStaleOpts, 'embedFn'>) => Promise<EmbedStaleResult>;
+  } = {},
 ) {
+  const governed = requiresDeploymentWriter(engine);
+  if (governed && deps.runStale) throw new OperationError('writer_coordinator_required', 'Governed embedding cannot use the legacy raw stale-drain seam.');
   const runStale = deps.runStale ?? embedStaleForSource;
   return async function embedBackfillHandler(
     job: MinionJobContext,
   ): Promise<EmbedBackfillResult> {
     const { sourceId, batchSize } = parseParams(job.data);
+    if (governed && !deps.runMaintenance) {
+      throw new OperationError('owner_unavailable', 'Embedding backfill requires its protected native maintenance owner.');
+    }
 
     // D2: per-source lock at handler entry. The submit-side cooldown (D19)
     // prevents most contention but this is the run-side safety net.
@@ -277,8 +289,11 @@ export function makeEmbedBackfillHandler(
     });
 
     try {
+      const run = async (options: EmbedStaleOpts) => governed
+        ? deps.runMaintenance!(sourceId, options)
+        : runStale(engine, sourceId, options);
       const result = await withBudgetTracker(tracker, async () =>
-        runStale(engine, sourceId, {
+        run({
           batchSize,
           signal: drainAbort.signal,
           pacer,
@@ -323,6 +338,9 @@ export function makeEmbedBackfillHandler(
           ...(result.invalidationSkipped && { invalidationSkipped: result.invalidationSkipped }),
           spentUsd: tracker.totalSpent,
         };
+      }
+      if (governed && !result.done) {
+        throw new OperationError('write_pending', 'Native embedding work remains pending; this backfill is not complete.');
       }
       // #4283 honesty gate: a completed drain that embedded NOTHING while
       // having work to do (it NULLed vectors, or it pulled stale chunks) is a
