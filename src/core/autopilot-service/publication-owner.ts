@@ -56,7 +56,14 @@ export function createProtectedPublicationOwner(runtime: ProtectedOwnerRuntime):
       'SELECT deleted_at,source_id,scope FROM oauth_clients WHERE client_id=$1 FOR SHARE', [snapshot.clientId]);
     if (!client || client.deleted_at != null || client.source_id !== snapshot.sourceId
       || !client.scope?.split(/\s+/).includes('read') || !client.scope.split(/\s+/).includes('write')) return deny();
-    const bearer = credentials.current(snapshot.clientId); // memory only; caller prepared outside TX
+    let bearer: string;
+    try { bearer = credentials.current(snapshot.clientId); } // memory only; caller prepared outside TX
+    catch (error) {
+      if (error instanceof OperationError && error.code === 'autopilot_credential_unavailable') {
+        throw new PreparedFactPermitUnavailableError();
+      }
+      throw error;
+    }
     const [token] = await tx.executeRaw<{ live: boolean; scopes: string[] | null }>(
       `SELECT expires_at>EXTRACT(EPOCH FROM clock_timestamp()) AS live,scopes FROM oauth_tokens
         WHERE token_hash=$1 AND client_id=$2 AND token_type='access' FOR SHARE`, [hashToken(bearer), snapshot.clientId]);
