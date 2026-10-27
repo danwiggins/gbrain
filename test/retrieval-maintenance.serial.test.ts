@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
+import { isValidSourceId } from '../src/core/source-id.ts';
 import { OperationError } from '../src/core/ops/contract.ts';
 import { PageRevisionConflictError } from '../src/core/page-state/types.ts';
 import { installPageProjection, readProjectionSnapshot, rebuildPendingPageProjections } from '../src/core/page-state/projections.ts';
@@ -35,7 +36,9 @@ async function fixture(run: (f: Awaited<ReturnType<typeof setup>>) => Promise<vo
   }); } finally { rmSync(home, { recursive: true, force: true }); }
 }
 async function setup() {
-  const sourceId = `retrieval-${randomUUID()}`;
+  const sourceId = `retrieval-${randomUUID().replaceAll('-', '').slice(0, 20)}`;
+  expect(isValidSourceId(sourceId)).toBe(true);
+  expect(sourceId.length).toBeLessThanOrEqual(32);
   await engine.executeRaw('INSERT INTO sources(id,name) VALUES($1,$1)', [sourceId]);
   await engine.putPage('item', authored('Original science content'), { sourceId });
   const snapshot = (await readProjectionSnapshot(engine, 'item', sourceId, { allowUnsealed: true }))!;
