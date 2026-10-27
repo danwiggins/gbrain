@@ -15,6 +15,10 @@
 // No brace expansion, no ?, no [ ].
 
 export const E2E_TEST_MAP: Record<string, string[]> = {
+  // Root-owner sandbox only (skipped elsewhere): fresh `jobs work` + `run-child` protected runtime.
+  "src/core/autopilot-service/worker-runtime-binding.ts": ["test/e2e/autopilot-protected-runtime-sandbox.test.ts"],
+  "src/core/autopilot-service/runtime.ts": ["test/e2e/autopilot-protected-runtime-sandbox.test.ts"],
+  "src/core/autopilot-service/worker-completion.ts": ["test/e2e/autopilot-protected-runtime-sandbox.test.ts"],
   "src/core/minions/errors.ts": ["test/e2e/subagent-gateway-path.test.ts", "test/e2e/delegated-http-worker.test.ts", "test/e2e/subagent-crash-replay-multi-provider.test.ts"],
   "src/core/harness/**": ["test/e2e/harness-access.test.ts"],
   "src/core/grants/**": ["test/e2e/client-grants.test.ts", "test/e2e/harness-access.test.ts", "test/e2e/delegated-grants-withdrawal.test.ts", "test/e2e/delegated-http-worker.test.ts"],
