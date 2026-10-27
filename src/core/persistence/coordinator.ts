@@ -164,6 +164,7 @@ export async function publishMutation(engine: BrainEngine, row: WriteRequest, pr
     const done = await engine.transaction(async tx => {
       await tx.executeRaw("SELECT set_config('synchronous_commit','on',true),set_config('lock_timeout','1s',true),set_config('statement_timeout','5s',true)");
       const liveBinding = await guardOwnership(tx, row, hostId);
+      if (prepared.withPublicationContext) await tx.executeRaw('SELECT id FROM sources WHERE id=$1 FOR SHARE', [row.source_id]);
       const publish = async () => {
       if (prepared.sourceExclusive) await tx.executeRaw('SELECT id FROM sources WHERE id=$1 FOR UPDATE', [row.source_id]);
       if (binding && String(liveBinding?.owner_epoch) !== String(binding.owner_epoch)) throw new OperationError('owner_unavailable', 'Owner epoch changed before publication.');

@@ -27,14 +27,18 @@ export interface PreparedFactIntent {
   fact: FrozenExtractedFact; resolvedEntitySlug: string | null; admittedAt: string;
 }
 export interface FactoryVerifiedPublication {
+  statusOnly?: false;
   authority: WriteAuthority; sourceDependency: FactSourceDependency; bindingDigest: string;
   /** Derived only from the exact protected private-input/target permission. */
   privatePagesAllowed: boolean;
 }
 export type PreparedFactPhase = 'admit' | 'apply' | 'status';
 /** Server-only code, never a callback, raw engine or proof received from a worker. */
-export type PreparedFactGuard = (tx: BrainEngine, refs: Readonly<PreparedFactRefs>, phase: PreparedFactPhase,
-  concrete: Readonly<{ intentDigest: string; intent: PreparedFactIntent }>) => Promise<FactoryVerifiedPublication>;
+export interface FactoryVerifiedAbsentStatus { statusOnly: true; bindingDigest: string; }
+type PreparedFactGuardArgs = [phase: PreparedFactPhase, concrete: Readonly<{ intentDigest: string; intent: PreparedFactIntent }>]
+  | [phase: 'status', concrete: Readonly<{ intentDigest: null; intent: null }>];
+export type PreparedFactGuard = (tx: BrainEngine, refs: Readonly<PreparedFactRefs>, ...args: PreparedFactGuardArgs)
+  => Promise<FactoryVerifiedPublication | FactoryVerifiedAbsentStatus>;
 export interface PreparedFactOwner { readonly bindingDigest: string; readonly guard: PreparedFactGuard; }
 export interface PreparedFactAdapter {
   admit(refs: PreparedFactRefs): Promise<WriteReceipt>;
@@ -92,6 +96,10 @@ export function withPreparedFactAdmission<T>(authority: PreparedFactAuthority, r
   return admission.run(authority, run);
 }
 export function currentPreparedFactAdmission(): PreparedFactAuthority | undefined { return admission.getStore(); }
+export function requirePreparedFactPublication(value: FactoryVerifiedPublication | FactoryVerifiedAbsentStatus): FactoryVerifiedPublication {
+  if (value.statusOnly === true) throw new OperationError('permission_denied', 'Status-only authority cannot publish a prepared fact.');
+  return value;
+}
 
 /** A retained JSON marker alone never grants private access. */
 export function withPreparedFactVisibility<T>(engine: SqlEngine, authority: PreparedFactAuthority,
