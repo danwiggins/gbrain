@@ -3,19 +3,25 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from '
 import { dirname } from 'node:path';
 import { OperationError } from '../ops/contract.ts';
 import { digest, requireUuid } from '../persistence/digest.ts';
+import { isValidSourceId } from '../source-id.ts';
 import type { ServiceApproval } from './contracts.ts';
 import type { ExtractionApproval } from './extraction-contract.ts';
 import type { OwnerDomainConfig } from './extraction-origin-owner.ts';
+import type { WorkerControlApproval } from './worker-control-contract.ts';
 
 const POLICY_PATH = '/etc/gbrain/autopilot-owner.json';
 const CREDENTIALS_PATH = '/etc/gbrain/autopilot-credentials.json';
 const MAX_BYTES = 65536;
+const loadedFiles = new WeakSet<object>();
 export interface AutopilotOwnerPolicy {
   version: 1;
   brainId: string;
+  workerApprovals: readonly WorkerControlApproval[];
   serviceApprovals: readonly ServiceApproval[];
   extractionApprovals: readonly ExtractionApproval[];
   ownerDomains: readonly OwnerDomainConfig[];
+  /** Service-only private input/derived-fact permission, never a remote read opt-out. */
+  privateExtractionSources: readonly { clientId: string; sourceId: string; sourceIncarnation: string }[];
 }
 export interface ServiceCredential { clientId: string; clientSecret: string; }
 export interface AutopilotOwnerFiles {
@@ -47,20 +53,33 @@ function freezeJson<T>(value: T): T {
 export function decodeAutopilotOwnerFiles(policyBytes: string, credentialBytes: string): AutopilotOwnerFiles {
   try {
     if (Buffer.byteLength(policyBytes) > MAX_BYTES || Buffer.byteLength(credentialBytes) > MAX_BYTES) return unavailable();
-    const p = exact(JSON.parse(policyBytes), ['version', 'brainId', 'serviceApprovals', 'extractionApprovals', 'ownerDomains']);
+    const p = exact(JSON.parse(policyBytes), ['version', 'brainId', 'workerApprovals', 'serviceApprovals', 'extractionApprovals', 'ownerDomains', 'privateExtractionSources']);
     const c = exact(JSON.parse(credentialBytes), ['version', 'clients']);
     if (p.version !== 1 || c.version !== 1 || typeof p.brainId !== 'string'
+      || !Array.isArray(p.workerApprovals)
       || !Array.isArray(p.serviceApprovals) || !Array.isArray(p.extractionApprovals)
-      || !Array.isArray(p.ownerDomains) || !Array.isArray(c.clients)
-      || p.serviceApprovals.length + p.extractionApprovals.length === 0
+      || !Array.isArray(p.ownerDomains) || !Array.isArray(p.privateExtractionSources) || !Array.isArray(c.clients)
+      || p.workerApprovals.length + p.serviceApprovals.length + p.extractionApprovals.length === 0
+      || p.workerApprovals.length > 32
       || p.serviceApprovals.length > 32 || p.extractionApprovals.length > 32
-      || p.ownerDomains.length > 32 || c.clients.length > 64) return unavailable();
+      || p.ownerDomains.length > 32 || p.privateExtractionSources.length > 32 || c.clients.length > 64) return unavailable();
     requireUuid(p.brainId);
     const clients = new Set<string>();
-    for (const approval of [...p.serviceApprovals, ...p.extractionApprovals]) {
+    for (const approval of [...p.workerApprovals, ...p.serviceApprovals, ...p.extractionApprovals]) {
       if (!approval || typeof approval.clientId !== 'string' || !approval.clientId
         || approval.clientId.length > 255) return unavailable();
       clients.add(approval.clientId);
+    }
+    const privateBindings = new Set<string>();
+    for (const raw of p.privateExtractionSources) {
+      const entry = exact(raw, ['clientId', 'sourceId', 'sourceIncarnation']);
+      if (typeof entry.clientId !== 'string' || typeof entry.sourceId !== 'string'
+        || !isValidSourceId(entry.sourceId) || typeof entry.sourceIncarnation !== 'string'
+        || !p.extractionApprovals.some(a => a.clientId === entry.clientId && a.sourceId === entry.sourceId)) return unavailable();
+      requireUuid(entry.sourceIncarnation);
+      const key = JSON.stringify([entry.clientId, entry.sourceId]);
+      if (privateBindings.has(key)) return unavailable();
+      privateBindings.add(key);
     }
     const seen = new Set<string>();
     const credentials = c.clients.map(raw => {
@@ -106,5 +125,9 @@ function protectedText(path: string, secret: boolean): string {
 }
 /** The actual production loader has no alternate path or injected filesystem seam. */
 export function loadAutopilotOwnerFiles(): AutopilotOwnerFiles {
-  return decodeAutopilotOwnerFiles(protectedText(POLICY_PATH, false), protectedText(CREDENTIALS_PATH, true));
+  const files = decodeAutopilotOwnerFiles(protectedText(POLICY_PATH, false), protectedText(CREDENTIALS_PATH, true));
+  loadedFiles.add(files);
+  return files;
 }
+/** Decoding caller-supplied JSON alone never creates a protected runtime permit. */
+export function isLoadedAutopilotOwnerFiles(value: AutopilotOwnerFiles): boolean { return loadedFiles.has(value); }

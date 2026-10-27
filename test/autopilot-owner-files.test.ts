@@ -2,8 +2,9 @@ import { expect, test } from 'bun:test';
 import { decodeAutopilotOwnerFiles } from '../src/core/autopilot-service/owner-files.ts';
 
 const policy = () => ({ version: 1, brainId: '97fffbce-3495-4c37-9251-b958c2d818c6',
+  workerApprovals: [],
   serviceApprovals: [{ clientId: 'synthetic-worker', sourceId: 'default', roles: ['worker'], tasks: [] }],
-  extractionApprovals: [], ownerDomains: [] });
+  extractionApprovals: [], ownerDomains: [], privateExtractionSources: [] });
 const credentials = () => ({ version: 1, clients: [{ clientId: 'synthetic-worker', clientSecret: 'synthetic-never-valid-credential' }] });
 const decode = (p: unknown = policy(), c: unknown = credentials()) => decodeAutopilotOwnerFiles(JSON.stringify(p), JSON.stringify(c));
 
@@ -26,6 +27,7 @@ test('owner files require exact fields and credential coverage; errors never ech
     [{ ...policy(), brainId: 'wrong' }, credentials()],
     [{ ...policy(), environmentOverride: true }, credentials()],
     [{ ...policy(), serviceApprovals: [] }, credentials()],
+    [{ ...policy(), privateExtractionSources: [{ clientId: 'foreign', sourceId: 'default', sourceIncarnation: policy().brainId }] }, credentials()],
     [policy(), { ...credentials(), secretPath: '/untrusted' }],
   ];
   for (const [p, c] of bad) {

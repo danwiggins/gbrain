@@ -21,6 +21,7 @@
  */
 
 import type { BrainEngine } from '../engine.ts';
+import { isPrivateExtractionRead } from '../autopilot-service/private-input-context.ts';
 
 export const REMOTE_PRIVATE_PAGES_KEY = 'search.remote_private_pages';
 
@@ -137,7 +138,9 @@ export function __resetPrivateVisibilityCacheForTests(): void {
 export async function resolveExcludePrivatePages(
   engine: BrainEngine,
   remote: boolean | undefined,
+  privateInput?: { sourceId: string | undefined; slug: string },
 ): Promise<boolean> {
+  if (privateInput && isPrivateExtractionRead(engine, privateInput.sourceId, privateInput.slug)) return false;
   if (remote === false) return false; // trusted local CLI sees everything
   if (process.env.GBRAIN_REMOTE_PRIVATE_PAGES === '1') return false; // incident escape hatch
   const hit = cache.get(engine);

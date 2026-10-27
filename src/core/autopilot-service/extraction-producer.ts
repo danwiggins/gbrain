@@ -24,6 +24,7 @@ import { captureExactRealtimeRecoveryOrigin, captureRealtimeRecoveryOrigin, REAL
 import type { OwnerDomainConfig } from './extraction-origin-owner.ts';
 import { advanceIndexedOwner, assertIndexedOwner, failedReplacementPlan, IndexedOwnerRefusal, ownerDomainConfig, reserveIndexedParent } from './extraction-owner-index.ts';
 import { originalReplacementInput } from './extraction-retry-contract.ts';
+import { isProtectedExtractionReader, type ProtectedExtractionReader } from './private-input.ts';
 interface Row {
   id: number; name: string; status: string; submission_authority: ExtractionAuthority;
   data: ExtractionStart; claim_generation: string | number; lock_token: string | null;
@@ -115,6 +116,8 @@ interface ExtractionProducerOptions {
   enabled?: boolean; approvals: readonly ExtractionApproval[]; provider?: ExtractionProvider; leaseMs?: number;
   /** Protected deployment domain configuration, never discovery request data. */
   ownerDomains?: readonly OwnerDomainConfig[];
+  /** Opaque server-owned reader created only from verified protected owner files. */
+  privateReader?: ProtectedExtractionReader;
 }
 export function createExtractionProducer(engine: BrainEngine, options: ExtractionProducerOptions): ExtractionProducer {
   return createProducer(engine, options, 1);
@@ -128,6 +131,7 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
 function createProducer(engine: BrainEngine, options: ExtractionProducerOptions, discoveryVersion: 1 | 2): ExtractionProducer | RealtimeRecoveryProducer {
   const approvals = structuredClone(options.approvals);
   approvals.forEach(validateApproval);
+  if (options.privateReader && !isProtectedExtractionReader(options.privateReader)) return invalid();
   if (discoveryVersion === 2 && approvals.some(a => a.task !== REALTIME_RECOVERY_TASK || a.recipe.provenance !== 'mcp:put_page' || a.recipe.visibility !== 'private')) return invalid();
   const domains = (options.ownerDomains ?? []).map(ownerDomainConfig);
   if (new Set(domains.map(d => d.sourceId)).size !== domains.length) return invalid();
@@ -250,6 +254,7 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
   };
   const nativeRead = async (bearer: string, a: ExtractionApproval, slug: string): Promise<Record<string, unknown>> => {
     if (a.inputPrefixes !== null && !slugUnderBoundPrefixes(a.inputPrefixes, slug)) return deny('The input page is outside the protected extraction prefix.');
+    if (options.privateReader) return options.privateReader.read(bearer, a, slug);
     const auth = await oauth.verifyAccessToken(bearer) as unknown as AuthInfo;
     const result = await dispatchToolCall(readEngine, 'get_page', { slug, source_id: a.sourceId, fuzzy: false }, {
       remote: true, transport: 'http', auth, sourceId: a.sourceId, config: { engine: engine.kind },
@@ -271,6 +276,7 @@ function createProducer(engine: BrainEngine, options: ExtractionProducerOptions,
   // intents. Same-key replay never calls this or reads a newer page.
   const snapshotFromPage = (page: Record<string, unknown>, prompt: string, input: ExtractionStart,
     a: ExtractionApproval, v: VerifiedService, incarnation: string): ExtractionSnapshot => {
+    if (options.privateReader && page.source_incarnation !== incarnation) return deny('The protected input source identity changed.');
     const dreamGenerated = (page.frontmatter as Record<string, unknown> | null)?.dream_generated === true;
     const providerRequest = describeFactsExtractionRequest({ turnText: prompt, isDreamGenerated: dreamGenerated,
       source: a.recipe.provenance, maxFactsPerTurn: a.recipe.maxFacts,

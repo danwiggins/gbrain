@@ -16,6 +16,23 @@ not hidden by issuing a replacement token. Every service operation must still
 perform its own live authorization; a cached token is not cached authority.
 These helpers alone do not start the deployed worker or publish prepared facts.
 
+`owner-runtime.ts` validates the actual brain ID, live source incarnations and
+retained ownership-domain proofs before native credential preparation. Normal
+restart never initializes an empty domain or invents a quiescence approval.
+Worker task approvals still require the worker control constructor's validation.
+
+Private extraction input requires an explicit per-client/source/incarnation
+entry in `privateExtractionSources`, loaded through the protected filesystem
+loader. Merely decoding JSON cannot create that permit. The opaque input reader
+uses real OAuth and the native `get_page` dispatcher with `remote: true`; its
+temporary read context is bound to the exact engine, source and slug. The page
+filter and private-fence sanitizer recognize this one internal read, preserving
+the full body consumed by the pinned background extraction path. Other remote
+reads, operations, source/tool grants and cached visibility policy retain their
+ordinary behavior. Source incarnation is rechecked when retaining the snapshot.
+The actual loader/private-reader positive path still needs its POSIX owner-file
+fixture; context and forged-reader tests alone do not qualify it.
+
 This component restores a bounded queue/control API, not the production daemon.
 The owner supplies its private control connection and protected service approval;
 the constructor never unwraps an ordinary engine. Schedulers and workers receive

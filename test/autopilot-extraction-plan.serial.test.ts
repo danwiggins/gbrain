@@ -18,6 +18,11 @@ import { configureGateway, resetGateway, __setChatTransportForTests } from '../s
 import { factsExtractionPayload } from '../src/core/facts/extract.ts';
 import { digest, sha256 } from '../src/core/persistence/digest.ts';
 import { createRuntimeCredentials } from '../src/core/autopilot-service/runtime-credentials.ts';
+import { deploymentRuntime } from '../src/core/persistence/deployment-runtime.ts';
+import { dispatchToolCall } from '../src/mcp/dispatch.ts';
+import type { AuthInfo } from '../src/core/ops/contract.ts';
+import { withPrivateExtractionRead } from '../src/core/autopilot-service/private-input-context.ts';
+import { TAKES_FENCE_BEGIN, TAKES_FENCE_END } from '../src/core/takes-fence.ts';
 
 let engine: BrainEngine;
 let oauth: GBrainOAuthProvider;
@@ -129,6 +134,28 @@ test('runtime credential verification failure does not mint around a revoked liv
   expect(await engine.executeRaw('SELECT token_hash FROM oauth_tokens')).toHaveLength(0);
 });
 
+test('internal native input scope preserves authorized private bodies/fences without changing ordinary remote reads or operation grants', async () => {
+  const body = `Public introduction.\n${TAKES_FENCE_BEGIN}\nPRIVATE_FENCE_CANARY\n${TAKES_FENCE_END}\n`;
+  await engine.putPage('input/visible', { type: 'note', title: 'Fenced input', compiled_truth: body }, { sourceId: 'default' });
+  const readEngine = deploymentRuntime(engine);
+  const read = async (slug: string) => dispatchToolCall(readEngine, 'get_page', { slug, source_id: 'default', fuzzy: false }, {
+    remote: true, transport: 'http', sourceId: 'default', config: { engine: engine.kind },
+    auth: await oauth.verifyAccessToken(bearer) as unknown as AuthInfo,
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  const ordinary = await read('input/visible');
+  expect(ordinary.isError).not.toBe(true); expect(JSON.stringify(ordinary)).not.toContain('PRIVATE_FENCE_CANARY');
+  const internal = await withPrivateExtractionRead(readEngine, 'default', 'input/visible', () => read('input/visible'));
+  expect(internal.isError).not.toBe(true); expect(JSON.stringify(internal)).toContain('PRIVATE_FENCE_CANARY');
+  const privatePage = await withPrivateExtractionRead(readEngine, 'default', 'input/private', () => read('input/private'));
+  expect(privatePage.isError).not.toBe(true); expect(JSON.stringify(privatePage)).toContain('PRIVATE_PAGE_CANARY');
+  expect(JSON.stringify(await read('input/private'))).not.toContain('PRIVATE_PAGE_CANARY');
+  expect(JSON.stringify(await read('input/visible'))).not.toContain('PRIVATE_FENCE_CANARY');
+  await oauth.rescopeClient(approval.clientId, { allowedOperations: ['put_page'] });
+  const refused = await withPrivateExtractionRead(readEngine, 'default', 'input/private', () => read('input/private'));
+  expect(refused.isError).toBe(true); expect(JSON.stringify(refused)).not.toContain('PRIVATE_PAGE_CANARY');
+});
+
 test('status never prepares or runs provider; original-key replay retains snapshot and changed input conflicts', async () => {
   const input = request(); const first = await service.start(bearer, input);
   const before = await engine.executeRaw('SELECT * FROM minion_jobs');
@@ -145,6 +172,9 @@ test('exact request, lease and recipe fields reject unsupported data before prep
   const hostile = new Proxy(request(), { ownKeys() { throw new Error('Untrusted trap'); } });
   await expect(service.start(bearer, hostile)).rejects.toMatchObject({ code: 'invalid_params' });
   expect(() => make(facts, { ...approval, recipe: { ...approval.recipe, api_key: 'NOT_A_REAL_SECRET' } } as never))
+    .toThrow(expect.objectContaining({ code: 'invalid_params' }));
+  expect(() => createExtractionProducer(engine, { enabled: true, approvals: [approval], provider: facts,
+    privateReader: { read: async () => ({ compiled_truth: 'FORGED_PRIVATE_READER' }) } }))
     .toThrow(expect.objectContaining({ code: 'invalid_params' }));
   await service.start(bearer, request()); const lease = (await service.claim(bearer))!.lease!;
   for (const malformed of [{ ...lease, extra: 'field' }, { ...lease, generation: '01' },

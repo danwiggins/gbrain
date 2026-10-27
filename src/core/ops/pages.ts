@@ -18,6 +18,7 @@ import { isAutoLinkEnabled } from '../link-extraction.ts';
 import { sanitizeRemoteBody } from '../remote-body.ts';
 import { getContentFlag } from '../quarantine.ts';
 import { bumpLastRetrievedAt } from '../last-retrieved.ts';
+import { isPrivateExtractionRead } from '../autopilot-service/private-input-context.ts';
 import { resolveExcludePrivatePages, isPrivatePage, findPrivateOnlySlugs } from '../search/private-visibility.ts';
 import { LIST_PAGES_DESCRIPTION, CAPTURE_DESCRIPTION } from '../operations-descriptions.ts';
 import { OperationError } from './contract.ts';
@@ -106,7 +107,7 @@ const get_page: Operation = {
     // already apply (trusted local + the operator opt-outs resolve to false).
     // A gated private page behaves exactly like a missing one (no existence
     // oracle), composing with — not replacing — the source-grant scope above.
-    const excludePrivate = await resolveExcludePrivatePages(ctx.engine, ctx.remote);
+    const excludePrivate = await resolveExcludePrivatePages(ctx.engine, ctx.remote, { sourceId: sourceIdParam, slug });
 
     let snapshot = await ctx.engine.readPageSnapshot(slug, { includeDeleted, excludePrivate, ...sourceOpts, resolveAlias: true });
     let page = snapshot?.page ?? null;
@@ -168,7 +169,7 @@ const get_page: Operation = {
     const tags = snapshot!.tags;
     // Only explicitly trusted local reads retain protected body sections.
     // Holder grants and page-visibility opt-outs do not bypass this boundary.
-    const isUntrustedReader = ctx.remote !== false;
+    const isUntrustedReader = ctx.remote !== false && !isPrivateExtractionRead(ctx.engine, sourceIdParam, slug);
     const visibleBody = isUntrustedReader
       ? stripPrivacyFencesForRemoteReader(page)
       : page;
