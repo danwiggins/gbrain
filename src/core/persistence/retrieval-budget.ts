@@ -183,7 +183,8 @@ export async function completeInstalledMaintenance(engine: BrainEngine, effect: 
  * refunded/reused, including when the process died before dispatching anything.
  * One reservation is a page invocation, not a claimed count of HTTP requests. */
 export async function reserveMaintenanceAttempt(engine: BrainEngine, effect: PersistenceEffect, prepared: ProjectionSnapshot,
-  texts: readonly string[], profile: { signature: string; model: string }, hostId: string): Promise<MaintenanceAttempt> {
+  texts: readonly string[], profile: { signature: string; model: string }, hostId: string,
+  admit?: (tx: BrainEngine, effect: PersistenceEffect) => Promise<void>): Promise<MaintenanceAttempt> {
   if (!profile.signature || profile.signature.length > 1024 || !profile.model || profile.model.length > 255
     || texts.length !== prepared.chunks.length || texts.some(t => typeof t !== 'string')) return invalid();
   const bytes = texts.reduce((total, text) => total + Buffer.byteLength(text, 'utf8'), 0);
@@ -191,6 +192,8 @@ export async function reserveMaintenanceAttempt(engine: BrainEngine, effect: Per
   return engine.transaction(async tx => {
     await tx.executeRaw("SELECT set_config('synchronous_commit','on',true),set_config('lock_timeout','1s',true),set_config('statement_timeout','5s',true)");
     const { current, maintenance } = await guardedEffect(tx, effect, hostId);
+    // New paid enrollment requires the caller's live permit in THIS transaction.
+    if (admit) await admit(tx, current);
     if (maintenance.attempts.some(a => a.execution_token === current.execution_token)) {
       throw new OperationError('maintenance_attempt_reserved', 'This execution already consumed its attempt; its provider outcome is unknown.');
     }

@@ -552,3 +552,53 @@ test('current-signature vectors without a covering paid reservation are never ad
     await expectInstalledVectors(f.sourceId, profile, attempts[1].reserved_at);
   });
 });
+
+test('admit hook runs only inside the new paid reservation transaction and its refusal precedes any reservation or call', () => fixture(async f => {
+  const { effect } = await armedEnrollment(f); const profile = await syntheticProfile();
+  const seen: { inTransaction: boolean; effectId: string; token: string | null }[] = [];
+  let calls = 0;
+  const refusal = new OperationError('permission_denied', 'Synthetic outer worker permit lapsed');
+  await runPersistenceEffects(engine, { engine: 'pglite' }, { hostId: localHostId(), embeddingSourceId: f.sourceId,
+    admit: async (tx, current) => {
+      seen.push({ inTransaction: tx !== engine, effectId: String(current.id), token: current.execution_token });
+      throw refusal;
+    },
+    embedding: { ...profile, embed: async texts => { calls++; return profile.vectors(texts); } } });
+  expect(calls).toBe(0); expect(seen).toHaveLength(1);
+  expect(seen[0]).toMatchObject({ inTransaction: true, effectId: String(effect.id) }); expect(seen[0].token).not.toBeNull();
+  const refused = await effectFor(effect.id);
+  expect(refused.state).toBe('queued'); expect(refused.error_code).toBe('permission_denied'); expect(attemptsOf(refused)).toEqual([]);
+  await expectNoVectors(f.sourceId, profile);
+  // An admitting hook lets the original reservation proceed exactly once.
+  await engine.executeRaw('UPDATE persistence_effects SET next_attempt_at=now() WHERE id=$1', [effect.id]);
+  let admitted = 0;
+  await runPersistenceEffects(engine, { engine: 'pglite' }, { hostId: localHostId(), embeddingSourceId: f.sourceId,
+    admit: async () => { admitted++; },
+    embedding: { ...profile, embed: async texts => { calls++; return profile.vectors(texts); } } });
+  expect(admitted).toBe(1); expect(calls).toBe(1);
+  const done = await effectFor(effect.id);
+  expect(done.state).toBe('committed'); expect(attemptsOf(done)).toHaveLength(1);
+}));
+
+test('accepted crash-after-install recovery never consults the admit hook', () => fixture(async f => {
+  const { effect } = await armedEnrollment(f); const profile = await syntheticProfile();
+  const attempt = await installWithoutCompletion(f, effect, profile);
+  let admitted = 0; let calls = 0;
+  await runPersistenceEffects(engine, { engine: 'pglite' }, { hostId: localHostId(), embeddingSourceId: f.sourceId,
+    admit: async () => { admitted++; throw new OperationError('permission_denied', 'Outer lease expired'); },
+    embedding: { ...profile, embed: async texts => { calls++; return profile.vectors(texts); } } });
+  const done = await effectFor(effect.id);
+  expect(admitted).toBe(0); expect(calls).toBe(0);
+  expect(done.state).toBe('committed'); expect(done.outcome).toMatchObject({ embedding: 'already_current' });
+  expect(attemptsOf(done)).toEqual([attempt]);
+}));
+
+test('source-job budget exhaustion is retained as a distinct native outcome code on the original effect', () => fixture(async f => {
+  const { effect } = await armedEnrollment(f), profile = await syntheticProfile();
+  const exhausted = new BudgetExhausted('Synthetic original source-job budget exhausted', { reason: 'cost', spent: .03, cap: .02 });
+  await expect(runPersistenceEffects(engine, { engine: 'pglite' }, { hostId: localHostId(), embeddingSourceId: f.sourceId,
+    embedding: { ...profile, embed: async () => { throw exhausted; } } })).rejects.toBe(exhausted);
+  const current = await effectFor(effect.id);
+  expect(current.state).toBe('queued'); expect(current.error_code).toBe('job_budget_exhausted');
+  expect(attemptsOf(current)).toHaveLength(1);
+}));

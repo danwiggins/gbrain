@@ -39,6 +39,11 @@ export interface EffectWorkerOptions {
   /** Failure boundary injection; production never supplies this. */
   boundary?: (name: 'before_mirror_file' | 'after_mirror_file' | 'before_mirror_commit') => Promise<void>;
   embedding?: { signature: string; model: string; embed: typeof embedBatch };
+  /** Protected source-job hook: runs ONLY inside the transaction that durably
+   * reserves a NEW paid maintenance attempt (after the effect/request guard).
+   * It is never called for retained-installation completion or installation,
+   * so already accepted native recovery never depends on an outer worker lease. */
+  admit?: (tx: BrainEngine, effect: PersistenceEffect) => Promise<void>;
 }
 
 async function selectedPage(engine: BrainEngine, effect: PersistenceEffect): Promise<PageSnapshot | null> {
@@ -145,7 +150,7 @@ async function embedPage(engine: BrainEngine, config: GBrainConfig, effect: Pers
     const texts = wrapChunkTextsForStoredMode(prepared.snapshot.page, chunks);
     let reservation: MaintenanceAttempt | undefined;
     if (effect.data.maintenance) reservation = await reserveMaintenanceAttempt(engine, effect, prepared, texts,
-      { signature, model: provider!.model }, opts.hostId);
+      { signature, model: provider!.model }, opts.hostId, opts.admit);
     const vectors = await (provider?.embed ?? embedBatch)(texts, { abortSignal: signal, maxRetries: 0 });
     native?.verify();
     if (vectors.length !== chunks.length) throw new OperationError('embedding_unavailable', 'The provider returned an incomplete embedding batch.');
@@ -172,7 +177,9 @@ async function embedPage(engine: BrainEngine, config: GBrainConfig, effect: Pers
 }
 
 async function recordFailure(engine: BrainEngine, effect: PersistenceEffect, error: unknown): Promise<void> {
-  const code = error instanceof OperationError ? error.code : 'effect_unavailable';
+  // A source-job budget stop is retained as its own native outcome code so the
+  // job completion verifier can bind it to this claim; it is never a failure.
+  const code = error instanceof OperationError ? error.code : error instanceof BudgetExhausted ? 'job_budget_exhausted' : 'effect_unavailable';
   if (code === 'maintenance_budget_exhausted') { await failEffect(engine, effect, code); return; }
   // Source replacement is final only without recovery. Unknown physical bytes
   // retain their record and continue to block this root for explicit repair.
