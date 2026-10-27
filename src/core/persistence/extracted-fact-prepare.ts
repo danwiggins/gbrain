@@ -61,7 +61,8 @@ export async function verifyPreparedFactDependency(tx: BrainEngine, intent: Prep
 
 /** Static private family: bootstrap/provider authentication is outside publication TX. */
 export async function prepareExtractedFactMutation(engine: BrainEngine, row: WriteRequest, config: GBrainConfig): Promise<PreparedMutation> {
-  await ensureAutopilotFactBootstrap(engine, config);
+  if (row.operation !== 'extract_facts' || row.principal_kind !== 'oauth_client' || !row.authority.preparedFact) throw new ExtractionIntegrityError();
+  await ensureAutopilotFactBootstrap(engine, config, row.principal_id);
   const installed = preparedFactOwner(engine);
   const marker = row.authority.preparedFact;
   if (row.operation !== 'extract_facts' || !marker || marker.brainId !== installed.brainId) throw new ExtractionIntegrityError();
