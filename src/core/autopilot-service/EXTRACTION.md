@@ -190,8 +190,9 @@ by this artifact check; ordinary worker APIs cannot make those changes.
 The original caller UUID key, job, source snapshot, plan and child UUIDs remain.
 Same-request replay returns original state; a new request cannot replace ANY
 existing owner, including failed/completed discovery or pending/unknown work.
-Explicit bounded replaceFailed is a separate immediately required next slice;
-there is no implicit terminal-state release or retry implementation here.
+At this historical checkpoint explicit bounded replaceFailed is a separate
+required slice. The new source below never releases an event or changes ordinary
+`start` into an automatic replacement.
 Old valid experimental v2 data remains unchanged; absent projection labels are
 conservatively unqualified for permanent acknowledgment, never filled in or
 upgraded to a full-source claim. Generic v1 is never an origin owner. Preexisting
@@ -324,7 +325,8 @@ Each lookup verifies the exact gate, event index, presence and current parent
 header; it does not scan unrelated generic v1 bodies. Control metadata reads cap
 returned/validated JSONB/proof bytes at64KiB and the current original snapshot retains its
 existing4MiB encoded limit. First attempts have no history links; bounded retry
-links are not implemented or claimed here. The total lock order remains source,
+links were absent from qualified b462. The source below adds them in a separate
+unqualified descendant. The total lock order remains source,
 client/token, existing same-client parent if any, original page, native event,
 then control/new rows. Foreign parent headers are read without row locks; no
 different existing parent is locked after page/event guards.
@@ -396,3 +398,64 @@ or daemon activation. Full PostgreSQL/pooler concurrency/scale, protected legacy
 reconciliation, explicit retry, trusted private input, fresh committed-write
 origin, receipt-gated publication/acknowledgment, extract_atoms, backfill and the
 actual configured production worker remain mandatory functionality gates.
+
+## Explicit same-event replacement source (not production activation)
+
+The recovery-v2 factory adds only
+`replaceFailed(bearer,{previousRequestId,newRequestId})`; generic v1 keeps its
+original five methods. The two caller UUIDs must be distinct and are the complete
+wire input. Source, principal, event, reason, recipe, epoch, attempt and proof are
+server-owned. This source has no daemon/ordinary operation registration, new
+permission, DDL or canonical fact send. Native qualification and complete final
+review of this descendant are required before integration.
+
+Only the same approved client/source can deliberately replace the current failed
+tip. Current native read/write/token/get_page/extract_facts authority is checked;
+disabled, revoked or unavailable authority cannot create work. A normal immutable
+failed plan must contain zero reservations; any child, native admission under the
+parent UUID, unknown attachment/handoff, ambiguous lease, quarantine or integrity
+fault blocks replacement. Completed provider-empty, skipped, active/expired and
+waiting-children outcomes cannot be relabeled as failed. No reason is silently
+called transient. There are at most FIVE retained attempts per exact source
+incarnation/native-event identity; new UUIDs and process reconstruction do not
+reset that bound. This is not a maximum provider-billing claim for earlier
+unresolved lease failures, or an automatic retry loop.
+
+Replacement is an explicit NEW intent: it may capture a newly authorized current
+page projection/CAS for the SAME retained native failure. It validates that exact
+failure ID and digest, never selects a later failure. Old snapshot/CAS/selection
+time/plan/UUIDs remain untouched. The new selection/import-time policy is captured
+once for the new accepted intent; failure time is not an invented fact event time.
+The native read occurs after preflight releases every lock. Final ordering is
+S source, A current client/token, existing same-client J, P newly captured page
+CAS, exact native event E, index I, then new records N. A concurrent new-UUID
+winner is resolved before P/E and only its exact method/wire is replayed. No
+different existing J is locked after P/E; historical link reads stay unlocked.
+
+The transaction inserts the new parent and original snapshot, writes one immutable
+replacement link on the old tip, and advances the existing event index together.
+The old job/status/result and original attachments are not rewritten or deleted;
+the new link is additional private control lineage, not a receipt ledger. The
+original immutable root presence remains. Each link binds exact two-UUID input,
+old/new job/request/snapshot/origin references, original failed-plan digest/reason
+and the preceding link hash. At most four small links plus only the current full
+snapshot/plan are checked during current polling, so five large retained old
+inputs do not become a cumulative prompt-body scan. Old bodies remain retained
+and are independently checked on explicit historical observations.
+
+An accepted replacement UUID can only be replayed by the original replacement
+method and predecessor digest. Calling `start` with that UUID, or changing its
+predecessor, is an explicit idempotency conflict. Same-key replay never reads a
+newer page, replaces an accepted snapshot, or pays the provider again. Historical
+`start`/status can report genuine original state and a next-request pointer, but
+only the current indexed tip can claim/renew/discover; old leases are not revived.
+Status creates no replacement, link, preparation or send. A transaction refused
+before acceptance has made no provider/canonical send; retrying its identical
+wire can still reach the first successful guarded capture. This is distinct from
+refreshing an already accepted intent.
+
+This bounded control path does NOT publish facts or acknowledge recovery. The
+exact native child receipts, original-writer/private/session ceilings, source and
+target CAS chain, precise captured failure-cutoff acknowledgment, fresh committed
+ingress, actual `extract_atoms`/backfill and deployed scheduler/worker remain the
+next required implementation work. Offline recovery planning is not an executor.
