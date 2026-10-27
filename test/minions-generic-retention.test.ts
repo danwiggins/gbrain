@@ -1,10 +1,10 @@
 import { expect, test } from 'bun:test';
 import type { BrainEngine } from '../src/core/engine.ts';
 import { GENERIC_RETENTION_REFERENCES, verifyGenericRetentionCatalog } from '../src/core/minions/generic-retention.ts';
-import { RETENTION_SWEEP_OP, parseRetentionSweepHeader } from '../src/core/minions/retention-sweep-contract.ts';
+import { RETENTION_SWEEP_OP, parseRetentionSweepHeader, type RetentionSweepHeader } from '../src/core/minions/retention-sweep-contract.ts';
 import { loadOpCheckpoint, recordCompleted, appendCompleted, appendCompletedOnce, clearOpCheckpoint } from '../src/core/op-checkpoint.ts';
 
-const header = { version: 1, cutoff: '2026-01-01T00:00:00.000Z', afterId: 0, upperId: 256, state: 'running' };
+const header: RetentionSweepHeader = { version: 1, cutoff: '2026-01-01T00:00:00.000Z', afterId: 0, upperId: 256, state: 'running' };
 test('strict cursor accepts only its versioned canonical single-header envelope', () => {
   expect(parseRetentionSweepHeader([header])).toEqual(header);
   expect(parseRetentionSweepHeader(JSON.stringify([header]))).toEqual(header);
