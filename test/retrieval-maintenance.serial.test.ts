@@ -18,6 +18,12 @@ import { assertDeploymentOperation } from '../src/core/persistence/deployment-po
 import { runPersistenceEffects } from '../src/core/persistence/effects.ts';
 import { RETRIEVAL_MAINTENANCE } from '../src/core/persistence/retrieval-maintenance-policy.ts';
 import type { GBrainConfig } from '../src/core/config.ts';
+import { maintenanceAttemptBudget, reserveMaintenanceAttempt, guardMaintenanceInstallation } from '../src/core/persistence/retrieval-budget.ts';
+import { claimPersistenceEffect, retryEffect, failEffect } from '../src/core/persistence/effect-journal.ts';
+import type { PersistenceEffect } from '../src/core/persistence/effect-model.ts';
+import { resolveActiveEmbeddingColumnFromEngine } from '../src/core/search/embedding-column.ts';
+import { wrapChunkTextsForStoredMode } from '../src/core/embedding-context.ts';
+import { digest } from '../src/core/persistence/digest.ts';
 import { withEnv } from './helpers/with-env.ts';
 
 let engine: PGLiteEngine;
@@ -167,4 +173,131 @@ test('revocation after admission cannot authorize later enrollment', () => fixtu
   expect(done.state).toBe('failed');
   expect(done.error_code).toBe('permission_denied');
   expect(await engine.executeRaw('SELECT id FROM persistence_effects WHERE request_id=$1::uuid', [claimed.id])).toEqual([]);
+}));
+
+const budget = (attempts = 2, bytes = 1024 * 1024) => ({ version: 1, max_page_attempts: attempts, max_input_bytes: bytes });
+async function armedEnrollment(f: Awaited<ReturnType<typeof setup>>, limits = budget()) {
+  f.input.attempt_budget = limits; await f.enroll();
+  const row = await f.claim();
+  expect((await publishMutation(engine, row, await prepareRetrievalMaintenance(engine, row), localHostId())).state).toBe('committed');
+  await rebuildPendingPageProjections(engine, 100);
+  const [effect] = await engine.executeRaw<PersistenceEffect>('SELECT * FROM persistence_effects WHERE request_id=$1::uuid AND kind=$2', [row.id, 'embedding']);
+  if (!effect) throw new Error('Missing native maintenance effect');
+  return { row, effect };
+}
+async function syntheticProfile() {
+  const column = await resolveActiveEmbeddingColumnFromEngine(engine);
+  const [actual] = await engine.executeRaw<{ type: string }>("SELECT format_type(atttypid,atttypmod) AS type FROM pg_attribute WHERE attrelid='content_chunks'::regclass AND attname=$1", [column.name]);
+  if (!actual || !actual.type.endsWith(`(${column.dimensions})`)) throw new Error('The fixture requires the actual finite vector dimension');
+  return { model: 'synthetic:retrieval-budget', signature: `synthetic:retrieval-budget:${column.dimensions}`,
+    vectors: (texts: readonly string[]) => texts.map(() => { const vector = new Float32Array(column.dimensions); vector[0] = 1; return vector; }) };
+}
+const effectFor = async (id: string | number) => (await engine.executeRaw<PersistenceEffect>('SELECT * FROM persistence_effects WHERE id=$1', [id]))[0];
+
+test('explicit malformed budgets fail before admission; an old UUID cannot be silently armed', () => fixture(async f => {
+  for (const invalid of [null, undefined, {}, budget(0), budget(9), budget(1, 0), budget(1, 16 * 1024 * 1024 + 1), { ...budget(), extra: true }]) {
+    f.input.attempt_budget = invalid;
+    await expect(f.enroll()).rejects.toMatchObject({ code: 'invalid_params' });
+    expect(await getWriteRequest(engine, f.principal, f.input.request_id)).toBeNull();
+  }
+  delete f.input.attempt_budget; await f.enroll();
+  f.input.attempt_budget = budget();
+  await expect(f.enroll()).rejects.toMatchObject({ code: 'idempotency_conflict' });
+}));
+
+test('armed DI reserves durably before callback and installs via native CAS without canonical edits', () => fixture(async f => {
+  const before = await engine.readPageSnapshot('item', { sourceId: f.sourceId });
+  const { effect } = await armedEnrollment(f); const profile = await syntheticProfile();
+  let calls = 0;
+  await runPersistenceEffects(engine, { engine: 'pglite' }, { hostId: localHostId(), embeddingSourceId: f.sourceId,
+    embedding: { ...profile, embed: async texts => {
+      calls++;
+      const reserved = (await effectFor(effect.id)).data.maintenance;
+      expect(reserved?.version).toBe(2);
+      if (reserved?.version !== 2) throw new Error('Missing durable reservation');
+      expect(reserved.attempts).toHaveLength(1);
+      expect(reserved.attempts[0].input_sha256).toBe(digest(texts));
+      expect(reserved.attempts[0].input_bytes).toBe(texts.reduce((n, t) => n + Buffer.byteLength(t, 'utf8'), 0));
+      return profile.vectors(texts);
+    } } });
+  expect(calls).toBe(1); expect((await effectFor(effect.id)).state).toBe('committed');
+  const after = (await engine.readPageSnapshot('item', { sourceId: f.sourceId }))!;
+  expect(after.revision).toBe(before!.revision); expect(after.page.compiled_truth).toBe(before!.page.compiled_truth);
+  expect((await engine.getChunks('item', { sourceId: f.sourceId })).every(c => c.embedding != null)).toBe(true);
+  await runPersistenceEffects(engine, { engine: 'pglite' }, { hostId: localHostId(), embeddingSourceId: f.sourceId,
+    embedding: { ...profile, embed: async texts => { calls++; return profile.vectors(texts); } } });
+  expect(calls).toBe(1);
+}));
+
+test('unknown pre-dispatch reservation is not refunded and exhausted effect never invokes callback', () => fixture(async f => {
+  const { effect } = await armedEnrollment(f, budget(1)); const profile = await syntheticProfile();
+  const claimed = (await claimPersistenceEffect(engine, localHostId(), f.sourceId))!;
+  expect(claimed.id).toBe(effect.id);
+  const prepared = (await readProjectionSnapshot(engine, 'item', f.sourceId))!;
+  const texts = wrapChunkTextsForStoredMode(prepared.snapshot.page, prepared.chunks);
+  const attempt = await reserveMaintenanceAttempt(engine, claimed, prepared, texts, profile, localHostId());
+  await expect(reserveMaintenanceAttempt(engine, claimed, prepared, texts, profile, localHostId())).rejects.toMatchObject({ code: 'maintenance_attempt_reserved' });
+  await retryEffect(engine, claimed, 'synthetic_unknown_before_dispatch', 0);
+  let calls = 0;
+  await runPersistenceEffects(engine, { engine: 'pglite' }, { hostId: localHostId(), embeddingSourceId: f.sourceId,
+    embedding: { ...profile, embed: async inputs => { calls++; return profile.vectors(inputs); } } });
+  const done = await effectFor(effect.id);
+  expect(calls).toBe(0); expect(done.state).toBe('failed'); expect(done.error_code).toBe('maintenance_budget_exhausted');
+  if (done.data.maintenance?.version !== 2) throw new Error('Missing original budget');
+  expect(done.data.maintenance.attempts).toEqual([attempt]);
+}));
+
+test('provider failures spend exactly the finite reserved attempts and preserve original projection', () => fixture(async f => {
+  const { effect } = await armedEnrollment(f, budget(2)); const profile = await syntheticProfile(); let calls = 0;
+  for (let i = 0; i < 3; i++) {
+    await engine.executeRaw('UPDATE persistence_effects SET next_attempt_at=now() WHERE id=$1', [effect.id]);
+    await runPersistenceEffects(engine, { engine: 'pglite' }, { hostId: localHostId(), embeddingSourceId: f.sourceId, limit: 1,
+      embedding: { ...profile, embed: async () => { calls++; throw new Error('Synthetic provider outcome unknown'); } } });
+  }
+  const done = await effectFor(effect.id); expect(calls).toBe(2); expect(done.state).toBe('failed');
+  if (done.data.maintenance?.version !== 2) throw new Error('Missing original budget');
+  expect(done.data.maintenance.attempts).toHaveLength(2);
+  expect(new Set(done.data.maintenance.attempts.map(a => a.execution_token)).size).toBe(2);
+  expect((await engine.getChunks('item', { sourceId: f.sourceId })).every(c => !c.embedding)).toBe(true);
+}));
+
+test('external edit during provider callback never installs into a newer body', () => fixture(async f => {
+  const { effect } = await armedEnrollment(f); const profile = await syntheticProfile(); let calls = 0;
+  await runPersistenceEffects(engine, { engine: 'pglite' }, { hostId: localHostId(), embeddingSourceId: f.sourceId,
+    embedding: { ...profile, embed: async texts => {
+      calls++; await engine.putPage('item', authored('New external body'), { sourceId: f.sourceId }); return profile.vectors(texts);
+    } } });
+  expect(calls).toBe(1); const done = await effectFor(effect.id);
+  expect(done.outcome).toMatchObject({ embedding: 'superseded', reason: 'revision_changed' });
+  expect((await engine.readPageSnapshot('item', { sourceId: f.sourceId }))!.page.compiled_truth).toBe('New external body');
+  if (done.data.maintenance?.version !== 2) throw new Error('Missing original reservation');
+  expect(done.data.maintenance.attempts).toHaveLength(1);
+}));
+
+test('revocation after reservation blocks installation and another paid invocation', () => fixture(async f => {
+  const { effect } = await armedEnrollment(f); const profile = await syntheticProfile(); let calls = 0;
+  const run = () => runPersistenceEffects(engine, { engine: 'pglite' }, { hostId: localHostId(), embeddingSourceId: f.sourceId,
+    embedding: { ...profile, embed: async (texts: string[]) => { calls++; await revokeLocalWriter(engine, f.registration.id); return profile.vectors(texts); } } });
+  await run(); expect(calls).toBe(1);
+  await engine.executeRaw('UPDATE persistence_effects SET next_attempt_at=now() WHERE id=$1', [effect.id]);
+  await run(); expect(calls).toBe(1);
+  const done = await effectFor(effect.id); expect(done.state).toBe('queued'); expect(done.error_code).toBe('permission_denied');
+  expect((await engine.getChunks('item', { sourceId: f.sourceId })).every(c => !c.embedding)).toBe(true);
+}));
+
+test('reclaimed token cannot install an old reservation; original slots remain charged', () => fixture(async f => {
+  const { effect } = await armedEnrollment(f); const profile = await syntheticProfile();
+  const first = (await claimPersistenceEffect(engine, localHostId(), f.sourceId))!;
+  const prepared = (await readProjectionSnapshot(engine, 'item', f.sourceId))!;
+  const texts = wrapChunkTextsForStoredMode(prepared.snapshot.page, prepared.chunks);
+  const old = await reserveMaintenanceAttempt(engine, first, prepared, texts, profile, localHostId());
+  await retryEffect(engine, first, 'synthetic_ambiguous_provider', 0);
+  const next = (await claimPersistenceEffect(engine, localHostId(), f.sourceId))!;
+  expect(next.execution_token).not.toBe(first.execution_token);
+  await expect(engine.transaction(tx => guardMaintenanceInstallation(tx, first, old, localHostId()))).rejects.toMatchObject({ code: 'write_claim_lost' });
+  await reserveMaintenanceAttempt(engine, next, prepared, texts, profile, localHostId());
+  const current = await effectFor(effect.id);
+  if (current.data.maintenance?.version !== 2) throw new Error('Missing budget');
+  expect(current.data.maintenance.attempts).toHaveLength(2); expect(current.data.maintenance.attempts[0]).toEqual(old);
+  await failEffect(engine, next, 'synthetic_fixture_complete');
 }));
