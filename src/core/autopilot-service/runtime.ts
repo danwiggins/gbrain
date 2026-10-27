@@ -5,6 +5,7 @@ import { OperationError } from '../ops/contract.ts';
 import { isDeploymentRuntime } from '../persistence/deployment-runtime.ts';
 import type { FactoryAutopilotBootstrap } from './factory-bootstrap.ts';
 import { createWorkerControlPort } from './worker-control.ts';
+import { installProtectedWorkerRuntime } from './worker-runtime-binding.ts';
 import type { WorkerControlPort } from './worker-control-contract.ts';
 
 export interface AutopilotRuntime {
@@ -21,7 +22,11 @@ export function bindFactoryAutopilotRuntime(raw: BrainEngine, facade: BrainEngin
   starts.set(facade, async () => {
     const config = await loadConfigWithEngine(raw);
     if (!config) return unavailable();
-    const { owner } = await bootstrap.initialize(config);
+    const { owner, facts } = await bootstrap.initialize(config);
+    // The only place holding raw engine + owner + facts: bind the protected
+    // extraction/embedding pumps and the native completion verifier once. The
+    // binders refuse the facade and refuse any later replacement.
+    installProtectedWorkerRuntime(raw, owner, facts, config);
     return Object.freeze({
       workerControlFor(queueName: string): WorkerControlPort {
         const matches = owner.files.policy.workerApprovals.filter(a => a.queues.includes(queueName));
