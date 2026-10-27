@@ -602,3 +602,18 @@ test('source-job budget exhaustion is retained as a distinct native outcome code
   expect(current.state).toBe('queued'); expect(current.error_code).toBe('job_budget_exhausted');
   expect(attemptsOf(current)).toHaveLength(1);
 }));
+
+test('the default background consumer never claims armed source-job maintenance', () => fixture(async f => {
+  const { effect } = await armedEnrollment(f); const profile = await syntheticProfile();
+  const before = await effectFor(effect.id);
+  let calls = 0;
+  await runPersistenceEffects(engine, { engine: 'pglite' }, { hostId: localHostId(), limit: 20,
+    embedding: { ...profile, embed: async texts => { calls++; return profile.vectors(texts); } } });
+  expect(calls).toBe(0);
+  expect(await effectFor(effect.id)).toEqual(before);
+  expect(before).toMatchObject({ state: 'queued', attempts: 0, error_code: null });
+  // The bound source job still claims it immediately.
+  await runPersistenceEffects(engine, { engine: 'pglite' }, { hostId: localHostId(), embeddingSourceId: f.sourceId,
+    embedding: { ...profile, embed: async texts => { calls++; return profile.vectors(texts); } } });
+  expect(calls).toBe(1); expect((await effectFor(effect.id)).state).toBe('committed');
+}));

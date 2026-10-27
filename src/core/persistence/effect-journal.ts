@@ -46,6 +46,9 @@ export async function claimPersistenceEffect(engine: BrainEngine, hostId: string
       LEFT JOIN persistence_worktrees w ON w.id=e.worktree_id
       WHERE (e.state='queued' OR e.state='running' AND e.claim_expires_at<now()) AND e.next_attempt_at<=now()
       AND ($2::text IS NULL OR (e.source_id=$2 AND e.kind='embedding'))
+      -- Armed maintenance needs its source job's BudgetTracker; the default
+      -- consumer can never run it and must not bounce it behind a 30s backoff.
+      AND ($2::text IS NOT NULL OR COALESCE(e.data #>> '{maintenance,budget_state}','')<>'armed')
       AND (e.worktree_id IS NULL OR w.owner_host_id=$1::uuid)
       AND e.recovery IS NULL AND NOT EXISTS (SELECT 1 FROM persistence_effects blocked
         WHERE blocked.worktree_id=e.worktree_id AND blocked.recovery IS NOT NULL)
