@@ -36,7 +36,7 @@ export async function createNativeRecoveryCapture(engine: BrainEngine, options: 
       || recoveryCatalogFingerprint(catalog) !== options.expected.schemaSha256) {
       throw new NativeRecoveryUnqualified('Recovery brain or independently expected schema changed.');
     }
-    const storage = recoveryStorageCoverage(catalog);
+    const storage = recoveryStorageCoverage(catalog, options.expected.engine);
     if (storage.missingEngineTables.length) throw new NativeRecoveryUnqualified('Recovery is missing source-owned engine storage.');
     const rows = await captureNativeRowImages(tx, catalog, root);
     const after = await captureNativeRecoveryCatalog(tx);

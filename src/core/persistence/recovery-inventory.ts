@@ -58,6 +58,29 @@ export const RECOVERY_TABLES: readonly RecoveryTableSpec[] = Object.freeze([...b
   .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
   .map(([table, classes]) => Object.freeze({ table, classes: Object.freeze(classes) })));
 
+export type RecoveryEngine = 'postgres' | 'pglite';
+// Closed, source-cited engine-conditional DDL at b690777d65. migrate.ts v23
+// (files_source_id_page_id_ledger) returns before any DDL on PGLite, and
+// pglite-schema.ts never creates the ledger, so a PGLite schema159 brain cannot
+// hold it. This is a declared absence, not an omission: every row-bearing
+// relation an actual catalog contains is still captured.
+const ENGINE_ABSENT_TABLES: Readonly<Record<RecoveryEngine, readonly string[]>> = Object.freeze({
+  postgres: Object.freeze([] as string[]),
+  pglite: Object.freeze(['file_migration_ledger']),
+});
+for (const names of Object.values(ENGINE_ABSENT_TABLES)) {
+  for (const name of names) if (!byTable.has(name)) throw new Error('Engine-absent recovery table is not source-owned');
+}
+const TABLES_BY_ENGINE: Readonly<Record<RecoveryEngine, readonly RecoveryTableSpec[]>> = Object.freeze({
+  postgres: Object.freeze(RECOVERY_TABLES.filter(row => !ENGINE_ABSENT_TABLES.postgres.includes(row.table))),
+  pglite: Object.freeze(RECOVERY_TABLES.filter(row => !ENGINE_ABSENT_TABLES.pglite.includes(row.table))),
+});
+/** Source-owned tables that the given engine's schema159 DDL actually creates. */
+export function recoveryTablesFor(engine: unknown): readonly RecoveryTableSpec[] {
+  if (engine !== 'postgres' && engine !== 'pglite') refuse('Unknown recovery engine.');
+  return TABLES_BY_ENGINE[engine];
+}
+
 export class NativeRecoveryUnqualified extends Error {
   readonly code = 'recovery_unqualified';
   readonly servingFenced = true;
@@ -66,11 +89,12 @@ export class NativeRecoveryUnqualified extends Error {
 function refuse(reason: string): never { throw new NativeRecoveryUnqualified(reason); }
 
 /** Unknown, duplicate, missing or non-public storage cannot become an omission. */
-export function assertRecoveryTableInventory(schema: unknown, rows: unknown): void {
-  if (schema !== NATIVE_RECOVERY_SCHEMA || !Array.isArray(rows) || rows.length !== RECOVERY_TABLES.length) {
+export function assertRecoveryTableInventory(schema: unknown, rows: unknown, engine: RecoveryEngine): void {
+  const expected = recoveryTablesFor(engine);
+  if (schema !== NATIVE_RECOVERY_SCHEMA || !Array.isArray(rows) || rows.length !== expected.length) {
     refuse('The recovery schema/table inventory is not qualified.');
   }
-  const remaining = new Set(RECOVERY_TABLES.map(row => row.table));
+  const remaining = new Set(expected.map(row => row.table));
   for (const row of rows) {
     if (!row || typeof row !== 'object' || Array.isArray(row)) refuse('Malformed recovery table inventory.');
     const entry = row as Record<string, unknown>;
@@ -83,7 +107,7 @@ export function assertRecoveryTableInventory(schema: unknown, rows: unknown): vo
 export interface RecoveryIdentity {
   format: typeof NATIVE_RECOVERY_FORMAT;
   schema: typeof NATIVE_RECOVERY_SCHEMA;
-  engine: 'postgres' | 'pglite';
+  engine: RecoveryEngine;
   brainId: string;
   producerSource: string;
   producerArtifactSha256: string;

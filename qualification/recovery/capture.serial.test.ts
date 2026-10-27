@@ -14,7 +14,7 @@ import { admitWrite, claimNextWrite } from '../../src/core/persistence/journal.t
 import { cancelWriteRequest } from '../../src/core/persistence/control.ts';
 import { publishMutation } from '../../src/core/persistence/coordinator.ts';
 import { sha256 } from '../../src/core/persistence/digest.ts';
-import { RECOVERY_TABLES, NativeRecoveryUnqualified, type RecoveryIdentity } from '../../src/core/persistence/recovery-inventory.ts';
+import { recoveryTablesFor, NativeRecoveryUnqualified, type RecoveryIdentity } from '../../src/core/persistence/recovery-inventory.ts';
 import { captureNativeRecoveryCatalog, recoveryCatalogFingerprint } from '../../src/core/persistence/recovery-catalog.ts';
 import { createNativeRecoveryCapture } from '../../src/core/persistence/recovery-export.ts';
 import { captureNativeRowImages, type RecoveryRowFile } from '../../src/core/persistence/recovery-rows.ts';
@@ -108,8 +108,9 @@ afterAll(async () => {
 
 test('actual all-engine/provider capture preserves exact native text and private checksum framing', async () => {
   const captured = await capture();
-  for (const table of RECOVERY_TABLES) expect(captured.tables.some(row => row.schema === 'public' && row.table === table.table)).toBe(true);
-  expect(captured.tables.length).toBe(RECOVERY_TABLES.length + 1);
+  const engineTables = recoveryTablesFor('pglite');
+  for (const table of engineTables) expect(captured.tables.some(row => row.schema === 'public' && row.table === table.table)).toBe(true);
+  expect(captured.tables.length).toBe(engineTables.length + 1);
   const [image] = rows(captured, 'recovery_codec', 'native_values');
   expect(image).toEqual(['1', '9007199254740993', '12345678901234567890.00000100', '{ "same":1, "same":2 }',
     '{"nested": [1, null, true]}', '\\x0001ff', '2026-10-27 01:02:03.123456+00', '', null]);
@@ -126,7 +127,7 @@ test('actual all-engine/provider capture preserves exact native text and private
   expect(manifest.serving_fenced).toBe(true);
   expect(manifest.entries.length).toBe(captured.tables.length + 3);
   console.log('RECOVERY_CAPTURE_NATIVE ' + JSON.stringify({ engine: 'pglite', source: sourceCommit,
-    engine_tables: RECOVERY_TABLES.length, provider_tables: 1, codec_roundtrip: true,
+    engine_tables: engineTables.length, provider_tables: 1, codec_roundtrip: true,
     artifact_binding_qualified: false, quiescence_qualified: false, serving_fenced: true }));
 }, 60_000);
 

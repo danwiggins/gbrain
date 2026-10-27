@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { RECOVERY_CLASSES, RECOVERY_TABLES, NativeRecoveryUnqualified, assertRecoveryTableInventory,
+import { RECOVERY_CLASSES, RECOVERY_TABLES, NativeRecoveryUnqualified, assertRecoveryTableInventory, recoveryTablesFor,
   assertRecoveryIdentity, recoveryPosition, assertRecoveryInterval, type RecoveryIdentity } from '../src/core/persistence/recovery-inventory.ts';
 
 const catalog = () => RECOVERY_TABLES.map(row => ({ schema: 'public', table: row.table }));
@@ -15,17 +15,30 @@ test('closed schema159 inventory includes active fact, maintenance, autopilot, i
   expect(RECOVERY_CLASSES).toHaveLength(12);
   expect(Object.isFrozen(RECOVERY_TABLES)).toBe(true);
   expect(RECOVERY_TABLES.every(row => Object.isFrozen(row) && Object.isFrozen(row.classes) && row.classes.length > 0)).toBe(true);
-  expect(() => assertRecoveryTableInventory('159', catalog())).not.toThrow();
+  expect(() => assertRecoveryTableInventory('159', catalog(), 'postgres')).not.toThrow();
 });
 test('unknown active storage and missing tables cannot masquerade as empty classes', () => {
   const missing = catalog().slice(1), added = [...catalog(), { schema: 'public', table: 'new_provider_rows' }];
   const substituted = catalog(); substituted[0] = { schema: 'public', table: 'new_provider_rows' };
   for (const value of [missing, added, substituted, [...catalog().slice(1), catalog()[1]],
     catalog().map(row => ({ ...row, schema: 'private' })), catalog().map(row => ({ ...row, ignored: true }))]) {
-    expect(() => assertRecoveryTableInventory('159', value)).toThrow(NativeRecoveryUnqualified);
+    expect(() => assertRecoveryTableInventory('159', value, 'postgres')).toThrow(NativeRecoveryUnqualified);
   }
-  expect(() => assertRecoveryTableInventory(159, catalog())).toThrow(NativeRecoveryUnqualified);
-  expect(() => assertRecoveryTableInventory('145', catalog())).toThrow(NativeRecoveryUnqualified);
+  expect(() => assertRecoveryTableInventory(159, catalog(), 'postgres')).toThrow(NativeRecoveryUnqualified);
+  expect(() => assertRecoveryTableInventory('145', catalog(), 'postgres')).toThrow(NativeRecoveryUnqualified);
+});
+test('engine-conditional schema159 DDL is a closed source-cited absence, not a silent omission', () => {
+  expect(recoveryTablesFor('postgres')).toEqual(RECOVERY_TABLES);
+  const pglite = recoveryTablesFor('pglite').map(row => row.table);
+  expect(pglite).toHaveLength(79);
+  expect(RECOVERY_TABLES.map(row => row.table).filter(name => !pglite.includes(name))).toEqual(['file_migration_ledger']);
+  const pgliteCatalog = pglite.map(table => ({ schema: 'public', table }));
+  expect(() => assertRecoveryTableInventory('159', pgliteCatalog, 'pglite')).not.toThrow();
+  // The PostgreSQL inventory still requires the ledger; PGLite cannot claim it silently either way.
+  expect(() => assertRecoveryTableInventory('159', pgliteCatalog, 'postgres')).toThrow(NativeRecoveryUnqualified);
+  expect(() => assertRecoveryTableInventory('159', catalog(), 'pglite')).toThrow(NativeRecoveryUnqualified);
+  expect(() => assertRecoveryTableInventory('159', catalog(), 'sqlite' as never)).toThrow(NativeRecoveryUnqualified);
+  expect(Object.isFrozen(recoveryTablesFor('pglite'))).toBe(true);
 });
 test('independently pinned producer and target identity cannot be rebound through package fields', () => {
   expect(() => assertRecoveryIdentity({ ...identity }, identity)).not.toThrow();

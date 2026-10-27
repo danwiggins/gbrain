@@ -17,13 +17,16 @@ const catalog = (): NativeRecoveryCatalog => ({ schema: '159', brainId: '0000000
 });
 test('provider, materialized, foreign and sequence storage remains explicit rather than hidden behind engine counts', () => {
   const parsed = parseNativeRecoveryCatalog(JSON.stringify(catalog()));
-  const scope = recoveryStorageCoverage(parsed);
+  const scope = recoveryStorageCoverage(parsed, 'postgres');
   expect(scope.engineTables).toEqual([{ schema: 'public', table: 'pages' }]);
   expect(scope.otherTables.map(row => [row.schema, row.table])).toEqual([
     ['storage', 'objects'], ['provider', 'retained_projection'], ['provider', 'external_rows']]);
   expect(scope.foreignTables).toEqual([{ schema: 'provider', name: 'external_rows' }]);
   expect(scope.sequences).toEqual([{ schema: 'public', name: 'pages_id_seq' }]);
   expect(scope.missingEngineTables.length).toBe(79);
+  const pglite = recoveryStorageCoverage(parsed, 'pglite');
+  expect(pglite.missingEngineTables.length).toBe(78);
+  expect(pglite.missingEngineTables).not.toContain('file_migration_ledger');
   expect(scope.servingFenced).toBe(true);
 });
 test('catalog cannot claim consistency outside a real read-only repeatable-read snapshot', () => {

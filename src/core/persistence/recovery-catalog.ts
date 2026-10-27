@@ -1,7 +1,7 @@
 /** Native snapshot metadata. No DDL, row writes, provider calls or credentials. */
 import type { BrainEngine } from '../engine.ts';
 import { digest } from './digest.ts';
-import { NativeRecoveryUnqualified, NATIVE_RECOVERY_SCHEMA, RECOVERY_TABLES } from './recovery-inventory.ts';
+import { NativeRecoveryUnqualified, NATIVE_RECOVERY_SCHEMA, recoveryTablesFor, type RecoveryEngine } from './recovery-inventory.ts';
 
 // Catalog scope is intentionally wider than the 80 source-known engine tables:
 // provider/extension tables, sequences, views, policies and routines remain
@@ -161,8 +161,8 @@ export function recoveryCatalogFingerprint(catalog: NativeRecoveryCatalog): stri
     relations: catalog.relations, routines: catalog.routines, types: catalog.types,
     schemas: catalog.schemas, defaultAcls: catalog.defaultAcls });
 }
-export function recoveryStorageCoverage(catalog: NativeRecoveryCatalog) {
-  const engine = new Set(RECOVERY_TABLES.map(row => row.table));
+export function recoveryStorageCoverage(catalog: NativeRecoveryCatalog, kind: RecoveryEngine) {
+  const engine = new Set(recoveryTablesFor(kind).map(row => row.table));
   const tables = catalog.relations.filter(row => ['r','p','m','f'].includes(row.kind));
   const engineTables = tables.filter(row => row.schema === 'public' && engine.has(row.name));
   const otherTables = tables.filter(row => row.schema !== 'public' || !engine.has(row.name));
