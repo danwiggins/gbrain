@@ -3,16 +3,16 @@ import type { BrainEngine } from '../engine.ts';
 import { OperationError } from '../ops/contract.ts';
 import { assertGenericJobDomain } from './generic-domain.ts';
 import { originalGenericAuthority, type GenericAuthorityRow } from './generic-authority.ts';
-import { assertAutomaticRetention } from '../retention-policy.ts';
+import { assertAutomaticRetention, currentRetentionDecision } from '../retention-policy.ts';
 
 export const GENERIC_RETENTION_BATCH_SIZE = 256;
 type Reason = 'privateDomain' | 'unreviewedAuthority' | 'changedEligibility' | 'connectedJobs' | 'attachments' | 'dependentHistory';
-export interface GenericPruneOptions { olderThan: Date; status: string[]; dryRun?: boolean; afterId?: number }
+export interface GenericPruneOptions { olderThan: Date; status: string[]; dryRun?: boolean; afterId?: number; upperId?: number }
 export interface GenericPruneReport {
   status: 'completed' | 'incomplete' | 'dry-run' | 'retention-held';
   visited: number; scanned: number; eligible: number; deleted: number; excluded: Record<Reason, number>;
   remaining: boolean; nextCursorId: number;
-  scope: { afterId: number; throughId: number; cutoff: string; batchSize: number };
+  scope: { afterId: number; throughId: number; upperId: number; cutoff: string; batchSize: number };
 }
 const TERMINAL = new Set(['completed', 'failed', 'dead', 'cancelled']);
 const META = `id,queue,status,submission_authority,jsonb_typeof(submission_authority) AS authority_type,
@@ -72,29 +72,43 @@ function classify(row: Candidate): Reason | null {
 }
 export function emptyGenericPruneReport(opts: GenericPruneOptions, held = false): GenericPruneReport {
   const afterId = opts.afterId ?? 0;
+  const upperId = opts.upperId ?? 2_147_483_647;
   if (!Number.isSafeInteger(afterId) || afterId < 0 || afterId > 2_147_483_647
+      || !Number.isSafeInteger(upperId) || upperId < afterId || upperId > 2_147_483_647
       || !Number.isFinite(opts.olderThan.getTime()) || !Array.isArray(opts.status)
       || opts.status.some(status => !TERMINAL.has(status))) throw new OperationError('invalid_params', 'Invalid generic retention scope.');
   return { status: held ? 'retention-held' : opts.dryRun ? 'dry-run' : 'completed', visited: 0, scanned: 0, eligible: 0, deleted: 0,
     excluded: { privateDomain: 0, unreviewedAuthority: 0, changedEligibility: 0, connectedJobs: 0, attachments: 0, dependentHistory: 0 },
     remaining: false, nextCursorId: afterId,
-    scope: { afterId, throughId: afterId, cutoff: opts.olderThan.toISOString(), batchSize: GENERIC_RETENTION_BATCH_SIZE } };
+    scope: { afterId, throughId: afterId, upperId, cutoff: opts.olderThan.toISOString(), batchSize: GENERIC_RETENTION_BATCH_SIZE } };
 }
 
 /** No concurrent schema migration is permitted by this qualified contract.
  * One batch plus a one-row lookahead is bounded; caller owns durable continuation. */
 export async function pruneGenericBatch(engine: BrainEngine, opts: GenericPruneOptions): Promise<GenericPruneReport> {
   const report = emptyGenericPruneReport(opts);
-  const checkPolicy = () => assertAutomaticRetention('receipt-history', (Date.now() - opts.olderThan.getTime()) / 3_600_000);
-  if (!opts.dryRun) checkPolicy();
+  const checkPolicy = () => {
+    assertAutomaticRetention('receipt-history');
+    const decision = currentRetentionDecision('receipt-history');
+    if (decision.status !== 'approved-window' || !Number.isSafeInteger(decision.hours) || decision.hours! <= 0) {
+      throw new OperationError('retention_held', 'Generic job retention is held by the current operator window.');
+    }
+    return decision.hours!;
+  };
+  const admittedHours = !opts.dryRun ? checkPolicy() : null;
   return engine.transaction(async tx => {
+    if (admittedHours !== null) {
+      const [window] = await tx.executeRaw<{ allowed: unknown }>(
+        "SELECT $1::text::timestamptz<=statement_timestamp()-($2::double precision*interval '1 hour') AS allowed", [report.scope.cutoff, admittedHours]);
+      if (window?.allowed !== true) throw new OperationError('retention_held', 'The fixed generic job retention cutoff is outside the current operator window.');
+    }
     verifyGenericRetentionCatalog(await tx.executeRaw<Record<string, unknown>>(GENERIC_RETENTION_CATALOG_SQL));
     // Page the primary key BEFORE age/state filtering. Sparse eligible history
     // cannot force loading all lifetime metadata or strand the cursor on gaps.
-    const page = await tx.executeRaw<{ id: number }>(`SELECT id FROM minion_jobs WHERE id>$1 ORDER BY id LIMIT ${GENERIC_RETENTION_BATCH_SIZE}`, [report.scope.afterId]);
+    const page = await tx.executeRaw<{ id: number }>(`SELECT id FROM minion_jobs WHERE id>$1 AND id<=$2 ORDER BY id LIMIT ${GENERIC_RETENTION_BATCH_SIZE}`, [report.scope.afterId, report.scope.upperId]);
     if (!Array.isArray(page) || page.length > GENERIC_RETENTION_BATCH_SIZE) refuse();
     let previous = report.scope.afterId;
-    for (const row of page) { if (!row || id(row.id) <= previous) refuse(); previous = row.id; }
+    for (const row of page) { if (!row || id(row.id) <= previous || row.id > report.scope.upperId) refuse(); previous = row.id; }
     const pageIds = page.map(row => row.id), pageSet = new Set(pageIds);
     report.visited = page.length;
     report.nextCursorId = report.scope.throughId = previous;
@@ -151,17 +165,18 @@ export async function pruneGenericBatch(engine: BrainEngine, opts: GenericPruneO
       if (excluded) { report.excluded[excluded]++; continue; }
       report.eligible++;
       if (!opts.dryRun) {
-        checkPolicy();
+        const currentHours = checkPolicy();
         const deleted = await tx.executeRaw<{ id: number }>(`DELETE FROM minion_jobs WHERE id=$1 AND queue=$2
-          AND submission_authority=$3::jsonb AND status=ANY($4::text[]) AND updated_at<$5::text::timestamptz RETURNING id`,
-        [row.id, row.queue, row.submission_authority, opts.status, report.scope.cutoff]);
+          AND submission_authority=$3::jsonb AND status=ANY($4::text[]) AND updated_at<$5::text::timestamptz
+          AND $5::text::timestamptz<=statement_timestamp()-($6::double precision*interval '1 hour') RETURNING id`,
+        [row.id, row.queue, row.submission_authority, opts.status, report.scope.cutoff, currentHours]);
         if (!Array.isArray(deleted) || deleted.length !== 1 || id(deleted[0].id) !== row.id) refuse();
         report.deleted++;
       }
     }
     report.excluded.changedEligibility += originals.size - current.size;
-    const remaining = await tx.executeRaw<{ id: number }>('SELECT id FROM minion_jobs WHERE id>$1 ORDER BY id LIMIT 1', [previous]);
-    if (!Array.isArray(remaining) || remaining.length > 1 || remaining.some(row => id(row.id) <= previous)) refuse();
+    const remaining = await tx.executeRaw<{ id: number }>('SELECT id FROM minion_jobs WHERE id>$1 AND id<=$2 ORDER BY id LIMIT 1', [previous, report.scope.upperId]);
+    if (!Array.isArray(remaining) || remaining.length > 1 || remaining.some(row => id(row.id) <= previous || row.id > report.scope.upperId)) refuse();
     report.remaining = remaining.length === 1;
     if (report.remaining || Object.values(report.excluded).some(count => count > 0)) report.status = 'incomplete';
     if (report.scanned !== report.eligible + Object.values(report.excluded).reduce((a, b) => a + b, 0)) refuse();
