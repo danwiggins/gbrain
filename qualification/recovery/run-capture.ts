@@ -17,3 +17,4 @@ for (const [name, args] of stages) {
   console.log('RECOVERY_CAPTURE_STAGE_RESULT ' + JSON.stringify({ name, exit_code: child.exitCode }));
   if (child.exitCode !== 0) process.exit(child.exitCode || 1);
 }
+export {};
