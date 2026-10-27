@@ -53,8 +53,12 @@ async function snapshot(engine = native.admin) {
   for (const table of tables) rows.push([table, await engine.executeRaw(`SELECT to_jsonb(t) AS row FROM public."${table}" t ORDER BY to_jsonb(t)::text`)]);
   return rows;
 }
-const prune = (engine = native.a, upperId?: number) => withAutomaticRetention('receipt-history', () =>
-  new MinionQueue(engine).pruneWithReport({ olderThan: new Date(), upperId }));
+async function prune(engine = native.a, upperId?: number) {
+  const result = await withAutomaticRetention('receipt-history', () =>
+    new MinionQueue(engine).pruneWithReport({ olderThan: new Date(), upperId }));
+  if ('reason' in result || result.status === 'retention-held') throw new Error('The actual approved pruning was held');
+  return result;
+}
 const initialize = () => withAutomaticRetention('receipt-history', () => initializeGenericRetentionSweep(native.admin));
 const sweep = (engine = native.a) => withAutomaticRetention('receipt-history', () => runGenericRetentionSweep(engine));
 
@@ -114,6 +118,7 @@ for (const ref of GENERIC_RETENTION_REFERENCES) {
       expect(waiter).not.toBe(holder); release.resolve();
       await inserting; const report = await pruning;
       expect(report).toMatchObject({ eligible: 0, deleted: 0, remaining: false });
+      if (!expected) throw new Error('The native reference transaction did not retain its complete snapshot');
       expect(report.excluded[ref.reason]).toBe(1); expect(await snapshot()).toEqual(expected);
       record({ scenario: 'reference-wins', reference: label, holder, waiter, observedBlocked: true, deleted: report.deleted });
     } finally { release.resolve(); await Promise.allSettled(work); }
@@ -178,6 +183,7 @@ test('native readonly preview and transaction-local DMY preserve the exact reque
     await tx.executeRaw("SET LOCAL DateStyle TO 'SQL, DMY'");
     return withAutomaticRetention('receipt-history', () => new MinionQueue(tx).pruneWithReport({ olderThan: new Date('2020-01-02T00:00:00.000Z') }));
   });
+  if ('reason' in exact || exact.status === 'retention-held') throw new Error('The actual approved DMY pruning was held');
   expect(exact).toMatchObject({ eligible: 1, deleted: 1, scope: { cutoff: '2020-01-02T00:00:00.000Z' } });
   expect(await native.admin.executeRaw('SELECT id FROM minion_jobs ORDER BY id')).toEqual([{ id: b }]);
   record({ scenario: 'readonly-and-dmy', older, newer, previewCutoff: preview.scope.cutoff, actualCutoff: exact.scope.cutoff });
