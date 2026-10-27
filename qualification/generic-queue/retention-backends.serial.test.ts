@@ -281,20 +281,20 @@ test('actual reference-probe plans retain index definitions, cardinalities, buff
     const plan = await native.admin.executeRaw('EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) ' + sql, [[target]]);
     expect(plan).toHaveLength(1); arms.push({ reference: `${ref.table}.${ref.column}`, sql, plan });
   }
-  let actualProbe: { sql: string; params: unknown[] } | undefined;
+  const captured: { probe?: { sql: string; params: unknown[] } } = {};
   const observed = observedTransactions(native.a, async tx => new Proxy(tx, { get(owner, key) {
     if (key === 'executeRaw') return (sql: string, params?: unknown[], options?: { signal?: AbortSignal }) => {
-      if (sql.startsWith('SELECT c.id,') && params) actualProbe = { sql, params };
+      if (sql.startsWith('SELECT c.id,') && params) captured.probe = { sql, params };
       return tx.executeRaw(sql, params, options);
     };
     const value = Reflect.get(owner, key, owner); return typeof value === 'function' ? value.bind(owner) : value;
   } }));
   const start = performance.now(), result = await prune(observed, target), elapsedMs = performance.now() - start;
   expect(result).toMatchObject({ eligible: 0, deleted: 0, visited: 1, excluded: { connectedJobs: 1 } });
-  if (!actualProbe) throw new Error('Actual combined reference statement was not observed');
-  const combinedPlan = await native.admin.executeRaw('EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) ' + actualProbe.sql, actualProbe.params);
+  if (!captured.probe) throw new Error('Actual combined reference statement was not observed');
+  const combinedPlan = await native.admin.executeRaw('EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) ' + captured.probe.sql, captured.probe.params);
   expect(combinedPlan).toHaveLength(1);
   record({ scenario: 'measured-reference-work', fixtureRowsPerHistoryTable: cardinality, counts, indexes, arms,
-    actualCombinedSql: actualProbe.sql, combinedPlan, elapsedMs, result,
+    actualCombinedSql: captured.probe.sql, combinedPlan, elapsedMs, result,
     limitation: 'Synthetic cardinalities and native role only; no production-scale latency or future-DDL safety claim.' });
 });
