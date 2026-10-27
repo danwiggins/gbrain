@@ -22,7 +22,12 @@ export interface WorkerExtractionResult {
   /** Bounded server-owned reason code, never a provider error/body. */
   reason?: string;
 }
+export interface WorkerEmbeddingMaintenanceResult {
+  state: 'completed' | 'parked'; requestCount: number; committedCount: number;
+  reason?: string;
+}
 type Pump = (permit: WorkerExecutionPermit, signal?: AbortSignal, shutdownSignal?: AbortSignal) => Promise<WorkerExtractionResult>;
+type EmbeddingPump = (permit: WorkerExecutionPermit, signal?: AbortSignal, shutdownSignal?: AbortSignal) => Promise<WorkerEmbeddingMaintenanceResult>;
 interface PermitState {
   owner: BrainEngine; scope: WorkerQueueScope; binding: Readonly<WorkerExecutionBinding>;
   leaseToken: string; authorityDigest: string;
@@ -32,6 +37,7 @@ interface ExecutionRow extends WorkerControlRow { claim_generation: string | num
 const permits = new WeakMap<object, PermitState>();
 const phases = new WeakMap<object, PhaseState>();
 const pumps = new WeakMap<BrainEngine, Pump>();
+const embeddingPumps = new WeakMap<BrainEngine, EmbeddingPump>();
 const denied = (): never => { throw new OperationError('permission_denied', 'A current owner-bound native worker execution permit is required.'); };
 function retained(owner: BrainEngine, permit: WorkerExecutionPermit): PermitState {
   const value = permits.get(permit);
@@ -54,7 +60,7 @@ export async function issueWorkerExecutionPermit(owner: BrainEngine, tx: BrainEn
   assertWorkerQueueOwner(scope, owner); transaction(owner, tx);
   const where = workerQueuePredicate(scope, 2);
   const [row] = await tx.executeRaw<ExecutionRow>(`SELECT * FROM minion_jobs WHERE id=$1 AND lock_token=$2 AND (${where.sql})`, [jobId, leaseToken, ...where.params]);
-  if (!row || !['autopilot-cycle', 'autopilot-global-maintenance'].includes(row.name)) return denied();
+  if (!row || !['autopilot-cycle', 'autopilot-global-maintenance', 'embed-backfill'].includes(row.name)) return denied();
   await assertWorkerQueueRow(tx, scope, call, row, { lockToken: leaseToken });
   const a = row.submission_authority;
   const generation = String(row.claim_generation);
@@ -75,6 +81,13 @@ export function bindWorkerExtractionPump(owner: BrainEngine, pump: Pump): void {
   const prior = pumps.get(owner);
   if (prior && prior !== pump) throw new OperationError('worker_binding_changed', 'The native worker extraction pump is immutable until engine restart.');
   pumps.set(owner, pump);
+}
+/** A distinct code-owned entry: embedding authority never routes through extraction. */
+export function bindWorkerEmbeddingMaintenancePump(owner: BrainEngine, pump: EmbeddingPump): void {
+  if (isDeploymentRuntime(owner) || typeof pump !== 'function') return denied();
+  const prior = embeddingPumps.get(owner);
+  if (prior && prior !== pump) throw new OperationError('worker_binding_changed', 'The native embedding maintenance pump is immutable until engine restart.');
+  embeddingPumps.set(owner, pump);
 }
 /** Credential refresh/verification happens outside every native transaction. */
 export async function prepareWorkerExecutionPhase(owner: BrainEngine, permit: WorkerExecutionPermit): Promise<WorkerExecutionPhasePermit> {
@@ -112,7 +125,8 @@ export async function assertWorkerExecutionPhase(tx: BrainEngine, phase: WorkerE
 }
 export async function runWorkerExtractionPump(owner: BrainEngine, permit: WorkerExecutionPermit,
   signal?: AbortSignal, shutdownSignal?: AbortSignal): Promise<WorkerExtractionResult> {
-  retained(owner, permit);
+  const current = retained(owner, permit);
+  if (!['autopilot-cycle', 'autopilot-global-maintenance'].includes(current.binding.task)) return denied();
   const pump = pumps.get(owner);
   if (!pump) throw new OperationError('worker_handler_unavailable', 'This native engine has no installed protected extraction pump.');
   signal?.throwIfAborted();
@@ -124,6 +138,25 @@ export async function runWorkerExtractionPump(owner: BrainEngine, permit: Worker
     || !Number.isSafeInteger(result.committedCount) || result.committedCount < 0
     || result.reason !== undefined && (typeof result.reason !== 'string' || !/^[a-z][a-z0-9_-]{0,79}$/.test(result.reason))) {
     throw new OperationError('worker_result_invalid', 'The protected extraction pump did not return a bounded control result.');
+  }
+  return Object.freeze(result);
+}
+
+/** New enrollment is lease-bound. Already accepted native recovery does not call this entry. */
+export async function runWorkerEmbeddingMaintenancePump(owner: BrainEngine, permit: WorkerExecutionPermit,
+  signal?: AbortSignal, shutdownSignal?: AbortSignal): Promise<WorkerEmbeddingMaintenanceResult> {
+  if (retained(owner, permit).binding.task !== 'embed-backfill') return denied();
+  const pump = embeddingPumps.get(owner);
+  if (!pump) throw new OperationError('worker_handler_unavailable', 'This native engine has no installed protected embedding maintenance pump.');
+  signal?.throwIfAborted();
+  if (shutdownSignal?.aborted) return { state: 'parked', requestCount: 0, committedCount: 0, reason: 'worker_shutdown' };
+  await prepareWorkerExecutionPhase(owner, permit);
+  const result = normalizeServiceControlJson(await pump(permit, signal, shutdownSignal));
+  if (!result || Object.keys(result).some(key => !['state', 'requestCount', 'committedCount', 'reason'].includes(key))
+    || !['completed', 'parked'].includes(result.state) || !Number.isSafeInteger(result.requestCount) || result.requestCount < 0
+    || !Number.isSafeInteger(result.committedCount) || result.committedCount < 0
+    || result.reason !== undefined && (typeof result.reason !== 'string' || !/^[a-z][a-z0-9_-]{0,79}$/.test(result.reason))) {
+    throw new OperationError('worker_result_invalid', 'The protected embedding pump did not return a bounded control result.');
   }
   return Object.freeze(result);
 }
