@@ -391,9 +391,6 @@ export class MinionWorker extends EventEmitter {
     }
 
     if (this.workerControl) {
-      // Child bootstrap must be implemented before the protected path can
-      // support process isolation; never fall back to generic child authority.
-      if (this.opts.jobIsolation === 'process') throw new Error('Protected worker process bootstrap is not supported.');
       const state = await this.workerControl.startup({ queue: this.opts.queue, registeredNames: Array.from(this.handlers.keys()) });
       if (state.state !== 'ready') throw new Error(`Protected worker startup refused: ${state.code}`);
       if (state.protocol !== 'worker-control-v1' || state.queue !== this.opts.queue || !/^[0-9a-f]{64}$/.test(state.bindingDigest)
@@ -1350,6 +1347,7 @@ export class MinionWorker extends EventEmitter {
         ? await runJobInChild({
             jobId: job.id,
             jobName: job.name,
+            workerQueue: this.workerControl ? this.opts.queue : undefined,
             lockToken,
             abortSignal: abort.signal,
             shutdownSignal: this.shutdownAbort.signal,

@@ -33,7 +33,8 @@ import { authorizeJobExecution, withSubmissionAuthority } from './submission-aut
 import type { BrainEngine } from '../engine.ts';
 import { MinionQueue } from './queue.ts';
 import type { MinionHandler } from './types.ts';
-import { buildJobContext } from './job-context.ts';
+import { buildControlledJobContext, buildJobContext } from './job-context.ts';
+import type { WorkerControlPort } from '../autopilot-service/worker-control-contract.ts';
 import { withChatPhase } from '../ai/chat-usage.ts';
 import {
   JOB_CHILD_EXIT_NOT_CLAIMED,
@@ -50,6 +51,8 @@ export interface RunChildOpts {
 }
 
 export interface RunChildInjectables {
+  /** Actual CLI supplies a separately bootstrapped protected port, never a bearer. */
+  workerControl?: WorkerControlPort;
   /** Hermetic tests inject a handler map instead of registerBuiltinHandlers. */
   resolveHandler: (name: string) => MinionHandler | undefined;
   /** Watchdog cadence override (default 15s). */
@@ -70,7 +73,8 @@ export async function runChildJobEntry(
   // Ground truth is the DB row, re-read here (one SELECT) rather than a
   // serialized payload: the parent claimed it, but reclaim/cancel can race
   // our startup. A mismatch means we must not run the handler at all.
-  const job = await queue.getJob(opts.jobId);
+  const control = injectables.workerControl;
+  const job = control ? await control.readClaimedJob(opts.jobId, opts.lockToken) : await queue.getJob(opts.jobId);
   if (!job || job.status !== 'active' || job.lock_token !== opts.lockToken) {
     process.stderr.write(
       `[run-child] job ${opts.jobId} is not claimed by this token ` +
@@ -141,7 +145,7 @@ export async function runChildJobEntry(
   }
 
   try {
-    const context = buildJobContext(
+    const context = control ? buildControlledJobContext(control, job, opts.lockToken, abort.signal, shutdown.signal) : buildJobContext(
       engine,
       queue,
       job,
@@ -153,8 +157,15 @@ export async function runChildJobEntry(
     try {
       // #4218: same phase attribution as the in-process worker path — the
       // isolated child runs its own gateway, so the wrap must live here too.
-      const authority = await authorizeJobExecution(engine, job);
-      const result = await withSubmissionAuthority(authority, () => withChatPhase(`job:${job.name}`, () => handler(context)), abort.signal);
+      let result: unknown;
+      const invoke = () => withChatPhase(`job:${job.name}`, () => handler(context));
+      if (control) {
+        await control.authorizeExecution(job.id, opts.lockToken);
+        result = await invoke();
+      } else {
+        const authority = await authorizeJobExecution(engine, job);
+        result = await withSubmissionAuthority(authority, invoke, abort.signal);
+      }
       // completeJob's {value: x} wrap decision must run BEFORE JSON
       // serialization: a JSON round-trip changes typeof for Date /
       // toJSON-bearing results (object → string), which would flip the wrap

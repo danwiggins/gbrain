@@ -101,6 +101,8 @@ const PER_JOB_ABORT_REASONS = new Set<string>([
 export interface RunJobInChildOpts {
   jobId: number;
   jobName: string;
+  /** Routing only; child independently acquires its protected native authority. */
+  workerQueue?: string;
   lockToken: string;
   /** Per-job abort (timeout / cancel / lock-lost / lock-renewal-failed). */
   abortSignal: AbortSignal;
@@ -162,7 +164,7 @@ export async function runJobInChild(opts: RunJobInChildOpts): Promise<unknown> {
 
   const inv = buildSpawnInvocation(opts.tiniPath, opts.invocation.cmd, [
     ...opts.invocation.argsPrefix,
-    ...buildChildArgs(opts.jobId, base),
+    ...buildChildArgs(opts.jobId, base, opts.workerQueue),
   ]);
 
   let child: ChildProcess;

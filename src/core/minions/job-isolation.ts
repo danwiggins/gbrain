@@ -228,8 +228,12 @@ export async function decodeChildOutcomeFileAsync(
  * worker's cwd and would drop GBRAIN_ALLOW_SHELL_JOBS again whenever a .env
  * there assigns it; `jobs run-child` re-asserts the env var from the flag.
  */
-export function buildChildArgs(jobId: number, env: Record<string, string | undefined> = process.env): string[] {
+export function buildChildArgs(jobId: number, env: Record<string, string | undefined> = process.env, workerQueue?: string): string[] {
   const args = ['jobs', 'run-child', '--job-id', String(jobId)];
+  if (workerQueue !== undefined) {
+    if (typeof workerQueue !== 'string' || !/^[a-z][a-z0-9_-]{0,79}$/.test(workerQueue)) throw new TypeError('Invalid protected worker queue routing hint.');
+    args.push('--worker-queue', workerQueue);
+  }
   if (env.GBRAIN_ALLOW_SHELL_JOBS === '1') args.push('--allow-shell-jobs');
   return args;
 }

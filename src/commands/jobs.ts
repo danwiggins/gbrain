@@ -15,6 +15,7 @@ import { assertEmbedBackfillQueueAdmission } from '../core/minions/embed-backfil
 import { isProtectedJobName } from '../core/minions/protected-names.ts';
 import { MinionQueue, deriveWedgeSignal } from '../core/minions/queue.ts';
 import { MinionWorker } from '../core/minions/worker.ts';
+import { startAutopilotRuntime } from '../core/autopilot-service/runtime.ts';
 import {
   WORKER_EXIT_RSS_WATCHDOG,
   JOB_CHILD_EXIT_USAGE,
@@ -1499,14 +1500,15 @@ export async function runJobs(engineOrNull: BrainEngine | null, args: string[]):
           process.exit(JOB_CHILD_EXIT_USAGE);
         }
         const jobIdRaw = parseFlag(args, '--job-id');
+        const workerQueue = parseFlag(args, '--worker-queue');
         const jobId = jobIdRaw != null ? parseInt(jobIdRaw, 10) : NaN;
         const lockToken = process.env[CHILD_ENV.lockToken];
         const resultPath = process.env[CHILD_ENV.resultPath];
         const parentPidRaw = parseInt(process.env[CHILD_ENV.parentPid] ?? '0', 10);
-        if (!Number.isInteger(jobId) || jobId <= 0 || !lockToken || !resultPath) {
+        if (!Number.isInteger(jobId) || jobId <= 0 || !lockToken || !resultPath || !workerQueue) {
           console.error(
             '[run-child] internal command spawned by the jobs worker; requires ' +
-            `a numeric job id plus ${CHILD_ENV.lockToken} and ${CHILD_ENV.resultPath} in env.`,
+            `a numeric job id, protected worker queue routing hint, plus ${CHILD_ENV.lockToken} and ${CHILD_ENV.resultPath} in env.`,
           );
           await engine.disconnect();
           process.exit(JOB_CHILD_EXIT_USAGE);
@@ -1514,8 +1516,12 @@ export async function runJobs(engineOrNull: BrainEngine | null, args: string[]):
 
         // Same handler surface as the worker: registerBuiltinHandlers also
         // performs plugin discovery, so plugin subagent jobs isolate too.
+        const runtime = await startAutopilotRuntime(engine);
+        const workerControl = runtime.workerControlFor(workerQueue);
         const throwaway = new MinionWorker(engine, { queue: 'default', concurrency: 1 });
         await registerBuiltinHandlers(throwaway, engine, { quiet: true });
+        const state = await workerControl.startup({ queue: workerQueue, registeredNames: throwaway.registeredNames });
+        if (state.state !== 'ready') throw new Error(`Protected child startup refused: ${state.code}`);
 
         let code: number;
         try {
@@ -1527,7 +1533,7 @@ export async function runJobs(engineOrNull: BrainEngine | null, args: string[]):
               resultPath,
               parentPid: Number.isInteger(parentPidRaw) && parentPidRaw > 0 ? parentPidRaw : 0,
             },
-            { resolveHandler: (name) => throwaway.getHandler(name) },
+            { resolveHandler: (name) => state.supportedNames.includes(name) ? throwaway.getHandler(name) : undefined, workerControl },
           );
         } catch (e) {
           console.error(`[run-child] fatal: ${e instanceof Error ? e.message : String(e)}`);
@@ -1554,6 +1560,10 @@ export async function runJobs(engineOrNull: BrainEngine | null, args: string[]):
       if (hasFlag(args, '--allow-shell-jobs')) process.env.GBRAIN_ALLOW_SHELL_JOBS = '1';
 
       const queueName = parseFlag(args, '--queue') ?? 'default';
+      // Register owner-only native protocols/credentials before any worker or
+      // persistence consumer can run; a missing owner never falls back raw.
+      const runtime = await startAutopilotRuntime(engine);
+      const workerControl = runtime.workerControlFor(queueName);
       const concurrency = resolveWorkerConcurrency(args);
       // --max-rss: explicit value wins (including 0 to disable the watchdog).
       // Absent → cgroup-aware auto-size (issue #1678): the flat 2048MB default
@@ -1678,6 +1688,7 @@ export async function runJobs(engineOrNull: BrainEngine | null, args: string[]):
       const worker = new MinionWorker(engine, {
         queue: queueName, concurrency, maxRssMb, healthCheckInterval,
         jobIsolation, childCliInvocation, childTiniPath,
+        workerControl,
       });
       await registerBuiltinHandlers(worker, engine);
 
