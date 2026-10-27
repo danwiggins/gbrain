@@ -27,6 +27,7 @@ import { recoveryStagingFile } from './staging.ts';
 import { selectEffectRecoveries } from './effect-recovery-scan.ts';
 import { isValidSourceId } from '../source-id.ts';
 import { reserveMaintenanceAttempt, guardMaintenanceInstallation, type MaintenanceAttempt } from './retrieval-budget.ts';
+import { nativeMaintenanceEmbedding } from './retrieval-provider.ts';
 
 export interface EffectWorkerOptions {
   hostId: string;
@@ -119,22 +120,20 @@ async function embedPage(engine: BrainEngine, config: GBrainConfig, effect: Pers
   if (!effect.data.source_scan && (snapshot.revision !== effect.revision || snapshot.page.id !== effect.data.page_id)) {
     await completeEffect(engine, effect, { embedding: 'superseded', reason: 'revision_changed' }); return;
   }
-  // Enrollment is safe to qualify before real-spend admission exists. No runtime
-  // config or caller-supplied embedding override can bypass this temporary hold.
+  // Legacy unarmed requests cannot gain a provider budget on retry.
   if (effect.data.maintenance) {
     if (effect.data.maintenance.version !== 2 || effect.data.maintenance.budget_state !== 'armed') {
       throw new OperationError('maintenance_budget_required', 'Maintenance embedding requires a finite reviewed attempt budget.');
     }
-    // Intermediate provider-free qualification only. The actual provider
-    // adapter/spend-policy integration is a separate reviewed checkpoint.
-    if (!opts.embedding) throw new OperationError('maintenance_provider_review_required', 'The bounded native provider adapter is not qualified yet.');
   }
   assertEmbeddingEnabled(config);
   if (!opts.embedding) validateEmbeddingCreds();
-  const signature = opts.embedding?.signature ?? currentEmbeddingSignature();
-  if (!signature) throw new OperationError('embedding_unconfigured', 'Embedding remains queued until a provider is configured.');
   const prepared = await readProjectionSnapshot(engine, snapshot.page.slug, effect.source_id);
   if (!prepared || prepared.snapshot.revision !== snapshot.revision) throw new OperationError('projection_pending', 'The current text projection is not ready.');
+  const native = effect.data.maintenance && !opts.embedding ? nativeMaintenanceEmbedding(prepared) : undefined;
+  const provider = opts.embedding ?? native;
+  const signature = provider?.signature ?? currentEmbeddingSignature();
+  if (!signature) throw new OperationError('embedding_unconfigured', 'Embedding remains queued until a provider is configured.');
   const chunks = prepared.chunks;
   const [stamp] = await engine.executeRaw<{ embedding_signature: string | null }>('SELECT embedding_signature FROM pages WHERE id=$1', [snapshot.page.id]);
   if (chunks.length && !(stamp?.embedding_signature === signature && chunks.every(chunk => chunk.embedding))) {
@@ -144,14 +143,16 @@ async function embedPage(engine: BrainEngine, config: GBrainConfig, effect: Pers
     const texts = wrapChunkTextsForStoredMode(prepared.snapshot.page, chunks);
     let reservation: MaintenanceAttempt | undefined;
     if (effect.data.maintenance) reservation = await reserveMaintenanceAttempt(engine, effect, prepared, texts,
-      { signature, model: opts.embedding!.model }, opts.hostId);
-    const vectors = await (opts.embedding?.embed ?? embedBatch)(texts, { abortSignal: signal, maxRetries: 0 });
+      { signature, model: provider!.model }, opts.hostId);
+    const vectors = await (provider?.embed ?? embedBatch)(texts, { abortSignal: signal, maxRetries: 0 });
+    native?.verify();
     if (vectors.length !== chunks.length) throw new OperationError('embedding_unavailable', 'The provider returned an incomplete embedding batch.');
     const installed = await engine.transaction(async tx => {
+      native?.verify();
       if (reservation) await guardMaintenanceInstallation(tx, effect, reservation, opts.hostId);
       else await guardEffectSource(tx, effect, opts.hostId);
       const installed = await installPageEmbeddings(tx, prepared, chunks.map((chunk, i) => ({ chunk_index: chunk.chunk_index,
-        chunk_text: chunk.chunk_text, chunk_source: chunk.chunk_source, embedding: vectors[i], model: opts.embedding?.model })), signature);
+        chunk_text: chunk.chunk_text, chunk_source: chunk.chunk_source, embedding: vectors[i], model: provider?.model })), signature);
       if (installed) await restampIfDemotedToTitleTier(tx, prepared.snapshot.page, snapshot.page.slug, effect.source_id);
       return installed;
     });
