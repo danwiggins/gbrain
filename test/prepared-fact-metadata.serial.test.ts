@@ -64,6 +64,13 @@ for (const withVector of [false, true]) for (const supersede of [false, true]) {
       source: original.source, source_session: null, notability: 'high', context: 'Original context', event_type: 'meeting',
       claim_metric: 'sample_count', claim_value: 12.75, claim_unit: 'cells', claim_period: 'daily' });
     expect(Number(row.confidence)).toBeCloseTo(.8125, 5);
+    const [stored] = await engine.executeRaw<Record<string, string>>(`SELECT
+      extract(epoch from valid_from)::text AS valid_from,
+      extract(epoch from valid_until)::text AS valid_until,
+      extract(epoch from expired_at)::text AS expired_at FROM facts WHERE id=$1 AND source_id=$2`, [result.id, sourceId]);
+    console.log('PREPARED_FACT_TIMESTAMP_DIAGNOSTIC', JSON.stringify({ withVector, supersede, stored,
+      decoded: Object.fromEntries(['valid_from', 'valid_until', 'expired_at'].map(key => [key,
+        row[key] instanceof Date ? row[key].toISOString() : String(row[key])])) }));
     for (const key of ['valid_from', 'valid_until', 'expired_at'] as const) {
       expect(new Date(String(row[key])).toISOString()).toBe(original[key]!);
     }
