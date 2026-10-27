@@ -3,7 +3,7 @@ import type { GBrainConfig } from '../config.ts';
 import { OperationError } from '../ops/contract.ts';
 import { resolveEntitySlugWithSource } from '../entities/resolve.ts';
 import type { ExtractionPlan, ExtractionSnapshot } from '../autopilot-service/extraction-contract.ts';
-import { EXTRACTION_CHILD_QUEUE } from '../autopilot-service/extraction-contract.ts';
+import { EXTRACTION_CHILD_QUEUE, EXTRACTION_QUEUE } from '../autopilot-service/extraction-contract.ts';
 import { buildExtractionPlan, ExtractionIntegrityError, PLAN_FILE, SNAPSHOT_FILE, readExtractionArtifact, insertExtractionArtifact } from '../autopilot-service/extraction-plan.ts';
 import { digest, requireUuid, sha256 } from './digest.ts';
 import { PREPARED_FACT_FILE, PREPARED_FACT_OPERATION, installPreparedFactOwner, assertPreparedFactBrain,
@@ -17,7 +17,7 @@ import { startPersistenceConsumer } from './service.ts';
 import type { WriteRequest } from './model.ts';
 
 interface Job {
-  id: number; queue: string; parent_job_id: number | null; status: string;
+  id: number; name: string; queue: string; parent_job_id: number | null; status: string;
   data: Record<string, unknown>; submission_authority: Record<string, unknown>;
   result: { planDigest?: string; integrityFailure?: boolean } | null;
 }
@@ -42,14 +42,17 @@ export function immutablePreparedFactRefs(input: PreparedFactRefs): PreparedFact
 export async function readOriginalPreparedFact(tx: BrainEngine, refs: PreparedFactRefs) {
   const [parent] = await tx.executeRaw<Job>('SELECT * FROM minion_jobs WHERE id=$1', [refs.parentJobId]);
   const [child] = await tx.executeRaw<Job>('SELECT * FROM minion_jobs WHERE id=$1', [refs.childJobId]);
-  if (!parent || !child || parent.result?.integrityFailure || parent.result?.planDigest !== refs.planDigest
+  if (!parent || !child || parent.result?.integrityFailure || child.result?.integrityFailure || parent.result?.planDigest !== refs.planDigest
+    || parent.queue !== EXTRACTION_QUEUE
     || child.queue !== EXTRACTION_CHILD_QUEUE || Number(child.parent_job_id) !== refs.parentJobId) return fail();
   const authority = parent.submission_authority;
-  if (!authority || authority.kind !== 'autopilot_extraction' || authority.snapshotDigest !== refs.snapshotDigest) return fail();
+  if (!authority || authority.version !== 1 || authority.kind !== 'autopilot_extraction' || authority.snapshotDigest !== refs.snapshotDigest
+    || authority.requestDigest !== digest(parent.data)) return fail();
   const snapshot = await readExtractionArtifact<ExtractionSnapshot>(tx, refs.parentJobId, SNAPSHOT_FILE, refs.snapshotDigest);
   if (!snapshot || snapshot.clientId !== authority.clientId || snapshot.sourceId !== authority.sourceId
     || snapshot.sourceIncarnation !== authority.sourceIncarnation || snapshot.requestId !== authority.requestId
-    || snapshot.slug !== parent.data.slug || snapshot.task !== parent.data.task
+    || snapshot.requestId !== parent.data.requestId || snapshot.slug !== parent.data.slug
+    || snapshot.task !== parent.data.task || snapshot.task !== parent.name
     || typeof snapshot.prompt !== 'string' || snapshot.promptSha256 !== sha256(snapshot.prompt)) return fail();
   const plan = await readExtractionArtifact<ExtractionPlan>(tx, refs.parentJobId, PLAN_FILE, refs.planDigest);
   if (!plan || plan.snapshotDigest !== refs.snapshotDigest || !plan.outcome.ok || plan.outcome.completion !== 'provider'

@@ -15,8 +15,11 @@ import { createExtractionProducer } from '../src/core/autopilot-service/extracti
 import type { ExtractionApproval } from '../src/core/autopilot-service/extraction-contract.ts';
 import { createPreparedFactAdapter } from '../src/core/persistence/extracted-fact-admission.ts';
 import { PREPARED_FACT_FILE, type PreparedFactAdapter, type PreparedFactOwner, type PreparedFactRefs } from '../src/core/persistence/extracted-fact-contract.ts';
-import { getWriteRequest, admitWrite } from '../src/core/persistence/journal.ts';
-import { waitForWrite, disposePersistenceConsumer } from '../src/core/persistence/service.ts';
+import { getWriteRequest, admitWrite, claimNextWrite } from '../src/core/persistence/journal.ts';
+import { waitForWrite, disposePersistenceConsumer, startPersistenceConsumer } from '../src/core/persistence/service.ts';
+import { prepareExtractedFactMutation } from '../src/core/persistence/extracted-fact-prepare.ts';
+import { publishMutation } from '../src/core/persistence/coordinator.ts';
+import { localHostId } from '../src/core/persistence/identity.ts';
 import { authorizePageVisibility } from '../src/core/persistence/page-visibility.ts';
 import { assertDeploymentOperation } from '../src/core/persistence/deployment-policy.ts';
 import { digest } from '../src/core/persistence/digest.ts';
@@ -144,6 +147,24 @@ test('external input edit conflicts without target publication or roster complet
   await engine.putPage('input/original', { type: 'note', title: 'New', compiled_truth: 'External author edit' }, { sourceId: 'default' });
   await expect(adapter.admit(refs)).rejects.toMatchObject({ code: 'revision_conflict' });
   expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
+  expect(await engine.executeRaw('SELECT id FROM facts WHERE source=$1', ['synthetic:prepared-fact'])).toHaveLength(0);
+  expect((await engine.executeRaw<{ status: string }>('SELECT status FROM minion_jobs WHERE id=$1', [refs.childJobId]))[0].status).toBe('paused');
+});
+
+test('queued input CAS failure is a genuine native conflict receipt and never completes its child', async () => {
+  // Stop the real consumer before admission to exercise the publication boundary
+  // deterministically; the adapter cannot replace the existing stopped owner.
+  const consumer = startPersistenceConsumer(engine, config); await consumer.stop();
+  expect(await adapter.admit(refs)).toMatchObject({ state: 'queued', request_id: refs.requestId });
+  const row = (await claimNextWrite(engine, localHostId()))!;
+  expect(row.request_id).toBe(refs.requestId);
+  const prepared = await prepareExtractedFactMutation(engine, row, config);
+  await engine.putPage('input/original', { type: 'note', title: 'New author', compiled_truth: 'External author edit after native preparation' }, { sourceId: 'default' });
+  const changed = (await engine.readPageSnapshot('input/original', { sourceId: 'default' }))!;
+  const result = await publishMutation(engine, row, prepared);
+  expect(result).toMatchObject({ state: 'conflict', error_code: 'revision_conflict' });
+  expect(result.outcome?.revision_conflict).toEqual({ expected_revision: row.authority.preparedFact!.sourceDependency.revision, current_revision: changed.revision });
+  expect(await adapter.status(refs)).toMatchObject({ state: 'conflict', request_id: refs.requestId });
   expect(await engine.executeRaw('SELECT id FROM facts WHERE source=$1', ['synthetic:prepared-fact'])).toHaveLength(0);
   expect((await engine.executeRaw<{ status: string }>('SELECT status FROM minion_jobs WHERE id=$1', [refs.childJobId]))[0].status).toBe('paused');
 });
