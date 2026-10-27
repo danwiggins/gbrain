@@ -34,6 +34,8 @@ export interface PreparedMutation {
   /** Must perform only transaction-composable database work. */
   apply(tx: BrainEngine): Promise<Record<string, unknown>>;
   validate?(tx: BrainEngine): Promise<void>;
+  /** Private code-owned preparation only; source ownership is guarded first. */
+  withPublicationContext?<T>(tx: BrainEngine, run: () => Promise<T>): Promise<T>;
 }
 export interface PublicationHooks {
   boundary?(name: 'prepared' | 'before_publication' | 'after_publication' | 'before_commit' | 'after_commit', request: WriteRequest): Promise<void>;
@@ -162,6 +164,7 @@ export async function publishMutation(engine: BrainEngine, row: WriteRequest, pr
     const done = await engine.transaction(async tx => {
       await tx.executeRaw("SELECT set_config('synchronous_commit','on',true),set_config('lock_timeout','1s',true),set_config('statement_timeout','5s',true)");
       const liveBinding = await guardOwnership(tx, row, hostId);
+      const publish = async () => {
       if (prepared.sourceExclusive) await tx.executeRaw('SELECT id FROM sources WHERE id=$1 FOR UPDATE', [row.source_id]);
       if (binding && String(liveBinding?.owner_epoch) !== String(binding.owner_epoch)) throw new OperationError('owner_unavailable', 'Owner epoch changed before publication.');
       await authorizeStoredRequest(tx, row, true);
@@ -200,6 +203,8 @@ export async function publishMutation(engine: BrainEngine, row: WriteRequest, pr
       const committed = await completeWrite(tx, current, 'committed', outcome);
       transactionBodyCompleted = true;
       return committed;
+      };
+      return prepared.withPublicationContext ? prepared.withPublicationContext(tx, publish) : publish();
     });
     await hooks.boundary?.('after_commit', done);
     await clearResolvedRecovery(engine, row.id);

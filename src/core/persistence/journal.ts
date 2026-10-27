@@ -88,6 +88,10 @@ export async function admitWriteInTransaction(tx: BrainEngine, input: WriteAdmis
   return (await prepareAdmission(tx, input, overrides)).apply(tx);
 }
 async function prepareAdmission(engine: BrainEngine, input: WriteAdmission, overrides?: Partial<JournalLimits>) {
+  if (input.operation === 'extract_facts') {
+    const { assertPreparedFactAdmission } = await import('./extracted-fact-contract.ts');
+    assertPreparedFactAdmission(input.principal, input.authority);
+  }
   if (isRetrievalMaintenance(input.operation)) assertRetrievalMaintenanceAdmission(input.principal, input.authority);
   const limits = await readJournalLimits(engine,overrides);
   const requestId = requireUuid(input.requestId ?? randomUUID());
