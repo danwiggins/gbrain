@@ -15,6 +15,32 @@
 import type { BrainEngine } from '../engine.ts';
 import type { MinionQueue } from './queue.ts';
 import type { MinionJob, MinionJobContext, TokenUpdate } from './types.ts';
+import type { WorkerJobContextControl } from '../autopilot-service/worker-control-contract.ts';
+
+/** Protected worker/child path: no engine or credential is given to a handler. */
+export function buildControlledJobContext(
+  control: WorkerJobContextControl,
+  job: MinionJob,
+  lockToken: string,
+  signal: AbortSignal,
+  shutdownSignal: AbortSignal,
+): MinionJobContext {
+  return {
+    id: job.id,
+    name: job.name,
+    data: job.data,
+    submission_authority: job.submission_authority,
+    attempts_made: job.attempts_made,
+    signal,
+    deadlineAtMs: job.timeout_at != null ? job.timeout_at.getTime() : null,
+    shutdownSignal,
+    updateProgress: async progress => { await control.updateProgress(job.id, lockToken, progress); },
+    updateTokens: async tokens => { await control.updateTokens(job.id, lockToken, tokens); },
+    log: message => control.appendLog(job.id, lockToken, message),
+    isActive: () => control.isActive(job.id, lockToken),
+    readInbox: () => control.readInbox(job.id, lockToken),
+  };
+}
 
 export function buildJobContext(
   engine: BrainEngine,

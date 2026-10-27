@@ -50,9 +50,14 @@ export interface WorkerControlPort extends Pick<MinionQueue,
   | 'promoteDelayed' | 'handleStalled' | 'updateProgress' | 'updateTokens' | 'readInbox'
 > {
   startup(input: WorkerStartupInput): Promise<WorkerStartupState>;
+  authorizeExecution(id: number, lockToken: string): Promise<void>;
   appendLog(id: number, lockToken: string, message: string | Record<string, unknown>): Promise<void>;
   isActive(id: number, lockToken: string): Promise<boolean>;
   releaseForPause(id: number, lockToken: string): Promise<MinionJob | null>;
   deferQuietHours(id: number, lockToken: string, mode: 'skip' | 'defer'): Promise<MinionJob | null>;
   waitingTtlTick(): ReturnType<typeof runWaitingTtlTick>;
 }
+
+/** All mutable JobContext callbacks use the same finite authenticated port. */
+export type WorkerJobContextControl = Pick<WorkerControlPort,
+  'updateProgress' | 'updateTokens' | 'appendLog' | 'isActive' | 'readInbox'>;
