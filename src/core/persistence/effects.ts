@@ -25,11 +25,14 @@ import { dispatchFactsBackstopEffect } from './effect-facts.ts';
 import type { EffectRecovery, PersistenceEffect } from './effect-model.ts';
 import { recoveryStagingFile } from './staging.ts';
 import { selectEffectRecoveries } from './effect-recovery-scan.ts';
+import { isValidSourceId } from '../source-id.ts';
 import { reserveMaintenanceAttempt, guardMaintenanceInstallation, type MaintenanceAttempt } from './retrieval-budget.ts';
 
 export interface EffectWorkerOptions {
   hostId: string;
   limit?: number;
+  /** Private source-job drain: embedding only; default consumer remains global. */
+  embeddingSourceId?: string;
   signal?: AbortSignal;
   /** Failure boundary injection; production never supplies this. */
   boundary?: (name: 'before_mirror_file' | 'after_mirror_file' | 'before_mirror_commit') => Promise<void>;
@@ -175,8 +178,11 @@ async function recordFailure(engine: BrainEngine, effect: PersistenceEffect, err
 
 /** Bounded, idempotent work. Recovery obtains kernel exclusion before a DB claim. */
 export async function runPersistenceEffects(engine: BrainEngine, config: GBrainConfig, opts: EffectWorkerOptions): Promise<void> {
+  if (opts.embeddingSourceId !== undefined && !isValidSourceId(opts.embeddingSourceId)) {
+    throw new OperationError('invalid_params', 'An embedding-only drain requires one exact source ID.');
+  }
   const limit = Math.max(1, Math.min(opts.limit ?? 2, 20));
-  const recoveries = await selectEffectRecoveries(engine, opts.hostId, limit);
+  const recoveries = opts.embeddingSourceId === undefined ? await selectEffectRecoveries(engine, opts.hostId, limit) : [];
   let attempted = 0;
   for (const recovery of recoveries) {
     if (opts.signal?.aborted) return;
@@ -195,7 +201,7 @@ export async function runPersistenceEffects(engine: BrainEngine, config: GBrainC
     finally { await lock.release(); }
   }
   while (attempted++ < limit && !opts.signal?.aborted) {
-    const effect = await claimPersistenceEffect(engine, opts.hostId);
+    const effect = await claimPersistenceEffect(engine, opts.hostId, opts.embeddingSourceId);
     if (!effect) return;
     let lock: Awaited<ReturnType<typeof acquireWorktree>> = null;
     try {
