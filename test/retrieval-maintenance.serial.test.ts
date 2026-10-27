@@ -88,7 +88,7 @@ test('trusted maintenance atomically enrolls derived work and replays without ca
   expect(await engine.executeRaw('SELECT id FROM persistence_effects WHERE request_id=$1::uuid', [claimed.id])).toHaveLength(1);
   let calls = 0;
   await runPersistenceEffects(engine, {} as GBrainConfig, { hostId: localHostId(), limit: 20,
-    embedding: { model: 'synthetic:test', signature: 'synthetic', embed: async texts => { calls++; return texts.map(() => [1, 0, 0]); } } });
+    embedding: { model: 'synthetic:test', signature: 'synthetic', embed: async texts => { calls++; return texts.map(() => new Float32Array([1, 0, 0])); } } });
   expect(calls).toBe(0);
   expect((await engine.executeRaw('SELECT error_code FROM persistence_effects WHERE request_id=$1::uuid', [claimed.id]))[0].error_code).toBe('maintenance_budget_required');
   await expect(f.admin({ ...f.input, plan_sha256: 'b'.repeat(64) })).rejects.toMatchObject({ code: 'idempotency_conflict' });
