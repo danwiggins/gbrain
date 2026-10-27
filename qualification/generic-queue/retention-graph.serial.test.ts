@@ -3,6 +3,11 @@ import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { MinionQueue } from '../../src/core/minions/queue.ts';
 import { currentRetentionDecision, withAutomaticRetention } from '../../src/core/retention-policy.ts';
 import { EXTRACTION_OWNER_QUEUE, EXTRACTION_OWNER_KIND } from '../../src/core/autopilot-service/extraction-contract.ts';
+import { initializeGenericRetentionSweep, runGenericRetentionSweep } from '../../src/core/minions/retention-sweep.ts';
+import { RETENTION_SWEEP_OP, RETENTION_SWEEP_FINGERPRINT, parseRetentionSweepHeader } from '../../src/core/minions/retention-sweep-contract.ts';
+import { GENERIC_RETENTION_BATCH_SIZE } from '../../src/core/minions/generic-retention.ts';
+import { purgeStaleCheckpoints, recordCompleted, clearOpCheckpoint } from '../../src/core/op-checkpoint.ts';
+import type { BrainEngine } from '../../src/core/engine.ts';
 
 let engine: PGLiteEngine;
 let queue: MinionQueue;
@@ -18,7 +23,11 @@ beforeAll(async () => {
   queue = new MinionQueue(engine);
 }, 60_000);
 afterAll(async () => { await engine?.disconnect(); });
-beforeEach(async () => { await engine.executeRaw('TRUNCATE minion_jobs RESTART IDENTITY CASCADE'); });
+beforeEach(async () => {
+  await engine.executeRaw('TRUNCATE minion_jobs RESTART IDENTITY CASCADE');
+  // Explicit operator-only arrangement in this disposable namespace database.
+  await engine.executeRaw('TRUNCATE op_checkpoints CASCADE');
+});
 
 const application = { version: 1, kind: 'application' };
 // Operator-owned arrangement of only disposable synthetic protocol rows.
@@ -29,7 +38,7 @@ async function terminal(queueName = 'default', authority: unknown = application)
 }
 async function snapshot() {
   return Promise.all(['minion_jobs', 'minion_inbox', 'minion_attachments', 'minion_lease_pressure_log',
-    'minion_budget_log', 'minion_self_fix_log', 'migration_impact_log'].map(table =>
+    'minion_budget_log', 'minion_self_fix_log', 'migration_impact_log', 'op_checkpoints'].map(table =>
     engine.executeRaw(`SELECT to_jsonb(t) AS row FROM ${table} t ORDER BY id`)));
 }
 const olderThan = () => new Date(Date.now() + 86_400_000);
@@ -78,4 +87,115 @@ test('the approved policy does not grant direct manual purge or erase attachment
   await expect(queue.prune({ olderThan: olderThan() })).rejects.toMatchObject({ code: 'retention_held' });
   expect(await actualPrune()).toBe(0);
   expect(await snapshot()).toEqual(before);
+});
+
+const initialize = () => withAutomaticRetention('receipt-history', () => initializeGenericRetentionSweep(engine));
+const runSweep = (value: BrainEngine = engine) => withAutomaticRetention('receipt-history', () => runGenericRetentionSweep(value));
+async function cursor() {
+  const [row] = await engine.executeRaw<{ completed_keys: unknown }>('SELECT completed_keys FROM op_checkpoints WHERE op=$1 AND fingerprint=$2', [RETENTION_SWEEP_OP, RETENTION_SWEEP_FINGERPRINT]);
+  return parseRetentionSweepHeader(row?.completed_keys);
+}
+
+test('normal maintenance missing state refuses without inventing first-install or restore state', async () => {
+  await terminal();
+  const before = await snapshot();
+  await expect(runSweep()).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(await snapshot()).toEqual(before);
+});
+
+test('the explicit initializer refuses every existing reserved state rather than overwriting it', async () => {
+  const initialized = await initialize();
+  expect(initialized).toHaveProperty('header');
+  const before = await snapshot();
+  await expect(initialize()).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(await snapshot()).toEqual(before);
+  await engine.executeRaw('UPDATE op_checkpoints SET completed_keys=$1::text::jsonb WHERE op=$2', ['[]', RETENTION_SWEEP_OP]);
+  const corrupt = await snapshot();
+  await expect(initialize()).rejects.toMatchObject({ code: 'permission_denied' });
+  await expect(runSweep()).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(await snapshot()).toEqual(corrupt);
+});
+
+test('durable bounded continuation passes a held prefix and does not adopt new admissions into its fixed range', async () => {
+  for (let n = 0; n < GENERIC_RETENTION_BATCH_SIZE + 1; n++) await terminal(EXTRACTION_OWNER_QUEUE, application);
+  const tail = await terminal();
+  await initialize();
+  const admitted = await cursor();
+  expect(admitted.upperId).toBe(tail);
+  const fresh = await queue.add('new-admission-after-retention-snapshot', {});
+  expect(fresh.id).toBeGreaterThan(admitted.upperId);
+  const first = await runSweep();
+  expect(first).toMatchObject({ visited: 256, scanned: 256, eligible: 0, deleted: 0, remaining: true });
+  expect(first).toHaveProperty('excluded.privateDomain', 256);
+  expect(await cursor()).toEqual({ ...admitted, afterId: 256 });
+  const second = await runSweep();
+  expect(second).toMatchObject({ eligible: 1, deleted: 1, remaining: false });
+  expect(await cursor()).toEqual({ ...admitted, afterId: tail, state: 'observed-end' });
+  expect(await engine.executeRaw('SELECT id FROM minion_jobs WHERE id=$1', [tail])).toEqual([]);
+  expect((await queue.getJob(fresh.id))?.status).toBe('waiting');
+  await runSweep();
+  const next = await cursor();
+  expect(next.upperId).toBe(fresh.id);
+  expect(next.cutoff >= admitted.cutoff).toBe(true);
+});
+
+test('a failure after deletion but before cursor CAS rolls the complete batch back', async () => {
+  const target = await terminal();
+  await initialize();
+  const before = await snapshot();
+  let sawDeleted = false;
+  const interposed = new Proxy(engine, {
+    get(base, key) {
+      if (key === 'transaction') return <T>(action: (tx: BrainEngine) => Promise<T>) => engine.transaction(tx => action(new Proxy(tx, {
+        get(transaction, member) {
+          if (member === 'executeRaw') return async (sql: string, params?: unknown[]) => {
+            if (sql.startsWith('UPDATE op_checkpoints SET completed_keys')) {
+              sawDeleted = (await tx.executeRaw('SELECT id FROM minion_jobs WHERE id=$1', [target])).length === 0;
+              throw new Error('synthetic failure before managed cursor CAS');
+            }
+            return tx.executeRaw(sql, params);
+          };
+          const value = Reflect.get(transaction, member, transaction);
+          return typeof value === 'function' ? value.bind(transaction) : value;
+        },
+      })));
+      const value = Reflect.get(base, key, base);
+      return typeof value === 'function' ? value.bind(base) : value;
+    },
+  });
+  await expect(runSweep(interposed)).rejects.toThrow('synthetic failure before managed cursor CAS');
+  expect(sawDeleted).toBe(true);
+  expect(await snapshot()).toEqual(before);
+  expect(await runSweep()).toHaveProperty('deleted', 1);
+});
+
+test('database-serialized PGLite runner calls never repeat a committed deletion', async () => {
+  await terminal(); await terminal(); await initialize();
+  const results = await Promise.all([runSweep(), runSweep()]);
+  expect(results.reduce((total, result) => total + ('deleted' in result ? result.deleted : 0), 0)).toBe(2);
+  expect(await engine.executeRaw('SELECT id FROM minion_jobs')).toEqual([]);
+  expect((await cursor()).state).toBe('observed-end');
+});
+
+test('generic checkpoint mutation and approved TTL cannot erase the reserved continuation', async () => {
+  await initialize();
+  const key = { op: RETENTION_SWEEP_OP, fingerprint: RETENTION_SWEEP_FINGERPRINT };
+  const before = await snapshot();
+  await expect(recordCompleted(engine, key, [])).rejects.toMatchObject({ code: 'permission_denied' });
+  await expect(clearOpCheckpoint(engine, key)).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(await snapshot()).toEqual(before);
+  await engine.executeRaw("UPDATE op_checkpoints SET updated_at=now()-interval '30 days' WHERE op=$1", [RETENTION_SWEEP_OP]);
+  await engine.executeRaw("INSERT INTO op_checkpoints(op,fingerprint,completed_keys,updated_at) VALUES('ordinary-expired-fixture','fixture','[]'::jsonb,now()-interval '30 days')");
+  expect(await withAutomaticRetention('checkpoints', () => purgeStaleCheckpoints(engine, 7))).toBe(1);
+  expect(await cursor()).toEqual(parseRetentionSweepHeader((before[7][0] as { row: { completed_keys: unknown } }).row.completed_keys));
+});
+
+test('an unknown incoming FK remains unqualified instead of acquiring receipt-history expiry', async () => {
+  await terminal();
+  await engine.executeRaw('CREATE TABLE qualification_retention_extra_reference(id integer REFERENCES minion_jobs(id) ON DELETE CASCADE)');
+  try {
+    const before = await snapshot();
+    await expect(actualPrune()).rejects.toMatchObject({ code: 'permission_denied' });
+    expect(await snapshot()).toEqual(before);
+  } finally { await engine.executeRaw('DROP TABLE qualification_retention_extra_reference'); }
 });
