@@ -5,7 +5,8 @@ import { currentRetentionDecision, withAutomaticRetention } from '../../src/core
 import { EXTRACTION_OWNER_QUEUE, EXTRACTION_OWNER_KIND } from '../../src/core/autopilot-service/extraction-contract.ts';
 import { initializeGenericRetentionSweep, runGenericRetentionSweep } from '../../src/core/minions/retention-sweep.ts';
 import { RETENTION_SWEEP_OP, RETENTION_SWEEP_FINGERPRINT, parseRetentionSweepHeader } from '../../src/core/minions/retention-sweep-contract.ts';
-import { GENERIC_RETENTION_BATCH_SIZE, type GenericPruneReport } from '../../src/core/minions/generic-retention.ts';
+import { GENERIC_RETENTION_BATCH_SIZE, GENERIC_RETENTION_CATALOG_SQL, verifyGenericRetentionCatalog, type GenericPruneReport } from '../../src/core/minions/generic-retention.ts';
+import { createEngine } from '../../src/core/engine-factory.ts';
 import { runRetentionPurge } from '../../src/core/retention-maintenance.ts';
 import { purgeStaleCheckpoints, recordCompleted, clearOpCheckpoint } from '../../src/core/op-checkpoint.ts';
 import type { BrainEngine } from '../../src/core/engine.ts';
@@ -116,6 +117,20 @@ test('the explicit initializer refuses every existing reserved state rather than
   await expect(initialize()).rejects.toMatchObject({ code: 'permission_denied' });
   await expect(runSweep()).rejects.toMatchObject({ code: 'permission_denied' });
   expect(await snapshot()).toEqual(corrupt);
+});
+
+test('the actual ordinary factory cannot initialize the reserved state through its read-only transaction', async () => {
+  const ordinary = await createEngine({ engine: 'pglite' });
+  try {
+    await ordinary.connect({ database_url: '' });
+    await ordinary.initSchema();
+    verifyGenericRetentionCatalog(await ordinary.executeRaw<Record<string, unknown>>(GENERIC_RETENTION_CATALOG_SQL));
+    // The façade opens a real READ ONLY transaction. Its FOR UPDATE setup
+    // query is denied by PostgreSQL25006 before any control INSERT can land.
+    await expect(withAutomaticRetention('receipt-history', () => initializeGenericRetentionSweep(ordinary)))
+      .rejects.toMatchObject({ code: '25006' });
+    expect(await ordinary.executeRaw('SELECT fingerprint FROM op_checkpoints WHERE op=$1', [RETENTION_SWEEP_OP])).toEqual([]);
+  } finally { await ordinary.disconnect(); }
 });
 
 test('durable bounded continuation passes a held prefix and does not adopt new admissions into its fixed range', async () => {
