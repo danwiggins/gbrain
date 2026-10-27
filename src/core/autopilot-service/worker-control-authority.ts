@@ -4,7 +4,7 @@ import { OperationError } from '../ops/contract.ts';
 import { digest, requireUuid } from '../persistence/digest.ts';
 import { isValidSourceId } from '../source-id.ts';
 import { deny, lockService, serviceVerifier, type VerifiedService } from './authority.ts';
-import { assertProtectedServiceQueue, assertServicePublicationReceipts, assertServiceTaskAuthority, type ServiceTaskAuthority } from './queue-control.ts';
+import { assertProtectedServiceQueue, assertServicePublicationReceipts, assertServiceTaskAuthority, normalizeServiceControlJson, type ServiceTaskAuthority } from './queue-control.ts';
 import type { WorkerControlApproval, WorkerCredential } from './worker-control-contract.ts';
 
 declare const scopeBrand: unique symbol;
@@ -32,7 +32,7 @@ function callState(scope: WorkerQueueScope, call: WorkerQueueCall) {
 }
 /** Called only by the private owner factory with server-owned configuration. */
 export function createWorkerQueueScope(engine: BrainEngine, supplied: WorkerControlApproval, credential: WorkerCredential): WorkerQueueScope {
-  const approval = structuredClone(supplied);
+  const approval = normalizeServiceControlJson(supplied);
   if (!approval || Object.keys(approval).sort().join(',') !== 'clientId,protocol,queues,sourceId,sourceIncarnation,tasks,version'
     || approval.version !== 1 || approval.protocol !== 'worker-control-v1' || !approval.clientId
     || !isValidSourceId(approval.sourceId) || !Array.isArray(approval.queues) || !approval.queues.length

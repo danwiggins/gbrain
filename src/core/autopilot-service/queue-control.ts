@@ -147,7 +147,7 @@ function view(row: Row, includeLease = false): ServiceJob {
 export function createAutopilotControlService(engine: BrainEngine, options: {
   enabled?: boolean; approvals: readonly ServiceApproval[]; leaseMs?: number; queue?: string;
 }): AutopilotControlService {
-  const queueName = options.queue ?? QUEUE;
+  const queueName = options.queue === undefined ? QUEUE : options.queue;
   assertProtectedServiceQueue(queueName);
   const verify = serviceVerifier(engine, options.approvals);
   const enabled = options.enabled === true;
