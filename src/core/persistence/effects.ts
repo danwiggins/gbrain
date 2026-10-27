@@ -28,6 +28,7 @@ import { selectEffectRecoveries } from './effect-recovery-scan.ts';
 import { isValidSourceId } from '../source-id.ts';
 import { reserveMaintenanceAttempt, guardMaintenanceInstallation, type MaintenanceAttempt } from './retrieval-budget.ts';
 import { nativeMaintenanceEmbedding } from './retrieval-provider.ts';
+import { BudgetExhausted } from '../budget/budget-tracker.ts';
 
 export interface EffectWorkerOptions {
   hostId: string;
@@ -223,7 +224,12 @@ export async function runPersistenceEffects(engine: BrainEngine, config: GBrainC
       else if (effect.kind === 'git') await gitPage(engine, effect, binding, opts);
       else if (effect.kind === 'facts-backstop') await dispatchFactsBackstopEffect(engine, effect, opts.hostId);
       else await embedPage(engine, config, effect, opts);
-    } catch (error) { await recordFailure(engine, effect, error); }
+    } catch (error) {
+      await recordFailure(engine, effect, error);
+      // The source-job handler owns the existing budget-exhausted result and
+      // spend settlement. Keep the default background consumer's behavior.
+      if (opts.embeddingSourceId !== undefined && error instanceof BudgetExhausted) throw error;
+    }
     finally { await lock?.release(); }
   }
 }

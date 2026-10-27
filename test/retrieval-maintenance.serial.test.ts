@@ -25,6 +25,7 @@ import { resolveActiveEmbeddingColumnFromEngine } from '../src/core/search/embed
 import { wrapChunkTextsForStoredMode } from '../src/core/embedding-context.ts';
 import { digest } from '../src/core/persistence/digest.ts';
 import { withEnv } from './helpers/with-env.ts';
+import { BudgetExhausted } from '../src/core/budget/budget-tracker.ts';
 
 let engine: PGLiteEngine;
 beforeAll(async () => { engine = new PGLiteEngine(); await engine.connect({}); await engine.initSchema(); }, 60_000);
@@ -316,4 +317,19 @@ test('a source-specific embed job leaves foreign sources and other effect kinds 
   expect(calls).toBe(1); expect((await effectFor(own.effect.id)).state).toBe('committed');
   expect(await effectFor(untouched.effect.id)).toEqual(foreignBefore);
   expect(await effectFor(otherKind.id)).toEqual(otherBefore);
+}));
+
+
+test('source-job budget exhaustion remains the handler result with original reservation charged', () => fixture(async f => {
+  const { effect } = await armedEnrollment(f), profile = await syntheticProfile();
+  const exhausted = new BudgetExhausted('Synthetic original source-job budget exhausted', { reason: 'cost', spent: .03, cap: .02 });
+  let calls = 0;
+  await expect(runPersistenceEffects(engine, { engine: 'pglite' }, { hostId: localHostId(), embeddingSourceId: f.sourceId,
+    embedding: { ...profile, embed: async () => { calls++; throw exhausted; } } })).rejects.toBe(exhausted);
+  expect(calls).toBe(1);
+  const current = await effectFor(effect.id);
+  expect(current.state).toBe('queued');
+  if (current.data.maintenance?.version !== 2) throw new Error('Missing original maintenance budget');
+  expect(current.data.maintenance.attempts).toHaveLength(1);
+  expect((await engine.getChunks('item', { sourceId: f.sourceId })).every(c => !c.embedding)).toBe(true);
 }));
