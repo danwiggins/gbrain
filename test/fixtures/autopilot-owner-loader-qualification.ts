@@ -21,8 +21,14 @@ const credentialPath = '/etc/gbrain/autopilot-credentials.json';
 const aliasPath = '/etc/gbrain/autopilot-test-alias.json';
 for (const path of [policyPath, credentialPath, aliasPath]) assert.equal(existsSync(path), false);
 const policy = JSON.stringify({ version: 1, brainId: '97fffbce-3495-4c37-9251-b958c2d818c6',
-  workerApprovals: [], serviceApprovals: [], extractionApprovals: [], ownerDomains: [], privateExtractionSources: [] });
-const credentials = JSON.stringify({ version: 1, clients: [] });
+  workerApprovals: [], serviceApprovals: [{ clientId: 'synthetic-worker', sourceId: 'default',
+    roles: ['worker'], tasks: [{ name: 'synthetic-task', requiresPublication: false, publicationOperations: [] }] }],
+  extractionApprovals: [], ownerDomains: [], privateExtractionSources: [] });
+const credentials = JSON.stringify({ version: 1,
+  clients: [{ clientId: 'synthetic-worker', clientSecret: 'synthetic-never-valid-credential' }] });
+// Validate fixture semantics separately, so an invalid policy is not confused
+// with a native file-ownership failure. Decoding still grants no loader permit.
+assert(!isLoadedAutopilotOwnerFiles(decodeAutopilotOwnerFiles(policy, credentials)));
 const error = { code: 'autopilot_owner_unavailable' };
 let cases = 0;
 const absent = (path: string) => { try { unlinkSync(path); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; } };
