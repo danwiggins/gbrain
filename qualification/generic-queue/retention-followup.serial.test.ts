@@ -27,6 +27,7 @@ beforeEach(async () => {
   // Explicit operator-owned arrangement of this disposable synthetic database.
   await engine.executeRaw('TRUNCATE minion_jobs RESTART IDENTITY CASCADE');
   await engine.executeRaw('TRUNCATE op_checkpoints CASCADE');
+  await engine.executeRaw('TRUNCATE eval_candidates RESTART IDENTITY');
 });
 
 async function terminal(ageHours = 30 * 24) {
@@ -185,4 +186,20 @@ test('a frozen backend failure keeps exact identity and connection classificatio
   expect(result.phases[0]).toMatchObject({ status: 'fail', error: { class: 'DatabaseConnection', code: 'ECONNREFUSED', message: failure.message },
     details: { retention_progress: completed(1) } });
   expect(await engine.executeRaw("SELECT slug FROM pages WHERE slug='retention-progress-frozen-second'")).toEqual([]);
+});
+
+test('approved job expiry preserves standalone eval provenance and its original optional job identifiers exactly', async () => {
+  const job = await terminal();
+  const captured = await engine.logEvalCandidate({ tool_name: 'search', query: 'synthetic standalone replay provenance',
+    retrieved_slugs: ['notes/synthetic'], retrieved_chunk_ids: [17], source_ids: ['default'], expand_enabled: null,
+    detail: null, detail_resolved: 'low', vector_enabled: false, expansion_applied: false, latency_ms: 1,
+    remote: false, job_id: job, subagent_id: job });
+  const before = await engine.executeRaw('SELECT to_jsonb(e) AS row FROM eval_candidates e ORDER BY id');
+  const result = await withAutomaticRetention('receipt-history', () => queue.pruneWithReport({ olderThan: new Date() }));
+  if ('reason' in result) throw new Error('Approved synthetic job expiry was held');
+  expect(result).toMatchObject({ eligible: 1, deleted: 1 });
+  expect(await engine.executeRaw('SELECT id FROM minion_jobs WHERE id=$1', [job])).toEqual([]);
+  expect(await engine.executeRaw('SELECT to_jsonb(e) AS row FROM eval_candidates e ORDER BY id')).toEqual(before);
+  expect(await engine.listEvalCandidates({ tool: 'search' })).toMatchObject([{ id: captured, job_id: job, subagent_id: job,
+    query: 'synthetic standalone replay provenance', retrieved_slugs: ['notes/synthetic'], source_ids: ['default'] }]);
 });
