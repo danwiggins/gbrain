@@ -104,6 +104,8 @@ export async function prepareExtractedFactMutation(engine: BrainEngine, row: Wri
       return withPreparedFactVisibility(tx, marker, intent, verified, run);
     },
     validate: async tx => {
+      const fresh = await verifyPreparedFactPermit(tx, installed, intent, 'apply');
+      await withPreparedFactVisibility(tx, marker, intent, fresh, () => authorizeStoredRequest(tx, row, true));
       await verifyPreparedFactDependency(tx, intent);
       if (await preparedFactDuplicate(tx, intent.source_id, fact) !== duplicate) {
         throw new OperationError('revision_conflict', 'The prepared fact duplicate decision changed before publication.');
