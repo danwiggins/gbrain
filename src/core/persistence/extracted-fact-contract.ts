@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { BrainEngine } from '../engine.ts';
 import type { FrozenExtractedFact } from '../autopilot-service/extraction-contract.ts';
 import { OperationError } from '../ops/contract.ts';
-import type { SqlEngine, WriteAuthority } from './model.ts';
+import type { SqlEngine, WriteAuthority, WriteRequest } from './model.ts';
 import type { WriteReceipt } from './types.ts';
 import { isDeploymentRuntime } from './deployment-runtime.ts';
 import { requireUuid } from './digest.ts';
@@ -57,6 +57,11 @@ interface PrivatePublication {
   targetRevision: string; privatePagesAllowed: boolean;
 }
 const privatePublication = new AsyncLocalStorage<PrivatePublication>();
+interface PrivateReceipt {
+  engine: SqlEngine; authority: PreparedFactAuthority; sourceId: string;
+  sourceIncarnation: string; slug: string; clientId: string; privatePagesAllowed: boolean;
+}
+const privateReceipt = new AsyncLocalStorage<PrivateReceipt>();
 export class PreparedFactPermitUnavailableError extends OperationError {
   constructor() { super('owner_unavailable', 'The original prepared fact is parked pending its protected execution permit.'); }
 }
@@ -93,6 +98,7 @@ export async function assertPreparedFactBrain(tx: BrainEngine, installed: Instal
   if (brain?.brain_id !== installed.brainId) throw new OperationError('permission_denied', 'The prepared-fact engine changed brains.');
 }
 export function withPreparedFactAdmission<T>(authority: PreparedFactAuthority, run: () => Promise<T>): Promise<T> {
+  assertOutsidePreparedFactReceipt();
   return admission.run(authority, run);
 }
 export function currentPreparedFactAdmission(): PreparedFactAuthority | undefined { return admission.getStore(); }
@@ -103,14 +109,43 @@ export function requirePreparedFactPublication(value: FactoryVerifiedPublication
 
 /** A retained JSON marker alone never grants private access. */
 export function withPreparedFactVisibility<T>(engine: SqlEngine, authority: PreparedFactAuthority,
-  intent: PreparedFactIntent, verified: FactoryVerifiedPublication, run: () => Promise<T>,
-  targetRevision = intent.expected_revision): Promise<T> {
+  intent: PreparedFactIntent, verified: FactoryVerifiedPublication, run: () => Promise<T>): Promise<T> {
+  assertOutsidePreparedFactReceipt();
   if (verified.bindingDigest !== authority.bindingDigest || digest(verified.sourceDependency) !== digest(intent.sourceDependency)) {
     throw new OperationError('permission_denied', 'The protected prepared-fact dependency changed.');
   }
-  return privatePublication.run({ engine, authority, intent, targetRevision, privatePagesAllowed: verified.privatePagesAllowed }, run);
+  return privatePublication.run({ engine, authority, intent, targetRevision: intent.expected_revision, privatePagesAllowed: verified.privatePagesAllowed }, run);
+}
+export function assertOutsidePreparedFactReceipt(): void {
+  if (privateReceipt.getStore()) throw new OperationError('permission_denied', 'A receipt visibility scope cannot authorize mutation.');
+}
+/** Actual historical receipt access is independent of today's target CAS. It
+ * grants no body-read override and cannot enter a mutation context. Callers
+ * first prove the full original plan/intent/native tuple with the read helper. */
+export async function withPreparedFactReceiptVisibility<T>(engine: SqlEngine, row: WriteRequest,
+  intent: PreparedFactIntent, verified: FactoryVerifiedPublication, run: () => Promise<T>): Promise<T> {
+  const authority = row.authority.preparedFact;
+  if (!authority || authority.intentDigest !== digest(intent) || authority.bindingDigest !== verified.bindingDigest
+    || digest(verified.sourceDependency) !== digest(intent.sourceDependency) || row.operation !== PREPARED_FACT_OPERATION
+    || row.principal_kind !== 'oauth_client' || row.principal_id !== intent.client_id
+    || row.source_id !== intent.source_id || row.source_incarnation !== intent.source_incarnation
+    || row.slug !== intent.slug || row.page_id !== intent.page_id) {
+    throw new OperationError('permission_denied', 'The original private fact receipt binding is unavailable.');
+  }
+  const [native] = await engine.executeRaw(`SELECT id FROM persistence_requests WHERE id=$1::uuid AND digest=$2
+    AND authority->'preparedFact'=$3::text::jsonb AND principal_kind='oauth_client' AND principal_id=$4
+    AND source_id=$5 AND source_incarnation=$6::uuid AND slug=$7 AND page_id=$8`,
+  [row.id, row.digest, JSON.stringify(authority), intent.client_id, intent.source_id, intent.source_incarnation, intent.slug, intent.page_id]);
+  if (!native) throw new OperationError('permission_denied', 'The original native fact receipt is unavailable.');
+  return privateReceipt.run({ engine, authority, sourceId: intent.source_id, sourceIncarnation: intent.source_incarnation,
+    slug: intent.slug, clientId: intent.client_id, privatePagesAllowed: verified.privatePagesAllowed }, run);
 }
 export async function permitsPreparedFactPrivatePage(engine: SqlEngine, authority: WriteAuthority, slug: string): Promise<boolean> {
+  const receipt = privateReceipt.getStore();
+  if (receipt && receipt.privatePagesAllowed && receipt.engine === engine && receipt.slug === slug && authority.preparedFact
+    && digest(receipt.authority) === digest(authority.preparedFact) && authority.principal.kind === 'oauth_client'
+    && authority.principal.id === receipt.clientId && authority.sourceId === receipt.sourceId
+    && authority.sourceIncarnation === receipt.sourceIncarnation) return true;
   const context = privatePublication.getStore();
   const retained = authority.preparedFact;
   if (!context || context.engine !== engine || !context.privatePagesAllowed || !retained

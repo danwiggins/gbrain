@@ -7,7 +7,7 @@ import { EXTRACTION_CHILD_QUEUE, EXTRACTION_QUEUE } from '../autopilot-service/e
 import { buildExtractionPlan, ExtractionIntegrityError, PLAN_FILE, SNAPSHOT_FILE, readExtractionArtifact, insertExtractionArtifact } from '../autopilot-service/extraction-plan.ts';
 import { digest, requireUuid, sha256 } from './digest.ts';
 import { PREPARED_FACT_FILE, PREPARED_FACT_OPERATION, installPreparedFactOwner, assertPreparedFactBrain,
-  withPreparedFactAdmission, withPreparedFactVisibility, type PreparedFactRefs, type PreparedFactIntent,
+  withPreparedFactAdmission, withPreparedFactVisibility, withPreparedFactReceiptVisibility, type PreparedFactRefs, type PreparedFactIntent,
   type PreparedFactOwner, type PreparedFactAdapter, type PreparedFactAuthority, type FactSourceDependency } from './extracted-fact-contract.ts';
 import { admitWriteInTransaction, getWriteRequest, receiptFor, intentDigest } from './journal.ts';
 import { getWorktreeBinding } from './ownership.ts';
@@ -120,30 +120,37 @@ function assertNativeRow(row: WriteRequest, intent: PreparedFactIntent, brainId:
   return retained;
 }
 
+/** Pure canonical proof for a caller's existing transaction. No authentication,
+ * preparation, registration, token refresh or nested transaction occurs here. */
+export async function readVerifiedPreparedFactRequest(tx: BrainEngine, refs: PreparedFactRefs, brainId: string): Promise<{ intent: PreparedFactIntent; row: WriteRequest } | null> {
+  const original = await readOriginalPreparedFact(tx, refs);
+  const intent = await readPreparedFactIntent(tx, refs);
+  const row = await getWriteRequest(tx, { kind: 'oauth_client', id: original.snapshot.clientId }, refs.requestId);
+  if (!intent && !row) return null;
+  if (!intent || !row) return fail();
+  assertNativeRow(row, intent, brainId);
+  return { intent, row };
+}
+
 /** Typed private owner port; neither a worker body nor a bearer enters the wire. */
 export async function createPreparedFactAdapter(engine: BrainEngine, config: GBrainConfig, owner: PreparedFactOwner): Promise<PreparedFactAdapter> {
   const installed = await installPreparedFactOwner(engine, owner);
   const existing = async (tx: BrainEngine, refs: PreparedFactRefs, phase: 'admit' | 'status') => {
     await assertPreparedFactBrain(tx, installed);
-    const original = await readOriginalPreparedFact(tx, refs);
-    const intent = await readPreparedFactIntent(tx, refs);
-    const row = await getWriteRequest(tx, { kind: 'oauth_client', id: original.snapshot.clientId }, refs.requestId);
-    if (!intent) {
-      if (row) return fail();
+    const retained = await readVerifiedPreparedFactRequest(tx, refs, installed.brainId);
+    if (!retained) {
       if (phase === 'status') {
         const verified = await installed.owner.guard(tx, refs, 'status', { intent: null, intentDigest: null });
         if (verified.statusOnly !== true || verified.bindingDigest !== installed.owner.bindingDigest) return fail();
       }
       return null;
     }
-    if (!row) return fail();
-    const marker = assertNativeRow(row, intent, installed.brainId);
+    const { intent, row } = retained;
     const { verifyPreparedFactPermit } = await import('./extracted-fact-prepare.ts');
     // An exact native row is a replay/status action, never fresh publication
     // against today's input revision. Later sibling facts may already exist.
     const verified = await verifyPreparedFactPermit(tx, installed, intent, 'status');
-    const revision = row.state === 'committed' && typeof row.outcome?.revision === 'string' ? row.outcome.revision : intent.expected_revision;
-    await withPreparedFactVisibility(tx, marker, intent, verified, () => authorizeStoredRequest(tx, row), revision);
+    await withPreparedFactReceiptVisibility(tx, row, intent, verified, () => authorizeStoredRequest(tx, row));
     return row;
   };
   return Object.freeze({

@@ -22,7 +22,7 @@ import { assertRecoveryStagingAbsent, cleanupRecoveryStaging, recoveryStagingFil
 import { PageRevisionConflictError } from '../page-state/types.ts';
 import { readRevisionConflictEvidence, type RevisionConflictEvidence } from './revision-evidence.ts';
 import { assertDeploymentStoredMutation } from './deployment-policy.ts';
-import { PreparedFactPermitUnavailableError } from './extracted-fact-contract.ts';
+import { PreparedFactPermitUnavailableError, assertOutsidePreparedFactReceipt } from './extracted-fact-contract.ts';
 
 export interface PreparedMutation {
   sourceExclusive?: boolean;
@@ -106,6 +106,7 @@ export async function finishUnpublishedFailure(engine: BrainEngine, row: WriteRe
  */
 export async function publishMutation(engine: BrainEngine, row: WriteRequest, prepared: PreparedMutation,
   hostId = localHostId(), hooks: PublicationHooks = {}): Promise<WriteRequest> {
+  assertOutsidePreparedFactReceipt();
   let lock: NativeLockHandle | null = null;
   let releaseCapacity: (() => void) | null = null;
   let binding: WorktreeBinding | null = null;
