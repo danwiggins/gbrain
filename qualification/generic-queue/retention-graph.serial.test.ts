@@ -148,8 +148,9 @@ test('durable bounded continuation passes a held prefix and does not adopt new a
   expect(first).toHaveProperty('excluded.privateDomain', 256);
   expect(await cursor()).toEqual({ ...admitted, afterId: 256 });
   const secondResult = await runRetentionPurge(engine);
+  expect(secondResult.jobs_prune_incomplete).toBe(false);
   const second = secondResult.jobs_prune_report as GenericPruneReport;
-  expect(second).toMatchObject({ eligible: 1, deleted: 1, remaining: false });
+  expect(second).toMatchObject({ status: 'completed', eligible: 1, deleted: 1, remaining: false });
   expect(await cursor()).toEqual({ ...admitted, afterId: tail, state: 'observed-end' });
   expect(await engine.executeRaw('SELECT id FROM minion_jobs WHERE id=$1', [tail])).toEqual([]);
   expect((await queue.getJob(fresh.id))?.status).toBe('waiting');
@@ -273,4 +274,16 @@ test.each([false, true])('overlapping exclusion reasons count each candidate onc
   expect(report).toHaveProperty('eligible', 0);
   expect(report).toHaveProperty('deleted', 0);
   expect(await snapshot()).toEqual(before);
+});
+
+test('actual maintenance completes observed scope without a permanent warning for intentionally held history', async () => {
+  const target = await terminal();
+  await engine.executeRaw("INSERT INTO minion_inbox(job_id,sender,payload) VALUES($1,'qualification','{}'::jsonb)", [target]);
+  await initialize();
+  const result = await runRetentionPurge(engine);
+  expect(result.jobs_prune_incomplete).toBe(false);
+  expect(result.jobs_prune_report).toMatchObject({ status: 'completed', eligible: 0, deleted: 0, remaining: false,
+    excluded: { dependentHistory: 1 } });
+  expect((await cursor()).state).toBe('observed-end');
+  expect(await engine.executeRaw('SELECT job_id FROM minion_inbox')).toEqual([{ job_id: target }]);
 });

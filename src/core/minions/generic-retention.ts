@@ -181,7 +181,10 @@ export async function pruneGenericBatch(engine: BrainEngine, opts: GenericPruneO
     const remaining = await tx.executeRaw<{ id: number }>('SELECT id FROM minion_jobs WHERE id>$1 AND id<=$2 ORDER BY id LIMIT 1', [previous, report.scope.upperId]);
     if (!Array.isArray(remaining) || remaining.length > 1 || remaining.some(row => id(row.id) <= previous || row.id > report.scope.upperId)) refuse();
     report.remaining = remaining.length === 1;
-    if (report.remaining || Object.values(report.excluded).some(count => count > 0)) report.status = 'incomplete';
+    // Intentional holds are normal retained counts, not an endless warning.
+    // Incomplete means the admitted range still has unvisited IDs; schema,
+    // driver and policy failures already throw and roll back the transaction.
+    if (report.remaining) report.status = 'incomplete';
     if (report.scanned !== report.eligible + Object.values(report.excluded).reduce((a, b) => a + b, 0)) refuse();
     return report;
   });
