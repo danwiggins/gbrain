@@ -58,3 +58,16 @@ Ubuntu/native execution remains separately scheduled. The inventory supplies no
 row mutation, credential or administration capability. The fixed
 catalog SQL requires an actual read-only repeatable-read transaction and has
 not executed at this checkpoint.
+
+The explicit first native lane is `qualification/recovery/run-capture.ts`, with
+the immutable executed source commit supplied as its argument by the launcher.
+It runs whole-source and fixture typechecks, all three pure recovery test files,
+then four complete synthetic PGLite tests. The native setup uses the real
+operator engine factory, journal admission, claim and coordinator commit. Its
+separate provider codec table covers raw JSON duplicate keys, bigint/numeric,
+bytea and microsecond timestamps. A deliberately deleted synthetic journal row
+is a corruption arrangement, never an approved receipt-retention operation.
+The lane must expose that absence in full before/after images and continues to
+mark every package unqualified/fenced. Archive truncation and tampering, wrong
+expected brain/schema, and cross-transaction capture all have negative checks.
+This lane has not executed; its results cannot qualify restoration or G5.
