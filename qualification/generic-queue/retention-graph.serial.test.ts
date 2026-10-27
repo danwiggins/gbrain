@@ -5,7 +5,8 @@ import { currentRetentionDecision, withAutomaticRetention } from '../../src/core
 import { EXTRACTION_OWNER_QUEUE, EXTRACTION_OWNER_KIND } from '../../src/core/autopilot-service/extraction-contract.ts';
 import { initializeGenericRetentionSweep, runGenericRetentionSweep } from '../../src/core/minions/retention-sweep.ts';
 import { RETENTION_SWEEP_OP, RETENTION_SWEEP_FINGERPRINT, parseRetentionSweepHeader } from '../../src/core/minions/retention-sweep-contract.ts';
-import { GENERIC_RETENTION_BATCH_SIZE } from '../../src/core/minions/generic-retention.ts';
+import { GENERIC_RETENTION_BATCH_SIZE, type GenericPruneReport } from '../../src/core/minions/generic-retention.ts';
+import { runRetentionPurge } from '../../src/core/retention-maintenance.ts';
 import { purgeStaleCheckpoints, recordCompleted, clearOpCheckpoint } from '../../src/core/op-checkpoint.ts';
 import type { BrainEngine } from '../../src/core/engine.ts';
 
@@ -124,16 +125,19 @@ test('durable bounded continuation passes a held prefix and does not adopt new a
   expect(admitted.upperId).toBe(tail);
   const fresh = await queue.add('new-admission-after-retention-snapshot', {});
   expect(fresh.id).toBeGreaterThan(admitted.upperId);
-  const first = await runSweep();
+  const firstResult = await runRetentionPurge(engine);
+  expect(firstResult.jobs_prune_incomplete).toBe(true);
+  const first = firstResult.jobs_prune_report as GenericPruneReport;
   expect(first).toMatchObject({ visited: 256, scanned: 256, eligible: 0, deleted: 0, remaining: true });
   expect(first).toHaveProperty('excluded.privateDomain', 256);
   expect(await cursor()).toEqual({ ...admitted, afterId: 256 });
-  const second = await runSweep();
+  const secondResult = await runRetentionPurge(engine);
+  const second = secondResult.jobs_prune_report as GenericPruneReport;
   expect(second).toMatchObject({ eligible: 1, deleted: 1, remaining: false });
   expect(await cursor()).toEqual({ ...admitted, afterId: tail, state: 'observed-end' });
   expect(await engine.executeRaw('SELECT id FROM minion_jobs WHERE id=$1', [tail])).toEqual([]);
   expect((await queue.getJob(fresh.id))?.status).toBe('waiting');
-  await runSweep();
+  await runRetentionPurge(engine);
   const next = await cursor();
   expect(next.upperId).toBe(fresh.id);
   expect(next.cutoff >= admitted.cutoff).toBe(true);
@@ -179,6 +183,7 @@ test('database-serialized PGLite runner calls never repeat a committed deletion'
 
 test('generic checkpoint mutation and approved TTL cannot erase the reserved continuation', async () => {
   await initialize();
+  const admitted = await cursor();
   const key = { op: RETENTION_SWEEP_OP, fingerprint: RETENTION_SWEEP_FINGERPRINT };
   const before = await snapshot();
   await expect(recordCompleted(engine, key, [])).rejects.toMatchObject({ code: 'permission_denied' });
@@ -187,7 +192,7 @@ test('generic checkpoint mutation and approved TTL cannot erase the reserved con
   await engine.executeRaw("UPDATE op_checkpoints SET updated_at=now()-interval '30 days' WHERE op=$1", [RETENTION_SWEEP_OP]);
   await engine.executeRaw("INSERT INTO op_checkpoints(op,fingerprint,completed_keys,updated_at) VALUES('ordinary-expired-fixture','fixture','[]'::jsonb,now()-interval '30 days')");
   expect(await withAutomaticRetention('checkpoints', () => purgeStaleCheckpoints(engine, 7))).toBe(1);
-  expect(await cursor()).toEqual(parseRetentionSweepHeader((before[7][0] as { row: { completed_keys: unknown } }).row.completed_keys));
+  expect(await cursor()).toEqual(admitted);
 });
 
 test('an unknown incoming FK remains unqualified instead of acquiring receipt-history expiry', async () => {
