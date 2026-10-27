@@ -126,9 +126,12 @@ test('stale before admission and queued publication CAS retain original intent w
 test('enrollment and effect rows roll back together at native before-commit failure', () => fixture(async f => {
   await f.enroll();
   const claimed = await f.claim();
-  await publishMutation(engine, claimed, await prepareRetrievalMaintenance(engine, claimed), localHostId(), {
-    boundary: async name => { if (name === 'before_commit') throw new OperationError('storage_error', 'Synthetic atomicity boundary'); },
+  let boundaryHit = false;
+  const done = await publishMutation(engine, claimed, await prepareRetrievalMaintenance(engine, claimed), localHostId(), {
+    boundary: async name => { if (name === 'before_commit') { boundaryHit = true; throw new OperationError('storage_error', 'Synthetic atomicity boundary'); } },
   });
+  expect(boundaryHit).toBe(true);
+  expect(done).toMatchObject({ state: 'failed', error_code: 'storage_error', error_message: 'Synthetic atomicity boundary' });
   expect(await engine.executeRaw('SELECT id FROM persistence_effects WHERE request_id=$1::uuid', [claimed.id])).toEqual([]);
   expect((await engine.executeRaw('SELECT reason FROM page_projection_jobs WHERE source_incarnation=$1::uuid AND slug=$2', [claimed.source_incarnation, 'item']))[0].reason).toBe('protocol_activation');
 }));
