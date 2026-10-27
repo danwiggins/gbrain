@@ -59,7 +59,8 @@ export async function installPreparedFactOwner(engine: BrainEngine, owner: Prepa
   }
   const snapshot: PreparedFactOwner = Object.freeze({ bindingDigest: fields.bindingDigest.value, guard: fields.guard.value });
   const [brain] = await engine.executeRaw<{ brain_id: string }>('SELECT brain_id FROM persistence_brain WHERE singleton=1');
-  const brainId = requireUuid(brain?.brain_id);
+  if (!brain || typeof brain.brain_id !== 'string') throw new OperationError('permission_denied', 'The prepared-fact brain is not initialized.');
+  const brainId = requireUuid(brain.brain_id);
   const existing = owners.get(engine);
   if (existing && (existing.registration !== owner || existing.brainId !== brainId
     || existing.owner.bindingDigest !== snapshot.bindingDigest || existing.owner.guard !== snapshot.guard)) {
