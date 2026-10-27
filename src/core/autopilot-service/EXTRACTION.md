@@ -361,7 +361,12 @@ Other clients and generic v1 protocol selection remain independent. Native tests
 pin two consecutive refusals with a later healthy job/counters unchanged. Bounded
 caller backoff is required; fairness, cancellation and repair remain activation
 gates. The separate legacy-validator isolation/live-expired-lease test covers
-healthy indexed jobs, not a refusing indexed candidate.
+healthy indexed jobs and stale-lease denial after re-claim, not a refusing indexed
+candidate. The claim block survives process restart: selection uses retained SQL
+state, not a process-local cursor. A claim refusal does not name its blocking job;
+this API provides no enumeration to identify it when the original identity is not
+already known. Separately authorized out-of-band identification and disposition
+are required; restarting the worker is not a repair.
 
 Protected domain configuration is qualified against its retained gate before
 comparing a healthy own binding with that configuration. Configuration drift is a
@@ -369,10 +374,20 @@ nonlatching refusal. Actual damage to this job's own binding remains plain own
 integrity and never authorizes post-provider quarantine. Exact control proof is
 deliberately read before early discovery returns and again after page/event guards
 before providerClaim; this bounded repeat preserves the guarded proof point.
+Damage to the SHARED gate/proof is an external control fault, distinct from
+protected configuration drift or own-binding damage. If present before discovery,
+the early proof refuses before any new provider call. If first observed during
+already-paid computation, valid current actor/source/lease may retain the bounded
+private capsule and fail that task. It is not an accepted plan or acknowledgment.
+This component cannot repair a lost shared gate while retained parents exist;
+all affected work and capsules require protected reconciliation. Generic gate
+deletion would cascade its presence attachments, which is why B2 fencing remains
+a mandatory precondition.
 Native primary-key/sequence collisions roll back all reservation records and
 currently report the bounded identity-conflict category. They need protected
-storage/sequence diagnosis; repeated request retries are not a sequence-repair
-tool. On damaged/orphaned bootstrap controls the bounded capacity refusal may
+storage/sequence diagnosis. Retries do advance native sequence values, at full
+page-read/control-lock cost; brute-force retries are not a sequence-repair tool.
+On damaged/orphaned bootstrap controls the bounded capacity refusal may
 precede a more specific nonempty diagnosis; either preserves all original work.
 
 This source checkpoint is unqualified until its exact tests and review finish.
