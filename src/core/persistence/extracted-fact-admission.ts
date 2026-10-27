@@ -12,6 +12,7 @@ import { PREPARED_FACT_FILE, PREPARED_FACT_OPERATION, installPreparedFactOwner, 
 import { admitWriteInTransaction, getWriteRequest, receiptFor, intentDigest } from './journal.ts';
 import { getWorktreeBinding } from './ownership.ts';
 import { authorizeStoredRequest } from './authority.ts';
+import { authorizePageVisibility } from './page-visibility.ts';
 import { startPersistenceConsumer } from './service.ts';
 import type { WriteRequest } from './model.ts';
 
@@ -201,11 +202,13 @@ export async function createPreparedFactAdapter(engine: BrainEngine, config: GBr
         const authority = { ...verified.authority, preparedFact: marker,
           ...(!fence ? { databaseOnlyReason: !resolvedEntitySlug ? 'relational_state' as const
             : !configured ? 'disabled_by_config' as const : 'no_repo_configured' as const } : {}) };
-        const admitted = await withPreparedFactVisibility(tx, marker, intent, verified, () => withPreparedFactAdmission(marker,
-          () => admitWriteInTransaction(tx, { principal: authority.principal, operation: PREPARED_FACT_OPERATION,
+        const admitted = await withPreparedFactVisibility(tx, marker, intent, verified, async () => {
+          await authorizePageVisibility(tx, authority, slug);
+          return withPreparedFactAdmission(marker, () => admitWriteInTransaction(tx, { principal: authority.principal, operation: PREPARED_FACT_OPERATION,
             sourceId: intent.source_id, sourceIncarnation: intent.source_incarnation, slug, pageId: target.page.id,
             requestId: refs.requestId, callerIntent: nativeIntent(intent), intent: nativeIntent(intent), authority,
-            worktreeId: fence ? binding?.worktree_id : null, topologyGeneration: fence ? binding?.topology_generation : null })));
+            worktreeId: fence ? binding?.worktree_id : null, topologyGeneration: fence ? binding?.topology_generation : null }));
+        });
         await insertExtractionArtifact(tx, refs.childJobId, PREPARED_FACT_FILE, intent);
         return admitted;
       });

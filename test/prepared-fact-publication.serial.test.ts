@@ -1,0 +1,146 @@
+/** Real private PGLite/native OAuth/journal. Owner-policy fixture is synthetic;
+ * production protected-file/origin verification is a separate root-owned guard.
+ * No provider, HTTP, production credential or fabricated receipt is used. */
+import { afterEach, beforeEach, expect, test } from 'bun:test';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { createOperatorEngine } from '../src/core/engine-factory.ts';
+import type { BrainEngine } from '../src/core/engine.ts';
+import { GBrainOAuthProvider } from '../src/core/oauth-provider.ts';
+import { sqlQueryForEngine } from '../src/core/sql-query.ts';
+import { hashToken } from '../src/core/utils.ts';
+import { createExtractionProducer } from '../src/core/autopilot-service/extraction-producer.ts';
+import type { ExtractionApproval } from '../src/core/autopilot-service/extraction-contract.ts';
+import { createPreparedFactAdapter } from '../src/core/persistence/extracted-fact-admission.ts';
+import { PREPARED_FACT_FILE, type PreparedFactAdapter, type PreparedFactOwner, type PreparedFactRefs } from '../src/core/persistence/extracted-fact-contract.ts';
+import { getWriteRequest, admitWrite } from '../src/core/persistence/journal.ts';
+import { waitForWrite, disposePersistenceConsumer } from '../src/core/persistence/service.ts';
+import { authorizePageVisibility } from '../src/core/persistence/page-visibility.ts';
+import { assertDeploymentOperation } from '../src/core/persistence/deployment-policy.ts';
+import { digest } from '../src/core/persistence/digest.ts';
+import { OperationError } from '../src/core/ops/contract.ts';
+
+let engine: BrainEngine;
+let directory: string;
+let clientId: string;
+let bearer: string;
+let adapter: PreparedFactAdapter;
+let owner: PreparedFactOwner;
+let refs: PreparedFactRefs;
+let allowPrivate: boolean;
+const config = { engine: 'pglite' as const, embedding_disabled: true };
+const bindingDigest = 'a'.repeat(64);
+
+beforeEach(async () => {
+  directory = await mkdtemp(join(tmpdir(), 'prepared-native-fact-'));
+  const db = { ...config, database_path: join(directory, 'db') };
+  engine = await createOperatorEngine(db); await engine.connect(db); await engine.initSchema();
+  await engine.setConfig('sync.write_through', 'false');
+  await engine.putPage('input/original', { type: 'note', title: 'Original', compiled_truth: 'Original synthetic science input' }, { sourceId: 'default' });
+  await engine.putPage('entities/private', { type: 'note', title: 'Private', compiled_truth: 'Original private body', frontmatter: { visibility: 'private' } }, { sourceId: 'default' });
+  const oauth = new GBrainOAuthProvider({ sql: sqlQueryForEngine(engine), transaction: fn => engine.transaction(tx => fn(sqlQueryForEngine(tx))) });
+  const client = await oauth.registerClientManual('synthetic-prepared-fact', ['client_credentials'], 'read write', [], 'default', ['default'], 'client_secret_post');
+  clientId = client.clientId;
+  bearer = (await oauth.exchangeClientCredentials(clientId, client.clientSecret!, 'read write')).access_token;
+  await oauth.rescopeClient(clientId, { allowedOperations: ['get_page', 'extract_facts', 'get_write_request'] });
+  const approval: ExtractionApproval = { clientId, sourceId: 'default', roles: ['scheduler', 'worker'], task: 'synthetic-facts', inputPrefixes: ['input/'],
+    recipe: { version: 1, model: 'synthetic:fixed', maxFacts: 2, maxTokens: 1000, promptAppendix: null,
+      junkFilter: true, notability: ['high'], visibility: 'private', provenance: 'synthetic:prepared-fact' } };
+  const producer = createExtractionProducer(engine, { enabled: true, approvals: [approval], provider: async snapshot => ({
+    ok: true, completion: 'provider', facts: [{ fact: 'Synthetic measured claim', kind: 'event', confidence: .8125,
+      notability: 'high', entity_slug: 'entities/private', source: snapshot.recipe.provenance, source_session: null,
+      embedding: null, context: 'Original provenance context', event_type: 'meeting', claim_metric: 'samples',
+      claim_value: 12.75, claim_unit: 'cells', claim_period: 'daily', valid_from: new Date('2025-01-02T03:04:05.678Z'),
+      valid_until: new Date('2028-01-02T03:04:05.678Z') }] }) });
+  const parent = await producer.start(bearer, { requestId: randomUUID(), task: approval.task, slug: 'input/original' });
+  const lease = (await producer.claim(bearer))!.lease!;
+  const discovered = await producer.discover(bearer, lease);
+  const reservation = discovered.reservations![0];
+  const [child] = await engine.executeRaw<{ id: number }>('SELECT id FROM minion_jobs WHERE parent_job_id=$1 ORDER BY id', [parent.id]);
+  refs = { parentJobId: parent.id, childJobId: Number(child.id), requestId: reservation.requestId, ordinal: 0,
+    factDigest: reservation.factDigest, snapshotDigest: discovered.snapshotDigest, planDigest: discovered.planDigest! };
+  allowPrivate = true;
+  owner = { bindingDigest, guard: async (tx, actual, phase, concrete) => {
+    if (digest(actual) !== digest(refs)) throw new OperationError('permission_denied', 'Synthetic owner reference mismatch');
+    const [source] = await tx.executeRaw<{ incarnation: string }>('SELECT incarnation FROM sources WHERE id=$1', ['default']);
+    const [grant] = await tx.executeRaw<{ deleted_at: unknown; source_id: string; scope: string; allowed_operations: string[] | null; bound_slug_prefixes: string[] | null }>(
+      `SELECT deleted_at,source_id,scope,allowed_operations,bound_slug_prefixes FROM oauth_clients WHERE client_id=$1${phase === 'status' ? '' : ' FOR SHARE'}`, [clientId]);
+    const [token] = await tx.executeRaw<{ live: boolean; scopes: string[] }>(`SELECT expires_at>EXTRACT(EPOCH FROM clock_timestamp()) AS live,scopes
+      FROM oauth_tokens WHERE token_hash=$1 AND client_id=$2 AND token_type='access'${phase === 'status' ? '' : ' FOR SHARE'}`, [hashToken(bearer), clientId]);
+    if (!source || !grant || grant.deleted_at != null || grant.source_id !== 'default' || !grant.scope.split(/\s+/).includes('write')
+      || !token?.live || !token.scopes.includes('write') || grant.allowed_operations && !grant.allowed_operations.includes('extract_facts')) {
+      throw new OperationError('permission_denied', 'Synthetic actual native permit revoked');
+    }
+    if (!concrete.intent) return { statusOnly: true, bindingDigest };
+    return { bindingDigest, privatePagesAllowed: allowPrivate, sourceDependency: concrete.intent.sourceDependency,
+      authority: { version: 1, principal: { kind: 'oauth_client', id: clientId }, remote: true, excludePrivate: true,
+        sourceId: 'default', sourceIncarnation: source.incarnation, scopes: grant.scope.split(/\s+/),
+        operations: grant.allowed_operations, slugPrefixes: grant.bound_slug_prefixes } };
+  } };
+  adapter = await createPreparedFactAdapter(engine, db, owner);
+}, 60_000);
+afterEach(async () => { await disposePersistenceConsumer(engine); await engine.disconnect(); await rm(directory, { recursive: true, force: true }); }, 60_000);
+
+async function committed() {
+  await adapter.admit(refs);
+  const original = (await getWriteRequest(engine, { kind: 'oauth_client', id: clientId }, refs.requestId))!;
+  const row = await waitForWrite(engine, original, config, 5000);
+  expect(row.state).toBe('committed'); return row;
+}
+
+test('status is genuinely read-only; native private publication preserves fields and same-wire replay', async () => {
+  const jobs = await engine.executeRaw('SELECT * FROM minion_jobs ORDER BY id');
+  const artifacts = await engine.executeRaw('SELECT * FROM minion_attachments ORDER BY id');
+  expect(await adapter.status(refs)).toBeNull();
+  expect(await engine.executeRaw('SELECT * FROM minion_jobs ORDER BY id')).toEqual(jobs);
+  expect(await engine.executeRaw('SELECT * FROM minion_attachments ORDER BY id')).toEqual(artifacts);
+  const beforePage = await engine.readPageSnapshot('entities/private', { sourceId: 'default' });
+  const row = await committed();
+  expect(row.outcome).toMatchObject({ status: 'inserted', fact_digest: refs.factDigest, child_job_id: refs.childJobId });
+  expect(await engine.readPageSnapshot('entities/private', { sourceId: 'default' })).toEqual(beforePage);
+  const [fact] = await engine.executeRaw<Record<string, unknown>>('SELECT * FROM facts WHERE source=$1', ['synthetic:prepared-fact']);
+  expect(fact).toMatchObject({ kind: 'event', visibility: 'private', notability: 'high', context: 'Original provenance context',
+    event_type: 'meeting', claim_metric: 'samples', claim_value: 12.75, claim_unit: 'cells', claim_period: 'daily' });
+  expect(Number(fact.confidence)).toBeCloseTo(.8125, 5);
+  expect(new Date(String(fact.valid_from)).toISOString()).toBe('2025-01-02T03:04:05.678Z');
+  const frozen = await engine.executeRaw('SELECT * FROM minion_attachments WHERE job_id=$1 AND filename=$2', [refs.childJobId, PREPARED_FACT_FILE]);
+  expect(await adapter.admit(refs)).toMatchObject({ state: 'committed', request_id: refs.requestId });
+  expect(await adapter.status(refs)).toMatchObject({ state: 'committed', request_id: refs.requestId });
+  expect(await engine.executeRaw('SELECT * FROM minion_attachments WHERE job_id=$1 AND filename=$2', [refs.childJobId, PREPARED_FACT_FILE])).toEqual(frozen);
+  expect(await engine.executeRaw('SELECT id FROM facts WHERE source=$1', ['synthetic:prepared-fact'])).toHaveLength(1);
+  await expect(authorizePageVisibility(engine, row.authority, row.slug)).rejects.toMatchObject({ code: 'page_not_found' });
+  expect((await engine.executeRaw<{ status: string }>('SELECT status FROM minion_jobs WHERE id=$1', [refs.childJobId]))[0].status).toBe('paused');
+});
+
+test('private permission is mandatory before native admission; ordinary registry and fabricated authority stay denied', async () => {
+  allowPrivate = false;
+  await expect(adapter.admit(refs)).rejects.toMatchObject({ code: 'permission_denied' });
+  expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
+  expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE filename=$1', [PREPARED_FACT_FILE])).toHaveLength(0);
+  expect(() => assertDeploymentOperation({ name: 'extract_facts', scope: 'write', mutating: true }, {})).toThrow(OperationError);
+  allowPrivate = true; const row = await committed();
+  await expect(admitWrite(engine, { principal: row.authority.principal, operation: row.operation, sourceId: row.source_id,
+    sourceIncarnation: row.source_incarnation, slug: row.slug, pageId: row.page_id, requestId: randomUUID(),
+    callerIntent: row.intent!, intent: row.intent!, authority: row.authority })).rejects.toMatchObject({ code: 'permission_denied' });
+});
+
+test('missing prepared wire never reconstructs from latest state or adopts the existing native UUID', async () => {
+  const row = await committed();
+  await engine.executeRaw('DELETE FROM minion_attachments WHERE job_id=$1 AND filename=$2', [refs.childJobId, PREPARED_FACT_FILE]);
+  const before = await engine.executeRaw('SELECT * FROM persistence_requests');
+  await expect(adapter.admit(refs)).rejects.toMatchObject({ code: 'extraction_integrity' });
+  await expect(adapter.status(refs)).rejects.toMatchObject({ code: 'extraction_integrity' });
+  expect(await engine.executeRaw('SELECT * FROM persistence_requests')).toEqual(before);
+  expect((await getWriteRequest(engine, row.authority.principal, refs.requestId))?.state).toBe('committed');
+  expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE filename=$1', [PREPARED_FACT_FILE])).toHaveLength(0);
+});
+
+test('external input edit conflicts without target publication or roster completion', async () => {
+  await engine.putPage('input/original', { type: 'note', title: 'New', compiled_truth: 'External author edit' }, { sourceId: 'default' });
+  await expect(adapter.admit(refs)).rejects.toMatchObject({ code: 'revision_conflict' });
+  expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
+  expect(await engine.executeRaw('SELECT id FROM facts WHERE source=$1', ['synthetic:prepared-fact'])).toHaveLength(0);
+  expect((await engine.executeRaw<{ status: string }>('SELECT status FROM minion_jobs WHERE id=$1', [refs.childJobId]))[0].status).toBe('paused');
+});

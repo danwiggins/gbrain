@@ -26,6 +26,11 @@ export async function verifyPreparedFactPermit(tx: BrainEngine, installed: Insta
     || digest(verified.sourceDependency) !== digest(intent.sourceDependency)
     || a.principal.kind !== 'oauth_client' || a.principal.id !== intent.client_id || a.remote !== true
     || a.sourceId !== intent.source_id || a.sourceIncarnation !== intent.source_incarnation) throw new ExtractionIntegrityError();
+  if (!verified.privatePagesAllowed) {
+    const privatePages = await tx.executeRaw(`SELECT 1 FROM pages WHERE source_id=$1 AND slug=ANY($2::text[])
+      AND frontmatter->>'visibility'='private' LIMIT 1`, [intent.source_id, [intent.slug, intent.sourceDependency.slug]]);
+    if (privatePages.length) throw new OperationError('permission_denied', 'The protected extraction permission excludes private input or publication targets.');
+  }
   return verified;
 }
 
