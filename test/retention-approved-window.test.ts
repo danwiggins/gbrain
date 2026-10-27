@@ -21,6 +21,7 @@ beforeAll(async () => {
   // Explicit protected installation arrangement for this disposable database;
   // ordinary maintenance must still refuse missing or corrupt control state.
   const initialized = await withAutomaticRetention('receipt-history', () => initializeGenericRetentionSweep(engine));
+  if (!('header' in initialized)) throw new Error('Approved retention fixture initialization was held');
   expect(initialized.header).toMatchObject({ version: 1, afterId: 0, upperId: 0, state: 'running' });
 }, 120_000);
 afterAll(() => engine.disconnect());
