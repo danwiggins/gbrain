@@ -27,7 +27,8 @@ import { hashToken } from '../src/core/utils.ts';
 import { bindWorkerExtractionPump, bindWorkerEmbeddingMaintenancePump, runWorkerExtractionPump,
   runWorkerEmbeddingMaintenancePump, readWorkerExecutionBinding, prepareWorkerExecutionPhase,
   type WorkerExecutionPermit } from '../src/core/autopilot-service/worker-extraction-permit.ts';
-import { bindWorkerTaskCompletion } from '../src/core/autopilot-service/worker-completion.ts';
+import { bindWorkerTaskCompletion, type WorkerTaskCompletionVerifier } from '../src/core/autopilot-service/worker-completion.ts';
+import { digest } from '../src/core/persistence/digest.ts';
 import { buildControlledJobContext } from '../src/core/minions/job-context.ts';
 import { WorkerTaskParkedError } from '../src/core/autopilot-service/worker-task-parked.ts';
 
@@ -35,6 +36,10 @@ let engine: BrainEngine; let provider: GBrainOAuthProvider;
 let approval: ServiceApproval; let worker: WorkerControlApproval; let bearer: string; let incarnation: string;
 const snapshot = () => engine.executeRaw('SELECT * FROM minion_jobs ORDER BY id');
 const credential = () => ({ async prepare() {}, current: () => bearer });
+// The owner binding is immutable per engine; tests swap policy behind one hook.
+let completionVerifier: WorkerTaskCompletionVerifier | undefined;
+const dispatchCompletion: WorkerTaskCompletionVerifier = (tx, permit) =>
+  completionVerifier ? completionVerifier(tx, permit) : Promise.reject(new WorkerTaskParkedError('full_phase_proof_pending'));
 const service = (queue = 'default') => createAutopilotControlService(engine, { enabled: true, approvals: [approval], queue });
 const input = (task = 'probe', publications: RequiredPublication[] = []) => ({ requestId: randomUUID(), task, input: { original: 'synthetic' }, publications });
 const port = (serviceApprovals: ServiceApproval[] = [approval]) => createWorkerControlPort(engine, { enabled: true, approval: worker, credential: credential(),
@@ -319,14 +324,15 @@ test('production completion cannot use handler booleans or phase counts in place
   // This synthetic verifier proves the hook/transaction contract only. It does
   // not qualify actual deployed full-phase or embedding-install completion.
   let authorizedId = -1; let sawNativeTx = false;
-  bindWorkerTaskCompletion(engine, async (tx, permit) => {
+  completionVerifier = async (tx, permit) => {
     sawNativeTx = tx !== engine;
     const binding = readWorkerExecutionBinding(engine, permit);
     if (binding.jobId !== authorizedId) throw new WorkerTaskParkedError('full_phase_proof_pending');
     const [row] = await tx.executeRaw<{ status: string }>('SELECT status FROM minion_jobs WHERE id=$1', [binding.jobId]);
     expect(row.status).toBe('active');
     return { freshness: 'none' };
-  });
+  };
+  bindWorkerTaskCompletion(engine, dispatchCompletion);
   for (const task of rows) {
     await expect(control.completeJob(task.id, task.token)).rejects.toBeInstanceOf(WorkerTaskParkedError);
     authorizedId = task.id;
@@ -334,4 +340,68 @@ test('production completion cannot use handler booleans or phase counts in place
   }
   expect(sawNativeTx).toBe(true);
   expect(await engine.getConfig('autopilot.last_global_at')).toBe(configBefore);
+});
+
+test('owner completion hook is immutable, sees only original native binding, and stamps strict per-task freshness after proof', async () => {
+  const names = ['autopilot-cycle', 'autopilot-global-maintenance', 'embed-backfill'] as const;
+  approval.tasks = names.map(name => ({ name, requiresPublication: false, publicationOperations: [] })); worker.tasks = approval.tasks;
+  const control = port(); await control.startup({ queue: 'default', registeredNames: [...names] });
+  const code = (run: () => void) => { try { run(); return 'none'; } catch (error) { return (error as OperationError).code; } };
+  expect(code(() => bindWorkerTaskCompletion(deploymentRuntime(engine), dispatchCompletion))).toBe('permission_denied');
+  expect(code(() => bindWorkerTaskCompletion(engine, async () => ({ freshness: 'none' })))).toBe('worker_binding_changed');
+  bindWorkerTaskCompletion(engine, dispatchCompletion); // same hook: idempotent, never replaced
+  const sourceConfig = async () => (await engine.executeRaw<{ config: Record<string, unknown> }>("SELECT config FROM sources WHERE id='default'"))[0].config;
+  const state = async () => ({ jobs: await snapshot(), source: await sourceConfig(), global: await engine.getConfig('autopilot.last_global_at') });
+  const claimed: Record<string, { id: number; token: string }> = {};
+  for (const name of names) {
+    const task = await service().schedule(bearer, input(name)); const token = `verify-${name}`;
+    expect((await control.claim(token, 30000, 'default', [name]))?.id).toBe(task.id); claimed[name] = { id: task.id, token };
+  }
+  // A handler-supplied "result" is never verifier input; the hook takes only (tx, permit).
+  const handlerClaim = { freshness: 'source-cycle', success: true, committedCount: 100, publications: [] };
+  const invalid: Record<(typeof names)[number], unknown[]> = {
+    'autopilot-cycle': [{ freshness: 'global-maintenance' }],
+    'autopilot-global-maintenance': [{ freshness: 'source-cycle' }],
+    'embed-backfill': [{ freshness: 'source-cycle' }, { freshness: 'global-maintenance' }],
+  };
+  for (const name of names) for (const bad of [...invalid[name], true, {}, { freshness: 'none', extra: true }, { freshness: 'NONE' }]) {
+    completionVerifier = async () => bad as never; const before = await state();
+    await expect(control.completeJob(claimed[name].id, claimed[name].token, handlerClaim)).rejects.toMatchObject({ code: 'worker_result_invalid' });
+    expect(await state()).toEqual(before);
+  }
+  // Lease revalidation happens AFTER the verifier: a lease lost while the
+  // verifier waited refuses completion and every fixed freshness write.
+  completionVerifier = async (tx, permit) => {
+    await tx.executeRaw("UPDATE minion_jobs SET lock_until=clock_timestamp()-interval '1 second' WHERE id=$1", [readWorkerExecutionBinding(engine, permit).jobId]);
+    return { freshness: readWorkerExecutionBinding(engine, permit).task === 'autopilot-cycle' ? 'source-cycle' : 'none' };
+  };
+  { const before = await state();
+    await expect(control.completeJob(claimed['autopilot-cycle'].id, claimed['autopilot-cycle'].token)).rejects.toMatchObject({ code: 'permission_denied' });
+    expect(await state()).toEqual(before); }
+  const seen: string[] = [];
+  completionVerifier = async (tx, permit) => {
+    const b = readWorkerExecutionBinding(engine, permit); seen.push(b.task);
+    const [row] = await tx.executeRaw<{ status: string; lock_token: string; result: unknown; claim_generation: string | number;
+      submission_authority: { requestId: string; inputDigest: string; policy: unknown; publications: unknown[] } }>(
+      'SELECT status,lock_token,result,claim_generation,submission_authority FROM minion_jobs WHERE id=$1', [b.jobId]);
+    // Original immutable admission identity, still-active original lease, no handler result yet.
+    expect(row).toMatchObject({ status: 'active', lock_token: claimed[b.task].token, result: null });
+    expect(b).toMatchObject({ requestId: row.submission_authority.requestId, inputDigest: row.submission_authority.inputDigest,
+      policyDigest: digest(row.submission_authority.policy), generation: String(row.claim_generation), sourceId: 'default', sourceIncarnation: incarnation });
+    expect(row.submission_authority.publications).toEqual([]); // An empty roster alone never satisfied completion above.
+    return { freshness: b.task === 'autopilot-cycle' ? 'source-cycle' : b.task === 'autopilot-global-maintenance' ? 'global-maintenance' : 'none' };
+  };
+  const t0 = Date.now() - 1;
+  const sourceBefore = await sourceConfig(); const globalBefore = await engine.getConfig('autopilot.last_global_at');
+  expect(await control.completeJob(claimed['embed-backfill'].id, claimed['embed-backfill'].token, handlerClaim)).toMatchObject({ status: 'completed' });
+  expect(await sourceConfig()).toEqual(sourceBefore); expect(await engine.getConfig('autopilot.last_global_at')).toBe(globalBefore);
+  expect(await control.completeJob(claimed['autopilot-global-maintenance'].id, claimed['autopilot-global-maintenance'].token)).toMatchObject({ status: 'completed' });
+  const globalAt = await engine.getConfig('autopilot.last_global_at');
+  expect(Date.parse(globalAt ?? '')).toBeGreaterThan(t0); expect(await sourceConfig()).toEqual(sourceBefore);
+  expect(await control.completeJob(claimed['autopilot-cycle'].id, claimed['autopilot-cycle'].token)).toMatchObject({ status: 'completed' });
+  const stamped = await sourceConfig();
+  expect(Date.parse(String(stamped.last_source_cycle_at))).toBeGreaterThan(t0); expect(stamped.last_full_cycle_at).toBe(stamped.last_source_cycle_at);
+  expect(await engine.getConfig('autopilot.last_global_at')).toBe(globalAt);
+  expect(seen).toEqual(['embed-backfill', 'autopilot-global-maintenance', 'autopilot-cycle']);
+  completionVerifier = undefined;
 });
