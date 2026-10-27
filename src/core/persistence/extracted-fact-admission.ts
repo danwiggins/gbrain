@@ -122,7 +122,9 @@ export async function createPreparedFactAdapter(engine: BrainEngine, config: GBr
     if (!row) return fail();
     const marker = assertNativeRow(row, intent, installed.brainId);
     const { verifyPreparedFactPermit } = await import('./extracted-fact-prepare.ts');
-    const verified = await verifyPreparedFactPermit(tx, installed, intent, phase);
+    // An exact native row is a replay/status action, never fresh publication
+    // against today's input revision. Later sibling facts may already exist.
+    const verified = await verifyPreparedFactPermit(tx, installed, intent, 'status');
     const revision = row.state === 'committed' && typeof row.outcome?.revision === 'string' ? row.outcome.revision : intent.expected_revision;
     await withPreparedFactVisibility(tx, marker, intent, verified, () => authorizeStoredRequest(tx, row), revision);
     return row;

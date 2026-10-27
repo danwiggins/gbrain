@@ -38,7 +38,7 @@ for (const done of [true, false]) test(`governed typed drain preserves native lo
       return tryAcquireDbLock(engine, embedBackfillLockId(input.sourceId), EMBED_BACKFILL_LOCK_TTL_MIN);
     },
     async drain(input, options) {
-      events.push('drain'); expect(input.sourceId).toBe('default'); expect(getCurrentBudgetTracker()).not.toBeNull();
+      events.push('drain'); expect(input.sourceId).toBe('default'); expect(getCurrentBudgetTracker()).toBeDefined(); expect(getCurrentBudgetTracker()).not.toBeNull();
       expect(options.signal).toBeInstanceOf(AbortSignal); expect(options.pacer).toBeDefined();
       expect('embedFn' in options).toBe(false);
       return { embedded: 1, chunksProcessed: 1, pagesProcessed: 1, invalidated: 0, done,

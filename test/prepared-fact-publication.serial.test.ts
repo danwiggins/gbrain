@@ -3,7 +3,7 @@
  * No provider, HTTP, production credential or fabricated receipt is used. */
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, mkdir, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createOperatorEngine } from '../src/core/engine-factory.ts';
@@ -21,6 +21,9 @@ import { authorizePageVisibility } from '../src/core/persistence/page-visibility
 import { assertDeploymentOperation } from '../src/core/persistence/deployment-policy.ts';
 import { digest } from '../src/core/persistence/digest.ts';
 import { OperationError } from '../src/core/ops/contract.ts';
+import { claimWorktree } from '../src/core/persistence/ownership.ts';
+import { serializePageToMarkdown } from '../src/core/markdown.ts';
+import { ATOMS_SCAN_HASH_KEY } from '../src/core/utils.ts';
 
 let engine: BrainEngine;
 let directory: string;
@@ -143,4 +146,54 @@ test('external input edit conflicts without target publication or roster complet
   expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
   expect(await engine.executeRaw('SELECT id FROM facts WHERE source=$1', ['synthetic:prepared-fact'])).toHaveLength(0);
   expect((await engine.executeRaw<{ status: string }>('SELECT status FROM minion_jobs WHERE id=$1', [refs.childJobId]))[0].status).toBe('paused');
+});
+
+test('two real same-input fenced facts advance only through exact committed predecessor receipts', async () => {
+  const canonical = join(directory, 'canonical'); await mkdir(join(canonical, 'input'), { recursive: true });
+  const path = join(canonical, 'input', 'original.md');
+  await engine.putPage('input/original', { type: 'note', title: 'Original', compiled_truth: 'Original synthetic science input',
+    frontmatter: { fixture_metadata: 'retained', [ATOMS_SCAN_HASH_KEY]: 'original-scan-marker' } }, { sourceId: 'default' });
+  const original = (await engine.readPageSnapshot('input/original', { sourceId: 'default' }))!;
+  await writeFile(path, serializePageToMarkdown(original.page, original.tags));
+  await engine.executeRaw('UPDATE sources SET local_path=$1 WHERE id=$2', [canonical, 'default']);
+  await claimWorktree(engine, 'default', canonical); await engine.setConfig('sync.write_through', 'true');
+  const approval: ExtractionApproval = { clientId, sourceId: 'default', roles: ['scheduler', 'worker'], task: 'synthetic-facts', inputPrefixes: ['input/'],
+    recipe: { version: 1, model: 'synthetic:fixed', maxFacts: 2, maxTokens: 1000, promptAppendix: null, junkFilter: true,
+      notability: ['high'], visibility: 'private', provenance: 'synthetic:multi-fact' } };
+  const producer = createExtractionProducer(engine, { enabled: true, approvals: [approval], provider: async snapshot => ({
+    ok: true, completion: 'provider', facts: [0, 1].map(i => ({ fact: `Original private fact ${i}`, kind: 'fact' as const,
+      confidence: .8125, notability: 'high' as const, entity_slug: snapshot.slug, source: snapshot.recipe.provenance,
+      source_session: null, embedding: null, context: `Original context ${i}`, event_type: 'meeting' })) }) });
+  const parent = await producer.start(bearer, { requestId: randomUUID(), task: approval.task, slug: original.page.slug });
+  const lease = (await producer.claim(bearer))!.lease!;
+  const ready = await producer.discover(bearer, lease);
+  expect(ready.reservations).toHaveLength(2);
+  const children = await engine.executeRaw<{ id: number }>('SELECT id FROM minion_jobs WHERE parent_job_id=$1 ORDER BY id', [parent.id]);
+  const requests = [];
+  for (let i = 0; i < 2; i++) {
+    const reservation = ready.reservations![i];
+    refs = { parentJobId: parent.id, childJobId: Number(children[i].id), requestId: reservation.requestId,
+      ordinal: i, factDigest: reservation.factDigest, snapshotDigest: ready.snapshotDigest, planDigest: ready.planDigest! };
+    requests.push(await committed());
+  }
+  expect(requests[0].outcome?.revision).not.toBe(original.revision);
+  expect(requests[1].outcome?.revision).not.toBe(requests[0].outcome?.revision);
+  expect(requests[1].intent?.expected_revision).toBe(requests[0].outcome?.revision);
+  expect(requests[1].authority.preparedFact?.sourceDependency).toMatchObject({ revision: requests[0].outcome?.revision,
+    predecessorRequestId: requests[0].request_id, predecessorIntentDigest: requests[0].digest });
+  const current = (await engine.readPageSnapshot(original.page.slug, { sourceId: 'default' }))!;
+  expect(current.page.compiled_truth).toContain('Original private fact 0');
+  expect(current.page.compiled_truth).toContain('Original private fact 1');
+  expect(current.page.frontmatter[ATOMS_SCAN_HASH_KEY]).toBe('original-scan-marker');
+  expect(current.page.frontmatter.fixture_metadata).toBe('retained');
+  expect(await readFile(path, 'utf8')).toContain('Original private fact 1');
+  const facts = await engine.executeRaw<{ confidence: number; event_type: string; row_num: number }>(
+    'SELECT confidence,event_type,row_num FROM facts WHERE source=$1 ORDER BY id', ['synthetic:multi-fact']);
+  expect(facts).toHaveLength(2); expect(facts.map(f => f.row_num)).toEqual([1, 2]);
+  expect(facts.every(f => Number(f.confidence) === .8125 && f.event_type === 'meeting')).toBe(true);
+  const before = await engine.executeRaw('SELECT * FROM minion_attachments WHERE filename=$1 ORDER BY id', [PREPARED_FACT_FILE]);
+  const nativeFirst = requests[0].authority.preparedFact!.refs; refs = nativeFirst;
+  expect(await adapter.admit(nativeFirst)).toMatchObject({ state: 'committed', request_id: nativeFirst.requestId });
+  expect(await engine.executeRaw('SELECT * FROM minion_attachments WHERE filename=$1 ORDER BY id', [PREPARED_FACT_FILE])).toEqual(before);
+  expect((await engine.readPageSnapshot(original.page.slug, { sourceId: 'default' }))!.revision).toBe(current.revision);
 });
