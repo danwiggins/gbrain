@@ -5,7 +5,7 @@ import { OperationError, type AuthInfo } from '../ops/contract.ts';
 import { sqlQueryForEngine } from '../sql-query.ts';
 import { deploymentRuntime, isDeploymentRuntime } from '../persistence/deployment-runtime.ts';
 import { dispatchToolCall } from '../../mcp/dispatch.ts';
-import { digest } from '../persistence/digest.ts';
+import { digest, requireUuid } from '../persistence/digest.ts';
 import type { ExtractionApproval } from './extraction-contract.ts';
 import { isLoadedAutopilotOwnerFiles, type AutopilotOwnerFiles } from './owner-files.ts';
 import { withPrivateExtractionRead } from './private-input-context.ts';
@@ -52,6 +52,7 @@ export function createProtectedExtractionReader(engine: BrainEngine, files: Auto
       const data = page as Record<string, unknown>;
       if (data.slug !== slug || data.source_id !== approval.sourceId || !Number.isSafeInteger(data.id)
         || typeof data.compiled_truth !== 'string' || typeof data.revision !== 'string') return deny();
+      requireUuid(data.revision);
       // Internal only: producer binds this observation to the source it locks
       // when retaining the snapshot. A source recreation during read is refused.
       return { ...data, source_incarnation: source.incarnation };
