@@ -11,7 +11,7 @@ export interface WriteAuthority {
   databaseOnlyReason?: 'subagent_sandbox' | 'disabled_by_config' | 'no_repo_configured' | 'relational_state';
   autoLinkTrusted?: boolean;
   /** Code-owned trusted maintenance, never synthesized from an ordinary operation body. */
-  retrievalMaintenance?: { version: 1; planSha256: string };
+  retrievalMaintenance?: { version: 1; planSha256: string; attemptBudgetDigest?: string; indexingContext?: string };
   /** Private server-owned extraction family, never supplied through ordinary ops. */
   preparedFact?: import('./extracted-fact-contract.ts').PreparedFactAuthority;
   restrictedNamespace?: boolean;
