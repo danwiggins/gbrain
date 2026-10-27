@@ -22,6 +22,7 @@ import { assertRecoveryStagingAbsent, cleanupRecoveryStaging, recoveryStagingFil
 import { PageRevisionConflictError } from '../page-state/types.ts';
 import { readRevisionConflictEvidence, type RevisionConflictEvidence } from './revision-evidence.ts';
 import { assertDeploymentStoredMutation } from './deployment-policy.ts';
+import { PreparedFactPermitUnavailableError } from './extracted-fact-contract.ts';
 
 export interface PreparedMutation {
   sourceExclusive?: boolean;
@@ -86,6 +87,10 @@ function transientDatabaseFailure(error: unknown): boolean {
     'ECONNRESET','ECONNREFUSED','ETIMEDOUT','CONNECTION_CLOSED','CONNECTION_ENDED'].includes(String((error as {code?:string})?.code));
 }
 export async function finishUnpublishedFailure(engine: BrainEngine, row: WriteRequest, error: unknown): Promise<WriteRequest> {
+  if (row.operation === 'extract_facts' && error instanceof PreparedFactPermitUnavailableError) {
+    await releaseUnpublishedClaim(engine, row, 'owner_unavailable');
+    return (await getWriteRequestById(engine, row.id))!;
+  }
   const failure = requestError(error);
   if (mayReprepare(row, failure) || transientDatabaseFailure(error)) {
     await releaseUnpublishedClaim(engine, row, transientDatabaseFailure(error) ? 'database_contention' : 'revision_changed_repreparing');
@@ -214,7 +219,8 @@ export async function publishMutation(engine: BrainEngine, row: WriteRequest, pr
     if (recovery) {
       // Even a rejected prepare can retain a journal record; do not leave that
       // record unaccounted or let a sibling publication bypass its recovery.
-      const failure = !transactionBodyCompleted && !mayReprepare(row, requestError(error)) && !transientDatabaseFailure(error)
+      const failure = !transactionBodyCompleted && !(error instanceof PreparedFactPermitUnavailableError)
+        && !mayReprepare(row, requestError(error)) && !transientDatabaseFailure(error)
         ? requestError(error) : undefined;
       try { await markRecovering(engine, row, failure ? 'publication_failed' : published ? 'commit_outcome_uncertain' : 'publication_not_started', failure); }
       catch { /* database outage: durable recovery record remains discoverable */ }
