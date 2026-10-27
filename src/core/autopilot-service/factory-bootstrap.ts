@@ -4,7 +4,7 @@ import type { GBrainConfig } from '../config.ts';
 import { OperationError } from '../ops/contract.ts';
 import { isDeploymentRuntime } from '../persistence/deployment-runtime.ts';
 import { createPreparedFactAdapter } from '../persistence/extracted-fact-admission.ts';
-import type { PreparedFactAdapter } from '../persistence/extracted-fact-contract.ts';
+import { PreparedFactPermitUnavailableError, type PreparedFactAdapter } from '../persistence/extracted-fact-contract.ts';
 import { registerAutopilotFactBootstrap } from './runtime-bootstrap.ts';
 import { prepareProtectedOwner, type ProtectedOwnerRuntime } from './owner-runtime.ts';
 import { createProtectedPublicationOwner } from './publication-owner.ts';
@@ -18,7 +18,7 @@ export interface FactoryAutopilotBootstrap {
   close(): void;
 }
 function unavailable(): never {
-  throw new OperationError('owner_unavailable', 'The protected autopilot runtime is unavailable.');
+  throw new PreparedFactPermitUnavailableError();
 }
 
 /** Registration itself performs no DB, filesystem, token or migration work. */
@@ -31,7 +31,13 @@ export function installFactoryAutopilotBootstrap(engine: BrainEngine): FactoryAu
     if (closed) return unavailable();
     if (!preparing) {
       preparing = (async () => {
-        const owner = await prepareProtectedOwner(engine);
+        let owner: ProtectedOwnerRuntime;
+        try { owner = await prepareProtectedOwner(engine); }
+        catch (error) {
+          if (error instanceof OperationError && ['autopilot_owner_unavailable', 'autopilot_owner_unqualified',
+            'autopilot_credential_unavailable', 'ownership_domain_unqualified'].includes(error.code)) return unavailable();
+          throw error;
+        }
         if (closed) { owner.credentials.close(); return unavailable(); }
         try {
           const facts = await createPreparedFactAdapter(engine, config, createProtectedPublicationOwner(owner));
@@ -54,7 +60,11 @@ export function installFactoryAutopilotBootstrap(engine: BrainEngine): FactoryAu
       if (closed || !state.owner.files.policy.extractionApprovals.some(a => a.clientId === clientId)) return unavailable();
       // This is outside the native publication transaction. Every guard checks
       // this actual token again under S/A/token locks, including resumed work.
-      await state.owner.credentials.prepare(clientId);
+      try { await state.owner.credentials.prepare(clientId); }
+      catch (error) {
+        if (error instanceof OperationError && error.code === 'autopilot_credential_unavailable') return unavailable();
+        throw error;
+      }
       if (closed) return unavailable();
       return state;
     },
