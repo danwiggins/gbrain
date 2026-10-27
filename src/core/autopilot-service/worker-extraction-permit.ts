@@ -104,7 +104,10 @@ export async function assertWorkerExecutionPhase(tx: BrainEngine, phase: WorkerE
     || a.requestId !== b.requestId || a.clientId !== b.clientId || a.sourceId !== b.sourceId || a.sourceIncarnation !== b.sourceIncarnation
     || a.inputDigest !== b.inputDigest || digest(a.policy) !== b.policyDigest || digest(a) !== current.authorityDigest
     || deadline(row.timeout_at) !== b.deadlineAtMs) return denied();
-  const [live] = await tx.executeRaw<{ live: boolean }>('SELECT timeout_at IS NULL OR timeout_at>clock_timestamp() AS live FROM minion_jobs WHERE id=$1', [b.jobId]);
+  const [live] = await tx.executeRaw<{ live: boolean }>(`SELECT timeout_at IS NULL OR timeout_at>clock_timestamp() AS live FROM minion_jobs
+    WHERE id=$1 AND queue=$2 AND status='active' AND lock_token=$3 AND claim_generation=$4::bigint
+    AND submission_authority->>'requestId'=$5 AND submission_authority->>'inputDigest'=$6`,
+    [b.jobId, b.queue, current.leaseToken, b.generation, b.requestId, b.inputDigest]);
   if (!live?.live) throw new OperationError('worker_deadline', 'The original native worker deadline has elapsed.');
 }
 export async function runWorkerExtractionPump(owner: BrainEngine, permit: WorkerExecutionPermit,

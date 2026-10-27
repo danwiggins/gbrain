@@ -103,6 +103,7 @@ export interface WorkerControlRow {
   id: number; name: string; queue: string; data: Record<string, unknown>;
   submission_authority: ServiceTaskAuthority; status: string; lock_token: string | null;
   parent_job_id: number | null;
+  claim_generation: string | number;
 }
 /** Validate actual retained row after the native path obtains its graph locks. */
 export async function assertWorkerQueueRow(tx: BrainEngine, scope: WorkerQueueScope, call: WorkerQueueCall,
@@ -119,7 +120,10 @@ export async function assertWorkerQueueRow(tx: BrainEngine, scope: WorkerQueueSc
   if (await lockService(tx, verified, authority.policy, authority.publications, options.readOnly === true) !== approval.sourceIncarnation) return deny('The worker source incarnation changed.');
   if (options.lockToken !== undefined) {
     if (row.status !== 'active' || row.lock_token !== options.lockToken) return deny('The worker job lease is no longer current.');
-    const [lease] = await tx.executeRaw<{ live: boolean }>('SELECT lock_until>clock_timestamp() AS live FROM minion_jobs WHERE id=$1', [row.id]);
+    const generation = String(row.claim_generation);
+    if (!/^[1-9][0-9]*$/.test(generation)) return deny('The worker job lease generation is invalid.');
+    const [lease] = await tx.executeRaw<{ live: boolean }>(`SELECT lock_until>clock_timestamp() AS live FROM minion_jobs
+      WHERE id=$1 AND status='active' AND lock_token=$2 AND claim_generation=$3::bigint`, [row.id, options.lockToken, generation]);
     if (!lease?.live) return deny('The worker job lease expired.');
   }
   if (options.completion) await assertServicePublicationReceipts(tx, verified, authority);
