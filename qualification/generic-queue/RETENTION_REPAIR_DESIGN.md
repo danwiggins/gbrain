@@ -1,6 +1,6 @@
 # Conservative generic job retention design
 
-Status: design only; no runtime repair is implemented. The test-only RED source3c6e702383bfbe58d6f740842a5b913fcd9c9b63 remains independently preserved. Its source runtime is exactlyeddea. Actual approved deletion, graph invariants and catalog behavior have not been executed on this proposal.
+Status: source implementation and tests are present but unexecuted. The test-only RED source3c6e702383bfbe58d6f740842a5b913fcd9c9b63 remains independently preserved; its runtime is exactlyeddea. No repaired-source approved deletion, graph invariants, catalog behavior or caller continuation has been qualified yet. See RETENTION_REPAIR_CHECKPOINT.md for the implemented scope and explicit pending gates.
 
 The two real consumers are src/commands/jobs.ts (numeric dry-run display; manual deletion already refused) and src/core/retention-maintenance.ts (existing automatic receipt-history capability). Keep prune's Promise<number> contract. An additive internal pruneWithReport returns the selected/deleted count and excluded reason counts; maintenance and CLI consume that report so retained work is visible. A held policy stays held, and no new operation, flag or grant enables deletion.
 
