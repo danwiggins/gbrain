@@ -84,6 +84,20 @@ export function emptyGenericPruneReport(opts: GenericPruneOptions, held = false)
     scope: { afterId, throughId: afterId, upperId, cutoff: opts.olderThan.toISOString(), batchSize: GENERIC_RETENTION_BATCH_SIZE } };
 }
 
+/** Clamp execution conservatively without changing the caller's admitted scope.
+ * Canonical UTC avoids interpreting a server DateStyle through JavaScript. */
+export async function conservativeGenericRetentionCutoff(engine: BrainEngine, requested: Date, hours: number | undefined): Promise<string> {
+  const requestedMs = requested.getTime();
+  if (!Number.isFinite(requestedMs) || typeof hours !== 'number' || !Number.isSafeInteger(hours) || hours <= 0) refuse();
+  const rows = await engine.executeRaw<{ cutoff: unknown }>(`SELECT to_char(LEAST($1::text::timestamptz,
+    statement_timestamp()-($2::double precision*interval '1 hour')) AT TIME ZONE 'UTC',
+    'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS cutoff`, [requested.toISOString(), hours]);
+  const cutoff = Array.isArray(rows) && rows.length === 1 ? rows[0]?.cutoff : undefined;
+  if (typeof cutoff !== 'string' || !Number.isFinite(Date.parse(cutoff))
+      || new Date(cutoff).toISOString() !== cutoff || Date.parse(cutoff) > requestedMs) refuse();
+  return cutoff;
+}
+
 /** No concurrent schema migration is permitted by this qualified contract.
  * One batch plus a one-row lookahead is bounded; caller owns durable continuation. */
 export async function pruneGenericBatch(engine: BrainEngine, opts: GenericPruneOptions): Promise<GenericPruneReport> {
@@ -100,9 +114,9 @@ export async function pruneGenericBatch(engine: BrainEngine, opts: GenericPruneO
   const admittedHours = !dryRun ? checkPolicy() : null;
   return engine.transaction(async tx => {
     if (admittedHours !== null) {
-      const [window] = await tx.executeRaw<{ allowed: unknown }>(
-        "SELECT $1::text::timestamptz<=statement_timestamp()-($2::double precision*interval '1 hour') AS allowed", [report.scope.cutoff, admittedHours]);
-      if (window?.allowed !== true) throw new OperationError('retention_held', 'The fixed generic job retention cutoff is outside the current operator window.');
+      // A longer current window may only move actual execution older. The
+      // persisted admission cutoff/upper ID remain unchanged in the controller.
+      report.scope.cutoff = await conservativeGenericRetentionCutoff(tx, new Date(report.scope.cutoff), admittedHours);
     }
     verifyGenericRetentionCatalog(await tx.executeRaw<Record<string, unknown>>(GENERIC_RETENTION_CATALOG_SQL));
     // Page the primary key BEFORE age/state filtering. Sparse eligible history

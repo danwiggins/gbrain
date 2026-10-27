@@ -5,7 +5,7 @@ import { assertGenericJobDomain, assertGenericJobKey, genericJobDomainSql } from
 import { originalGenericAuthority, type GenericAuthorityRow } from './generic-authority.ts';
 import { lockGenericJobGraph } from './generic-graph.ts';
 import { recheckGenericCancelSeeds, selectGenericCancelSeeds } from './generic-cancel.ts';
-import { emptyGenericPruneReport, pruneGenericBatch, type GenericPruneReport } from './generic-retention.ts';
+import { emptyGenericPruneReport, pruneGenericBatch, conservativeGenericRetentionCutoff, type GenericPruneReport } from './generic-retention.ts';
 import { assertReplaySource, captureReplaySource, lockReplayAuthority, REPLAY_SOURCE_TUPLE, type GenericReplaySource } from './generic-replay.ts';
 /**
  * MinionQueue — Postgres-native job queue inspired by BullMQ.
@@ -1329,13 +1329,7 @@ export class MinionQueue {
       assertAutomaticRetention('receipt-history');
     }
     if (decision.status === 'approved-window') {
-      const [window] = await this.engine.executeRaw<{ cutoff: unknown }>(
-        "SELECT LEAST($1::text::timestamptz,statement_timestamp()-($2::double precision*interval '1 hour'))::text AS cutoff",
-        [olderThan.toISOString(), decision.hours]);
-      if (typeof window?.cutoff !== 'string' || !Number.isFinite(Date.parse(window.cutoff))) {
-        throw new OperationError('permission_denied', 'Generic retention cutoff is unavailable.');
-      }
-      olderThan = new Date(window.cutoff);
+      olderThan = new Date(await conservativeGenericRetentionCutoff(this.engine, olderThan, decision.hours));
     }
     const report = await pruneGenericBatch(this.engine, { ...opts, status: statuses, olderThan });
     // Legacy numeric dry-run preview remains available under hold, but the
