@@ -3,10 +3,11 @@ import type { BrainEngine } from '../engine.ts';
 import { OperationError } from '../ops/contract.ts';
 import { digest } from '../persistence/digest.ts';
 import { readOriginalExtractionPlan, readVerifiedPreparedFactRequest } from '../persistence/extracted-fact-admission.ts';
-import type { PreparedFactRefs } from '../persistence/extracted-fact-contract.ts';
+import { requirePreparedFactPublication, withPreparedFactReceiptVisibility, type PreparedFactRefs } from '../persistence/extracted-fact-contract.ts';
+import { authorizeStoredRequest } from '../persistence/authority.ts';
 import { ExtractionIntegrityError } from './extraction-plan.ts';
 import type { ProtectedOwnerRuntime } from './owner-runtime.ts';
-import { verifyProtectedExtractionParent } from './publication-owner.ts';
+import { createProtectedPublicationOwner, verifyProtectedExtractionParent } from './publication-owner.ts';
 import { appendExactRecoveryAcknowledgments } from './extraction-realtime-origin.ts';
 
 export interface ExtractionCompletionRef {
@@ -24,6 +25,7 @@ export async function completeProtectedExtraction(engine: BrainEngine, runtime: 
   supplied: ExtractionCompletionRef): Promise<ExtractionCompletion> {
   if (!supplied || Object.keys(supplied).sort().join(',') !== 'parentJobId,planDigest,snapshotDigest') return corrupt();
   const refs = Object.freeze({ ...supplied });
+  const factOwner = createProtectedPublicationOwner(runtime);
   return engine.transaction(async tx => {
     await tx.executeRaw("SELECT set_config('synchronous_commit','on',true),set_config('lock_timeout','1s',true),set_config('statement_timeout','5s',true)");
     const observed = await verifyProtectedExtractionParent(runtime, tx, refs, 'complete');
@@ -58,6 +60,9 @@ export async function completeProtectedExtraction(engine: BrainEngine, runtime: 
       const native = await readVerifiedPreparedFactRequest(tx, childRefs, runtime.files.policy.brainId);
       if (!native) continue;
       const { row, intent } = native;
+      const permit = requirePreparedFactPublication(await factOwner.guard(tx, childRefs, 'status',
+        { intentDigest: digest(intent), intent }));
+      await withPreparedFactReceiptVisibility(tx, row, intent, permit, () => authorizeStoredRequest(tx, row, true));
       if (row.state === 'failed' || row.state === 'conflict' || row.state === 'cancelled') { failed = true; continue; }
       if (row.state !== 'committed') continue;
       if (!row.outcome || row.outcome.prepared_intent_digest !== digest(intent)
