@@ -197,6 +197,20 @@ export class MinionQueue {
   private controlPredicate(offset: number, alias: '' | 'j' | 'c' | 'p' | 'm' = '') {
     return this.workerScope ? workerQueuePredicate(this.workerScope, offset, alias) : { sql: 'TRUE', params: [] as unknown[] };
   }
+  private validateControlTarget(id: number, token?: string): void {
+    if (!this.workerScope) return;
+    if (!Number.isSafeInteger(id) || id <= 0 || token !== undefined && (typeof token !== 'string' || !token || token.length > 255)) {
+      throw new OperationError('invalid_params', 'Invalid protected worker job or lease identity.');
+    }
+    if (token !== undefined) normalizeServiceControlJson(token);
+  }
+  private validateControlDuration(token: string, duration: number): void {
+    if (!this.workerScope) return;
+    if (typeof token !== 'string' || !token || token.length > 255 || !Number.isSafeInteger(duration) || duration < 1000 || duration > 3600000) {
+      throw new OperationError('invalid_params', 'Invalid protected native worker lease.');
+    }
+    normalizeServiceControlJson(token);
+  }
   private async controlEntry(tx: BrainEngine, call?: WorkerQueueCall): Promise<void> {
     if (this.workerScope) {
       if (!call) throw new OperationError('permission_denied', 'Missing native worker transaction authority.');
@@ -207,6 +221,7 @@ export class MinionQueue {
   /** Only native methods without their own transaction use this single wrapper. */
   private async controlSingle<T>(id: number, lockToken: string | undefined, run: (tx: BrainEngine) => Promise<T>): Promise<T> {
     if (!this.workerScope) return run(this.engine);
+    this.validateControlTarget(id, lockToken);
     const call = await this.controlCall();
     return this.engine.transactionDirect(async tx => {
       await this.controlEntry(tx, call);
@@ -218,6 +233,7 @@ export class MinionQueue {
   private async controlTarget(tx: BrainEngine, call: WorkerQueueCall | undefined, id: number,
     lockToken?: string, completion = false): Promise<void> {
     if (!this.workerScope) return;
+    this.validateControlTarget(id, lockToken);
     if (!call) throw new OperationError('permission_denied', 'Missing native worker call.');
     const scope = this.controlPredicate(1);
     const [peek] = await tx.executeRaw<{ parent_job_id: number | null }>(
@@ -1550,9 +1566,11 @@ export class MinionQueue {
    */
   async claim(lockToken: string, lockDurationMs: number, queue: string, registeredNames: string[]): Promise<MinionJob | null> {
     if (registeredNames.length === 0) return null;
+    this.validateControlDuration(lockToken, lockDurationMs);
     const call = await this.controlCall();
     if (!this.workerScope) await assertNoUnreviewedJobs(this.engine);
     const scope = this.controlPredicate(6);
+    const clock = this.workerScope ? 'clock_timestamp()' : 'now()';
     const run = async (engine: BrainEngine) => {
     await this.controlEntry(engine, call);
 
@@ -1576,17 +1594,17 @@ export class MinionQueue {
         status = 'active',
         claim_generation = claim_generation + 1,
         lock_token = $1,
-        lock_until = now() + ((CASE WHEN COALESCE(lock_duration_ms, ($6::jsonb ->> name)::int) IS NULL THEN $2
+        lock_until = ${clock} + ((CASE WHEN COALESCE(lock_duration_ms, ($6::jsonb ->> name)::int) IS NULL THEN $2
                                     ELSE LEAST(GREATEST(COALESCE(lock_duration_ms, ($6::jsonb ->> name)::int), 5000), 3600000) END)::double precision * interval '1 millisecond'),
         lock_duration_ms = CASE WHEN COALESCE(lock_duration_ms, ($6::jsonb ->> name)::int) IS NULL THEN NULL
                                 ELSE LEAST(GREATEST(COALESCE(lock_duration_ms, ($6::jsonb ->> name)::int), 5000), 3600000) END,
         timeout_ms = COALESCE(timeout_ms, ($5::jsonb ->> name)::int),
         timeout_at = CASE WHEN COALESCE(timeout_ms, ($5::jsonb ->> name)::int) IS NOT NULL
-                          THEN now() + (COALESCE(timeout_ms, ($5::jsonb ->> name)::int)::double precision * interval '1 millisecond')
+                          THEN ${clock} + (COALESCE(timeout_ms, ($5::jsonb ->> name)::int)::double precision * interval '1 millisecond')
                           ELSE NULL END,
         attempts_started = attempts_started + 1,
-        started_at = COALESCE(started_at, now()),
-        updated_at = now()
+        started_at = COALESCE(started_at, ${clock}),
+        updated_at = ${clock}
        WHERE id = (
          SELECT id FROM minion_jobs
          WHERE queue = $3 AND status = 'waiting' AND submission_authority IS NOT NULL AND name = ANY($4)
@@ -2146,12 +2164,14 @@ export class MinionQueue {
     opts?: { signal?: AbortSignal },
   ): Promise<boolean> {
     if (opts?.signal?.aborted) throw new DOMException('aborted', 'AbortError');
+    this.validateControlDuration(lockToken, lockDurationMs);
+    const clock = this.workerScope ? 'clock_timestamp()' : 'now()';
     return this.controlSingle(id, lockToken, async tx => {
     // Direct (session-mode) pool — see claim(). The heartbeat that keeps a job
     // alive for minutes cannot run on the transaction pooler without periodic
     // CONNECTION_ENDED drops that look like lock-expiry and orphan the job.
     const rows = await tx.executeRawDirect<Record<string, unknown>>(
-      `UPDATE minion_jobs SET lock_until = now() + ($1::double precision * interval '1 millisecond'), updated_at = now()
+      `UPDATE minion_jobs SET lock_until = ${clock} + ($1::double precision * interval '1 millisecond'), updated_at = ${clock}
        WHERE id = $2 AND lock_token = $3 AND status = 'active'
        RETURNING id`,
       [lockDurationMs, id, lockToken],
@@ -2466,6 +2486,7 @@ export class MinionQueue {
   async readClaimedWorkerJob(id: number, lockToken: string): Promise<MinionJob | null> {
     const scope = this.workerScope;
     if (!scope) throw new OperationError('permission_denied', 'A protected worker scope is required.');
+    this.validateControlTarget(id, lockToken);
     const call = await this.controlCall();
     if (!call) throw new OperationError('permission_denied', 'A protected worker call is required.');
     const where = this.controlPredicate(2);
@@ -2494,6 +2515,7 @@ export class MinionQueue {
   async isWorkerJobActive(id: number, lockToken: string): Promise<boolean> {
     const scope = this.workerScope;
     if (!scope) throw new OperationError('permission_denied', 'A protected worker scope is required.');
+    this.validateControlTarget(id, lockToken);
     const call = await this.controlCall();
     if (!call) throw new OperationError('permission_denied', 'A protected worker call is required.');
     const where = this.controlPredicate(2);
