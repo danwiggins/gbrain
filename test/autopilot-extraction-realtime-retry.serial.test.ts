@@ -180,7 +180,7 @@ test.each(['parent', 'snapshot', 'link', 'index'] as const)('failure at replacem
   expect(await service.replaceFailed(bearer, wire)).toMatchObject({ requestId: wire.newRequestId, state: 'waiting' }); expect(calls).toBe(1);
 });
 
-test('competing new UUIDs cannot fork one tip; same exact wire replays and different predecessor conflicts', async () => {
+test('interleaved PGLite preflights with distinct UUIDs cannot fork one tip; same exact wire replays and different predecessor conflicts', async () => {
   const { service, started } = await failOne();
   const wires = [0, 1].map(() => ({ previousRequestId: requestId, newRequestId: randomUUID() }));
   const attempts = await Promise.allSettled(wires.map(wire => service.replaceFailed(bearer, wire)));
@@ -198,7 +198,7 @@ test('competing new UUIDs cannot fork one tip; same exact wire replays and diffe
   expect(JSON.parse((await bytes(started.id, REPLACEMENT_FILE)).toString()).nextJobId).toBe(winner.value.id);
 });
 
-test('concurrent exact two-UUID wire returns one original replacement, never a UUID-only alternate body', async () => {
+test('interleaved PGLite preflights with one exact two-UUID wire return one original replacement, never a UUID-only alternate body', async () => {
   const { service, started } = await failOne(); const wire = { previousRequestId: requestId, newRequestId: randomUUID() };
   const [first, second] = await Promise.all([service.replaceFailed(bearer, wire), service.replaceFailed(bearer, wire)]);
   expect(first).toEqual(second); expect(first.state).toBe('waiting'); expect(calls).toBe(1);
@@ -335,6 +335,45 @@ for (const phase of ['before', 'during'] as const) test.each(['missing', 'tamper
   expect(await bytes(first.started.id, SNAPSHOT_FILE)).toEqual(oldBody); expect(await bytes(first.started.id, PLAN_FILE)).toEqual(oldPlan);
 });
 
+for (const phase of ['before', 'during'] as const) test.each(['missing', 'tampered'] as const)(`own ancestor link %s damage ${phase} attempt-three provider never grants custody`, async mode => {
+  const first = await failOne();
+  const secondWire = { previousRequestId: requestId, newRequestId: randomUUID() };
+  const failedService = make();
+  const second = await failedService.replaceFailed(bearer, secondWire);
+  await failedService.discover(bearer, (await failedService.claim(bearer))!.lease!);
+  expect(calls).toBe(2);
+  const originalSnapshots = [await bytes(first.started.id, SNAPSHOT_FILE), await bytes(second.id, SNAPSHOT_FILE)];
+  const originalPlans = [await bytes(first.started.id, PLAN_FILE), await bytes(second.id, PLAN_FILE)];
+  let ownCalls = 0;
+  const damage = async () => {
+    if (mode === 'missing') await engine.executeRaw('DELETE FROM minion_attachments WHERE job_id=$1 AND filename=$2', [first.started.id, REPLACEMENT_FILE]);
+    else {
+      const content = Buffer.concat([await bytes(first.started.id, REPLACEMENT_FILE), Buffer.from('tampered')]);
+      await engine.executeRaw('UPDATE minion_attachments SET content=$3,size_bytes=$4 WHERE job_id=$1 AND filename=$2', [first.started.id, REPLACEMENT_FILE, content, content.length]);
+    }
+  };
+  const service = make(async () => {
+    calls++; ownCalls++;
+    if (phase === 'during') await damage();
+    return { ok: true, completion: 'provider', facts: [] };
+  });
+  const third = await service.replaceFailed(bearer, { previousRequestId: second.requestId, newRequestId: randomUUID() });
+  const lease = (await service.claim(bearer))!.lease!;
+  if (phase === 'before') await damage();
+  await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'extraction_integrity' });
+  expect(ownCalls).toBe(phase === 'before' ? 0 : 1);
+  expect(calls).toBe(phase === 'before' ? 2 : 3);
+  expect(await service.status(bearer, third.requestId)).toMatchObject({ state: 'failed', disposition: 'integrity-failure' });
+  expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=ANY($2::text[])', [third.id, [PLAN_FILE, QUARANTINE_FILE]])).toHaveLength(0);
+  for (const [index, id] of [first.started.id, second.id].entries()) {
+    expect(await bytes(id, SNAPSHOT_FILE)).toEqual(originalSnapshots[index]);
+    expect(await bytes(id, PLAN_FILE)).toEqual(originalPlans[index]);
+  }
+  expect(await engine.executeRaw("SELECT id FROM persistence_requests WHERE principal_kind='oauth_client' AND principal_id=$1", [approval.clientId])).toHaveLength(0);
+  expect(await engine.executeRaw('SELECT id FROM facts')).toHaveLength(0);
+  expect(await engine.executeRaw("SELECT id FROM ingest_log WHERE source_ref=$1 AND source_type='facts:absorb-recovered'", [slug])).toHaveLength(0);
+});
+
 test('tampered own replacement method after paid provider is own integrity, never foreign custody', async () => {
   const first = await failOne(); let nextId = 0;
   const service = make(async snap => {
@@ -382,7 +421,7 @@ test('external edit after capture read conflicts without new rows, and edit afte
   expect(await bytes(next.id, SNAPSHOT_FILE)).toEqual(original);
 });
 
-test('five large retained bodies do not become a cumulative poll read; only current body and bounded links load', async () => {
+test('five large retained bodies do not become a cumulative poll snapshot read; only current snapshot bytes are measured', async () => {
   await edit('A sufficiently long synthetic narrative remains small while its genuine native title exercises retained body storage.', 'T'.repeat(4000000));
   const service = make(); let current = await failOne(service); let currentRequest = requestId; const ids = [current.started.id];
   for (let attempt = 2; attempt <= 5; attempt++) {

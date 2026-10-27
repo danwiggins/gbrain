@@ -142,6 +142,47 @@ const LINK_FIELDS = ['version', 'protocol', 'sourceId', 'sourceIncarnation', 'de
   'previousSnapshotDigest', 'previousOriginDigest', 'previousPlanDigest', 'nextJobId', 'nextRequestId',
   'nextSnapshotDigest', 'nextOriginDigest', 'attempt', 'previousLinkDigest', 'inputDigest', 'input', 'failureReason'];
 interface OwnReplacementLink { previousJobId: number; linkDigest: string; link: ExtractionReplacementLink; }
+/** External index refs must connect to the already validated own hash anchor.
+ * Only exact artifacts selected by that anchor qualify as own ancestry. */
+async function ownAncestorLinks(tx: BrainEngine, d: EventOwner, indexId: number, own?: OwnReplacementLink) {
+  const links = new Map<string, ExtractionReplacementLink>();
+  if (!own) return links;
+  const anchor = own.link;
+  if (d.clientId !== anchor.clientId || d.rootJobId !== anchor.rootJobId || d.rootRequestId !== anchor.rootRequestId
+    || d.sourceId !== anchor.sourceId || d.sourceIncarnation !== anchor.sourceIncarnation
+    || d.eventId !== anchor.eventId || d.eventRecordDigest !== anchor.eventRecordDigest
+    || indexId !== anchor.indexId || d.indexKey !== anchor.indexKey || d.deploymentEpoch !== anchor.deploymentEpoch
+    || d.attempt < anchor.attempt) return bad();
+  const ownRef = shape(d.links[anchor.attempt - 2], ['previousJobId', 'linkDigest']);
+  if (ownRef.previousJobId !== own.previousJobId || ownRef.linkDigest !== own.linkDigest) return bad();
+  links.set(own.linkDigest, anchor);
+  let next = anchor;
+  for (let index = anchor.attempt - 3; index >= 0; index--) {
+    const ref = shape(d.links[index], ['previousJobId', 'linkDigest']);
+    // A rewritten ref is external index drift, not a custody permit based on
+    // an alleged missing own artifact. Never reinterpret arbitrary controls.
+    if (!positive(ref.previousJobId) || !hash(ref.linkDigest) || ref.linkDigest !== next.previousLinkDigest
+      || index === 0 && ref.previousJobId !== d.rootJobId) return bad();
+    let link: ExtractionReplacementLink;
+    try {
+      link = await readExtractionArtifact<ExtractionReplacementLink>(tx, ref.previousJobId,
+        REPLACEMENT_FILE, ref.linkDigest, MAX_METADATA_BYTES);
+      shape(link, LINK_FIELDS);
+      if (link.previousJobId !== ref.previousJobId || link.nextJobId !== next.previousJobId
+        || link.nextRequestId !== next.previousRequestId || link.nextSnapshotDigest !== next.previousSnapshotDigest
+        || link.nextOriginDigest !== next.previousOriginDigest || link.attempt !== next.attempt - 1
+        || link.clientId !== anchor.clientId || link.rootJobId !== anchor.rootJobId || link.rootRequestId !== anchor.rootRequestId
+        || link.sourceId !== anchor.sourceId || link.sourceIncarnation !== anchor.sourceIncarnation
+        || link.eventId !== anchor.eventId || link.eventRecordDigest !== anchor.eventRecordDigest) return bad();
+    } catch (error) {
+      if (error instanceof ExtractionIntegrityError) throw new OwnBindingIntegrityError();
+      throw error;
+    }
+    links.set(ref.linkDigest, link);
+    next = link;
+  }
+  return links;
+}
 /** The direct predecessor link proves THIS job's own authority. Read it before
  * the external-control catch; damage never authorizes paid-output custody. */
 async function ownReplacementLink(tx: BrainEngine, snapshot: ExtractionSnapshot & { version: 2 },
@@ -181,6 +222,7 @@ async function ownReplacementLink(tx: BrainEngine, snapshot: ExtractionSnapshot 
 async function ownerPoints(tx: BrainEngine, d: EventOwner, indexId: number, ownLink?: OwnReplacementLink): Promise<OwnerPoint[]> {
   if (!attempt(d.attempt) || !Array.isArray(d.links) || d.links.length !== d.attempt - 1
     || !positive(d.rootJobId) || !uuid(d.rootRequestId) || !hash(d.rootSnapshotDigest) || !hash(d.rootOriginDigest)) return bad();
+  const ownLinks = await ownAncestorLinks(tx, d, indexId, ownLink);
   const points: OwnerPoint[] = [{ jobId: d.rootJobId, requestId: d.rootRequestId, snapshotDigest: d.rootSnapshotDigest,
     originDigest: d.rootOriginDigest, attempt: 1 }];
   const ids = new Set([d.rootJobId]); const requests = new Set([d.rootRequestId]); let previousLinkDigest: string | null = null;
@@ -188,15 +230,18 @@ async function ownerPoints(tx: BrainEngine, d: EventOwner, indexId: number, ownL
     const ref = shape(raw, ['previousJobId', 'linkDigest']) as unknown as ExtractionReplacementRef;
     const prior = points.at(-1)!;
     if (ref.previousJobId !== prior.jobId || !hash(ref.linkDigest)) return bad();
-    // Reuse the exact already-validated own link, so a second read cannot
-    // reclassify direct own damage as external control inside this catch.
-    const link = ownLink?.previousJobId === prior.jobId && ownLink.linkDigest === ref.linkDigest ? ownLink.link
-      : await readExtractionArtifact<ExtractionReplacementLink>(tx, prior.jobId, REPLACEMENT_FILE, ref.linkDigest, MAX_METADATA_BYTES);
+    // Reuse every anchored own artifact; no second read may reclassify it.
+    const link = ownLinks.get(ref.linkDigest)
+      ?? await readExtractionArtifact<ExtractionReplacementLink>(tx, prior.jobId, REPLACEMENT_FILE, ref.linkDigest, MAX_METADATA_BYTES);
+    const invalidLink = (): never => {
+      if (ownLinks.has(ref.linkDigest)) throw new OwnBindingIntegrityError();
+      return bad();
+    };
     shape(link, LINK_FIELDS);
     let wire: ReturnType<typeof originalReplacementInput>;
     try { wire = originalReplacementInput(link.input); }
     catch (error) {
-      if (error instanceof OperationError && error.code === 'invalid_params') return bad();
+      if (error instanceof OperationError && error.code === 'invalid_params') return invalidLink();
       throw error;
     }
     if (link.version !== 1 || link.protocol !== EXTRACTION_OWNER_PROTOCOL || link.sourceId !== d.sourceId
@@ -211,7 +256,7 @@ async function ownerPoints(tx: BrainEngine, d: EventOwner, indexId: number, ownL
       || !hash(link.nextSnapshotDigest) || !hash(link.nextOriginDigest) || !attempt(link.attempt)
       || link.attempt !== prior.attempt + 1 || link.previousLinkDigest !== previousLinkDigest
       || link.inputDigest !== digest(wire) || wire.previousRequestId !== prior.requestId || wire.newRequestId !== link.nextRequestId
-      || typeof link.failureReason !== 'string' || !Object.hasOwn(retryReasons, link.failureReason)) return bad();
+      || typeof link.failureReason !== 'string' || !Object.hasOwn(retryReasons, link.failureReason)) return invalidLink();
     prior.nextRequestId = link.nextRequestId;
     points.push({ jobId: link.nextJobId, requestId: link.nextRequestId, snapshotDigest: link.nextSnapshotDigest,
       originDigest: link.nextOriginDigest, attempt: link.attempt, replacement: { version: 1, method: 'replace-failed-v1',

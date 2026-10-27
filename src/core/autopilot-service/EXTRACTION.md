@@ -454,14 +454,28 @@ newer page, replaces an accepted snapshot, or pays the provider again. Historica
 `start`/status can report genuine original state and a next-request pointer, but
 only the current indexed tip can claim/renew/discover; old leases are not revived.
 
-The direct predecessor link proves the current job's own replacement authority.
-It is validated outside external-control custody conversion, before or after
-provider work. Missing or damaged own-link bytes cause own integrity refusal and
-never authorize a quarantine capsule. Other shared control proof retains its
-existing narrow classification. New realtime-v2 original or replacement parent UUIDs already
+The direct predecessor link and the earlier exact artifacts bound by its hash
+chain prove the current job's own replacement authority. The direct link is
+validated outside external-control custody conversion; at most three earlier
+artifacts are then selected backwards from that verified hash anchor after
+qualifying external controls. Missing or damaged anchored bytes cause own
+integrity refusal before or after provider work and never authorize a quarantine
+capsule. A discontinuous external index ref, presence or domain proof retains
+its separate narrow classification. Historical prompt bodies are never loaded
+by this proof. New realtime-v2 original or replacement parent UUIDs already
 present in this client's native journal are refused under the existing client
 guard before any private insertion or provider call; they cannot be adopted as
 extraction completion evidence.
+This is intentional UUID-collision hardening of the default-off candidate API,
+not a change to an already-deployed recovery API. Native admission's client
+FOR SHARE lock (`persistence/journal.ts` calling `authorizeWrite(...,true)`,
+`persistence/authority.ts`) conflicts with the existing replacement client
+FOR UPDATE guard. PGLite tests exercise interleaved preflights and serialized
+transactions; actual PostgreSQL/pooler waiter behavior remains unqualified.
+Large-body test byte accounting measures snapshots, not link bytes. Several
+ineligible status fixtures deliberately exercise the same non-failed-status arm.
+Replacement preflight observes a damaged predecessor without mutating it; an
+executing replacement's own integrity fault is latched through `checked`.
 Status creates no replacement, link, preparation or send. A transaction refused
 before acceptance has made no provider/canonical send; retrying its identical
 wire can still reach the first successful guarded capture. This is distinct from
