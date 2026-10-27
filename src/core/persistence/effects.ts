@@ -26,7 +26,7 @@ import type { EffectRecovery, PersistenceEffect } from './effect-model.ts';
 import { recoveryStagingFile } from './staging.ts';
 import { selectEffectRecoveries } from './effect-recovery-scan.ts';
 import { isValidSourceId } from '../source-id.ts';
-import { reserveMaintenanceAttempt, guardMaintenanceInstallation, type MaintenanceAttempt } from './retrieval-budget.ts';
+import { reserveMaintenanceAttempt, guardMaintenanceInstallation, completeInstalledMaintenance, type MaintenanceAttempt } from './retrieval-budget.ts';
 import { nativeMaintenanceEmbedding } from './retrieval-provider.ts';
 import { BudgetExhausted } from '../budget/budget-tracker.ts';
 
@@ -136,8 +136,9 @@ async function embedPage(engine: BrainEngine, config: GBrainConfig, effect: Pers
   const signature = provider?.signature ?? currentEmbeddingSignature();
   if (!signature) throw new OperationError('embedding_unconfigured', 'Embedding remains queued until a provider is configured.');
   const chunks = prepared.chunks;
+  if (effect.data.maintenance && await completeInstalledMaintenance(engine, effect, prepared, provider!, opts.hostId)) return;
   const [stamp] = await engine.executeRaw<{ embedding_signature: string | null }>('SELECT embedding_signature FROM pages WHERE id=$1', [snapshot.page.id]);
-  if (chunks.length && !(stamp?.embedding_signature === signature && chunks.every(chunk => chunk.embedding))) {
+  if (chunks.length && (effect.data.maintenance || !(stamp?.embedding_signature === signature && chunks.every(chunk => chunk.embedding)))) {
     const deadline = AbortSignal.timeout(25_000);
     const signal = opts.signal ? AbortSignal.any([deadline, opts.signal]) : deadline;
     // Providers are never invoked while a native lock or DB transaction is held.
@@ -155,8 +156,13 @@ async function embedPage(engine: BrainEngine, config: GBrainConfig, effect: Pers
       const installed = await installPageEmbeddings(tx, prepared, chunks.map((chunk, i) => ({ chunk_index: chunk.chunk_index,
         chunk_text: chunk.chunk_text, chunk_source: chunk.chunk_source, embedding: vectors[i], model: provider?.model })), signature);
       if (installed) await restampIfDemotedToTitleTier(tx, prepared.snapshot.page, snapshot.page.slug, effect.source_id);
+      // Maintenance vector installation and its actual effect completion are
+      // one native commit. The enrollment receipt remains a separate fact.
+      if (installed && reservation) await completeEffect(tx, effect, { embedding: 'installed', page_id: snapshot.page.id,
+        revision: snapshot.revision, model: provider!.model, signature, chunk_count: chunks.length });
       return installed;
     });
+    if (installed && reservation) return;
     if (!installed) {
       if (effect.data.source_scan) throw new OperationError('revision_conflict', 'The page changed while embedding.');
       await completeEffect(engine, effect, { embedding: 'superseded', reason: 'revision_changed' }); return;

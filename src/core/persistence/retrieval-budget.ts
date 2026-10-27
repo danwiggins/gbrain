@@ -7,6 +7,8 @@ import { getWriteRequestById } from './journal.ts';
 import { authorizeStoredRequest } from './authority.ts';
 import { guardEffectSource } from './effect-recovery.ts';
 import type { PersistenceEffect } from './effect-model.ts';
+import { completeEffect } from './effect-journal.ts';
+import { quoteIdentifier } from '../search/embedding-column.ts';
 
 export interface MaintenanceAttemptBudget {
   version: 1;
@@ -88,6 +90,49 @@ async function guardedEffect(tx: BrainEngine, effect: PersistenceEffect, hostId:
   return { current, maintenance };
 }
 
+/** Called after the native effect guard, under P. A sealed old projection
+ * remains readable while a forced rebuild is queued, so sealing alone does
+ * not establish that this maintenance request's rebuild has completed. */
+async function readyProjection(tx: BrainEngine, effect: PersistenceEffect, expected: {
+  page_id: number; revision: string; source_incarnation: string; indexing_context: string; chunk_set_sha256?: string;
+}): Promise<ProjectionSnapshot> {
+  const fresh = await readProjectionSnapshot(tx, effect.data.slug!, effect.source_id);
+  if (!fresh || fresh.snapshot.page.id !== expected.page_id || fresh.snapshot.revision !== expected.revision
+    || fresh.snapshot.sourceIncarnation !== expected.source_incarnation || fresh.indexingContext !== expected.indexing_context
+    || expected.chunk_set_sha256 !== undefined && chunkSet(fresh) !== expected.chunk_set_sha256) {
+    throw new OperationError('revision_conflict', 'The original maintenance projection changed.');
+  }
+  const pending = await tx.executeRaw('SELECT 1 FROM page_projection_jobs WHERE source_incarnation=$1::uuid AND slug=$2 LIMIT 1',
+    [effect.source_incarnation, fresh.snapshot.page.slug]);
+  if (pending.length) throw new OperationError('projection_pending', 'The admitted maintenance rebuild must complete before embedding.');
+  return fresh;
+}
+
+/** No vector-only inference or old signature grandfathering. This is an actual
+ * current native column/hash/model proof, with no pending rebuild, before a
+ * claimed maintenance effect can finish without another provider invocation. */
+export async function completeInstalledMaintenance(engine: BrainEngine, effect: PersistenceEffect, prepared: ProjectionSnapshot,
+  profile: { signature: string; model: string }, hostId: string): Promise<boolean> {
+  return engine.transaction(async tx => {
+    await tx.executeRaw("SELECT set_config('synchronous_commit','on',true),set_config('lock_timeout','1s',true),set_config('statement_timeout','5s',true)");
+    await guardedEffect(tx, effect, hostId);
+    const fresh = await readyProjection(tx, effect, { page_id: prepared.snapshot.page.id, revision: prepared.snapshot.revision,
+      source_incarnation: prepared.snapshot.sourceIncarnation, indexing_context: prepared.indexingContext, chunk_set_sha256: chunkSet(prepared) });
+    const column = fresh.embeddingColumn;
+    if (!column || column.dimensions !== fresh.embeddingDimensions) return corrupt();
+    const [proof] = await tx.executeRaw<{ count: number; complete: boolean | null }>(`SELECT count(*)::int AS count,
+      bool_and(c.${quoteIdentifier(column.name)} IS NOT NULL AND vector_dims(c.${quoteIdentifier(column.name)})=$3
+        AND c.model=$2 AND c.embedded_text_hash=md5(c.chunk_text) AND c.embedded_at IS NOT NULL) AS complete
+      FROM content_chunks c WHERE c.page_id=$1`, [fresh.snapshot.page.id, profile.model, column.dimensions]);
+    const [page] = await tx.executeRaw<{ matches: boolean | null }>('SELECT embedding_signature=$2 AS matches FROM pages WHERE id=$1',
+      [fresh.snapshot.page.id, profile.signature]);
+    if (!proof || proof.count !== fresh.chunks.length || fresh.chunks.length > 0 && (!proof.complete || page?.matches !== true)) return false;
+    await completeEffect(tx, effect, { embedding: 'already_current', page_id: fresh.snapshot.page.id,
+      revision: fresh.snapshot.revision, model: profile.model, signature: profile.signature, chunk_count: fresh.chunks.length });
+    return true;
+  });
+}
+
 /** Durable reservation precedes the callback. An ambiguous reservation is never
  * refunded/reused, including when the process died before dispatching anything.
  * One reservation is a page invocation, not a claimed count of HTTP requests. */
@@ -107,11 +152,9 @@ export async function reserveMaintenanceAttempt(engine: BrainEngine, effect: Per
       || maintenance.attempts.reduce((sum, a) => sum + a.input_bytes, 0) + bytes > maintenance.limits.max_input_bytes) {
       throw new OperationError('maintenance_budget_exhausted', 'The original finite maintenance attempt budget is exhausted.');
     }
-    const fresh = await readProjectionSnapshot(tx, prepared.snapshot.page.slug, effect.source_id);
-    if (!fresh || fresh.snapshot.page.id !== prepared.snapshot.page.id || fresh.snapshot.revision !== prepared.snapshot.revision
-      || fresh.snapshot.revision !== current.revision || fresh.snapshot.page.id !== current.data.page_id
-      || fresh.snapshot.sourceIncarnation !== effect.source_incarnation || fresh.indexingContext !== maintenance.indexing_context
-      || chunkSet(fresh) !== chunkSet(prepared)) throw new OperationError('revision_conflict', 'The original maintenance projection changed before provider reservation.');
+    const fresh = await readyProjection(tx, effect, { page_id: current.data.page_id!, revision: current.revision!,
+      source_incarnation: effect.source_incarnation, indexing_context: maintenance.indexing_context, chunk_set_sha256: chunkSet(prepared) });
+    if (fresh.snapshot.page.id !== prepared.snapshot.page.id || fresh.snapshot.revision !== prepared.snapshot.revision) return corrupt();
     const [clock] = await tx.executeRaw<{ now: string }>("SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS now");
     if (!clock || typeof clock.now !== 'string') return corrupt();
     const attempt: MaintenanceAttempt = { execution_token: requireUuid(current.execution_token!), page_id: fresh.snapshot.page.id,
@@ -130,4 +173,6 @@ export async function guardMaintenanceInstallation(tx: BrainEngine, effect: Pers
   if (attempt.execution_token !== effect.execution_token || !maintenance.attempts.some(a => digest(a) === digest(attempt))) {
     throw new OperationError('write_claim_lost', 'The original paid maintenance reservation no longer owns installation.');
   }
+  await readyProjection(tx, effect, { page_id: attempt.page_id, revision: attempt.revision,
+    source_incarnation: attempt.source_incarnation, indexing_context: attempt.indexing_context, chunk_set_sha256: attempt.chunk_set_sha256 });
 }

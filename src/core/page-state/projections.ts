@@ -27,6 +27,8 @@ export interface ProjectionSnapshot {
   embeddingModel: string | null;
   /** Actual resolved write-column dimension, not an inferred provider default. */
   embeddingDimensions?: number;
+  /** Same checked descriptor included in indexingContext. */
+  embeddingColumn?: Readonly<ResolvedColumn>;
   maxChunkTokens: number;
   maxChunkTokensOverride?: number;
 }
@@ -71,7 +73,7 @@ export async function readProjectionSnapshot(engine: BrainEngine, slug: string, 
     if (!snapshot || (!opts.allowUnsealed && snapshot.page.text_projection_revision !== snapshot.revision)) return null;
     const context = await indexingContext(tx, snapshot, opts.maxChunkTokens);
     return { snapshot, chunks: await tx.getChunks(slug, { sourceId, includeUnsealed: true }), indexingContext: context.key,
-      embeddingModel: context.model, embeddingDimensions: context.column.dimensions, maxChunkTokens: context.maxChunkTokens, maxChunkTokensOverride: opts.maxChunkTokens };
+      embeddingModel: context.model, embeddingDimensions: context.column.dimensions, embeddingColumn: context.column, maxChunkTokens: context.maxChunkTokens, maxChunkTokensOverride: opts.maxChunkTokens };
   });
 }
 
