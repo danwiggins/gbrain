@@ -25,6 +25,7 @@ import { dispatchFactsBackstopEffect } from './effect-facts.ts';
 import type { EffectRecovery, PersistenceEffect } from './effect-model.ts';
 import { recoveryStagingFile } from './staging.ts';
 import { selectEffectRecoveries } from './effect-recovery-scan.ts';
+import { reserveMaintenanceAttempt, guardMaintenanceInstallation, type MaintenanceAttempt } from './retrieval-budget.ts';
 
 export interface EffectWorkerOptions {
   hostId: string;
@@ -117,7 +118,14 @@ async function embedPage(engine: BrainEngine, config: GBrainConfig, effect: Pers
   }
   // Enrollment is safe to qualify before real-spend admission exists. No runtime
   // config or caller-supplied embedding override can bypass this temporary hold.
-  if (effect.data.maintenance) throw new OperationError('maintenance_budget_required', 'Maintenance embedding requires a finite reviewed attempt budget.');
+  if (effect.data.maintenance) {
+    if (effect.data.maintenance.version !== 2 || effect.data.maintenance.budget_state !== 'armed') {
+      throw new OperationError('maintenance_budget_required', 'Maintenance embedding requires a finite reviewed attempt budget.');
+    }
+    // Intermediate provider-free qualification only. The actual provider
+    // adapter/spend-policy integration is a separate reviewed checkpoint.
+    if (!opts.embedding) throw new OperationError('maintenance_provider_review_required', 'The bounded native provider adapter is not qualified yet.');
+  }
   assertEmbeddingEnabled(config);
   if (!opts.embedding) validateEmbeddingCreds();
   const signature = opts.embedding?.signature ?? currentEmbeddingSignature();
@@ -130,10 +138,15 @@ async function embedPage(engine: BrainEngine, config: GBrainConfig, effect: Pers
     const deadline = AbortSignal.timeout(25_000);
     const signal = opts.signal ? AbortSignal.any([deadline, opts.signal]) : deadline;
     // Providers are never invoked while a native lock or DB transaction is held.
-    const vectors = await (opts.embedding?.embed ?? embedBatch)(wrapChunkTextsForStoredMode(prepared.snapshot.page, chunks), { abortSignal: signal, maxRetries: 0 });
+    const texts = wrapChunkTextsForStoredMode(prepared.snapshot.page, chunks);
+    let reservation: MaintenanceAttempt | undefined;
+    if (effect.data.maintenance) reservation = await reserveMaintenanceAttempt(engine, effect, prepared, texts,
+      { signature, model: opts.embedding!.model }, opts.hostId);
+    const vectors = await (opts.embedding?.embed ?? embedBatch)(texts, { abortSignal: signal, maxRetries: 0 });
     if (vectors.length !== chunks.length) throw new OperationError('embedding_unavailable', 'The provider returned an incomplete embedding batch.');
     const installed = await engine.transaction(async tx => {
-      await guardEffectSource(tx, effect, opts.hostId);
+      if (reservation) await guardMaintenanceInstallation(tx, effect, reservation, opts.hostId);
+      else await guardEffectSource(tx, effect, opts.hostId);
       const installed = await installPageEmbeddings(tx, prepared, chunks.map((chunk, i) => ({ chunk_index: chunk.chunk_index,
         chunk_text: chunk.chunk_text, chunk_source: chunk.chunk_source, embedding: vectors[i], model: opts.embedding?.model })), signature);
       if (installed) await restampIfDemotedToTitleTier(tx, prepared.snapshot.page, snapshot.page.slug, effect.source_id);
@@ -149,6 +162,7 @@ async function embedPage(engine: BrainEngine, config: GBrainConfig, effect: Pers
 
 async function recordFailure(engine: BrainEngine, effect: PersistenceEffect, error: unknown): Promise<void> {
   const code = error instanceof OperationError ? error.code : 'effect_unavailable';
+  if (code === 'maintenance_budget_exhausted') { await failEffect(engine, effect, code); return; }
   // Source replacement is final only without recovery. Unknown physical bytes
   // retain their record and continue to block this root for explicit repair.
   if (code === 'source_changed' && !effect.recovery) {

@@ -12,6 +12,8 @@ import { admitWrite, assertReplayIntent, getWriteRequest, intentDigest, receiptF
 import { requireUuid } from './digest.ts';
 import type { WriteAuthority } from './model.ts';
 import { RETRIEVAL_MAINTENANCE, withRetrievalMaintenanceAdmission } from './retrieval-maintenance-policy.ts';
+import { maintenanceAttemptBudget } from './retrieval-budget.ts';
+import { digest } from './digest.ts';
 
 const invalid = () => new OperationError('invalid_params', 'Retrieval maintenance requires exact original target and plan bindings.');
 const sha = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -48,15 +50,19 @@ export async function runRetrievalMaintenanceAdministration(engine: BrainEngine,
     throw new OperationError('permission_denied', 'The maintenance target exceeds this trusted registration.');
   }
   const keys = params.action === 'preview' ? ['action', 'source_id', 'slug']
-    : ['action', 'source_id', 'slug', 'request_id', 'source_incarnation', 'page_id', 'expected_revision', 'plan_sha256', 'indexing_context'];
+    : ['action', 'source_id', 'slug', 'request_id', 'source_incarnation', 'page_id', 'expected_revision', 'plan_sha256', 'indexing_context', 'attempt_budget'];
   if (!['preview', 'admit'].includes(String(params.action)) || Object.keys(params).some(key => !keys.includes(key))) throw invalid();
   const [source] = await engine.executeRaw<{ incarnation: string; archived: boolean }>('SELECT incarnation,archived FROM sources WHERE id=$1', [sourceId]);
   if (!source || source.archived) throw new OperationError('source_changed', 'The maintenance source is not active.');
   const plan = params.action === 'preview' ? '0'.repeat(64) : params.plan_sha256;
   if (!sha(plan)) throw invalid();
+  const budget = Object.prototype.hasOwnProperty.call(params, 'attempt_budget') ? maintenanceAttemptBudget(params.attempt_budget) : undefined;
+  const budgetContext = sha(params.indexing_context) ? params.indexing_context : undefined;
+  if (budget && !budgetContext) throw invalid();
   const authority: WriteAuthority = { version: 1, principal: { ...writer.principal }, remote: false,
     sourceId, sourceIncarnation: source.incarnation, scopes: [...writer.grant.scopes], operations: null,
-    slugPrefixes: writer.grant.slugPrefixes, databaseOnlyReason: 'relational_state', retrievalMaintenance: { version: 1, planSha256: plan } };
+    slugPrefixes: writer.grant.slugPrefixes, databaseOnlyReason: 'relational_state', retrievalMaintenance: { version: 1, planSha256: plan,
+      ...(budget ? { attemptBudgetDigest: digest(budget), indexingContext: budgetContext } : {}) } };
   await authorizeWrite(engine, authority, RETRIEVAL_MAINTENANCE, slug);
   if (params.action === 'preview') {
     const target = await inspectRetrievalTarget(engine, sourceId, slug);
@@ -67,6 +73,7 @@ export async function runRetrievalMaintenanceAdministration(engine: BrainEngine,
   requireUuid(params.expected_revision as string); requireUuid(params.source_incarnation as string);
   if (!Number.isSafeInteger(params.page_id) || Number(params.page_id) < 1 || !sha(params.indexing_context)) throw invalid();
   const intent = { ...params }; delete intent.action; delete intent.request_id;
+  if (budget) intent.attempt_budget = budget;
   const original = await getWriteRequest(engine, writer.principal, requestId);
   if (original) {
     await authorizeStoredRequest(engine, original);
