@@ -450,7 +450,10 @@ an assertion that this typed API can bypass damaged current control proof.
 An accepted replacement UUID can only be replayed by the original replacement
 method and predecessor digest. Calling `start` with that UUID, or changing its
 predecessor, is an explicit idempotency conflict. Same-key replay never reads a
-newer page, replaces an accepted snapshot, or pays the provider again. Historical
+newer page, replaces an accepted snapshot, or pays the provider again. Exact
+replacement replay, like `start` same-key replay, therefore needs current read
+authority but not `get_page`; only a new replacement intent requires `get_page`
+and `extract_facts`. Historical
 `start`/status can report genuine original state and a next-request pointer, but
 only the current indexed tip can claim/renew/discover; old leases are not revived.
 
@@ -460,8 +463,15 @@ validated outside external-control custody conversion; at most three earlier
 artifacts are then selected backwards from that verified hash anchor after
 qualifying external controls. Missing or damaged anchored bytes cause own
 integrity refusal before or after provider work and never authorize a quarantine
-capsule. A discontinuous external index ref, presence or domain proof retains
-its separate narrow classification. Historical prompt bodies are never loaded
+capsule. Only a discontinuous external index ref digest, hash form or root
+position, or a discontinuous presence or domain proof, retains its separate
+narrow external classification. A rewritten intermediate storage job ID in an
+index ref is not derivable before its artifact is read; it resolves to own
+integrity refusal with no custody, which is the conservative direction. Every
+claim, renew, discover and status on a retried event re-reads the retained
+replacement artifacts on retired predecessor jobs: deleting any one of them, or
+a retired attempt's job row, refuses the live tip, not only history.
+Historical prompt bodies are never loaded
 by this proof. New realtime-v2 original or replacement parent UUIDs already
 present in this client's native journal are refused under the existing client
 guard before any private insertion or provider call; they cannot be adopted as

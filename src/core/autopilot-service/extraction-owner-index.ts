@@ -159,8 +159,11 @@ async function ownAncestorLinks(tx: BrainEngine, d: EventOwner, indexId: number,
   let next = anchor;
   for (let index = anchor.attempt - 3; index >= 0; index--) {
     const ref = shape(d.links[index], ['previousJobId', 'linkDigest']);
-    // A rewritten ref is external index drift, not a custody permit based on
-    // an alleged missing own artifact. Never reinterpret arbitrary controls.
+    // Only ref digest/hash-form/root-position discontinuity is detectable
+    // before the read and stays external index drift. A mid-chain storage job
+    // ID is learned from the artifact itself, so a rewritten intermediate
+    // previousJobId resolves below to own-integrity refusal with no custody.
+    // Never reinterpret arbitrary controls as a custody permit.
     if (!positive(ref.previousJobId) || !hash(ref.linkDigest) || ref.linkDigest !== next.previousLinkDigest
       || index === 0 && ref.previousJobId !== d.rootJobId) return bad();
     let link: ExtractionReplacementLink;

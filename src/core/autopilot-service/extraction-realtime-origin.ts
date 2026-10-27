@@ -225,7 +225,11 @@ export async function captureExactRealtimeRecoveryOrigin(tx: BrainEngine, snapsh
 }
 
 /** Historical bounded-scan validator, retained for direct diagnostic regression
- * tests only; no src caller in the indexed-only producer. It is not a fallback. */
+ * tests only; no src caller in the indexed-only producer. It is not a fallback.
+ * Scope: attempt-1 lineage only. Any originAttempt >= 2 row is refused as
+ * owner_unverifiable and a multi-attempt chain would also count as duplicate
+ * owners, so it is not valid against replacement lineage and must never be
+ * enabled as a replacement or indexed-owner fallback. */
 export async function assertRealtimeOriginOwnership(tx: BrainEngine, snapshot: ExtractionSnapshot, ownJobId?: number): Promise<void> {
   validateRealtimeRecoveryOrigin(snapshot);
   if (snapshot.version !== 2) throw new ExtractionIntegrityError();
