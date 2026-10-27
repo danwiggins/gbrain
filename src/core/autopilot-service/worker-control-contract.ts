@@ -1,0 +1,58 @@
+import type { TaskPolicy } from './contracts.ts';
+import type { MinionQueue } from '../minions/queue.ts';
+import type { MinionJob } from '../minions/types.ts';
+import type { runWaitingTtlTick } from '../minions/admission.ts';
+
+/** Protected deployment configuration; never inferred from job data or caller flags. */
+export interface WorkerControlApproval {
+  version: 1;
+  protocol: 'worker-control-v1';
+  clientId: string;
+  sourceId: string;
+  sourceIncarnation: string;
+  queues: readonly string[];
+  tasks: readonly TaskPolicy[];
+}
+
+/** Prepare OUTSIDE transactions. current() performs no IO, refresh, or minting. */
+export interface WorkerCredential {
+  prepare(): Promise<unknown>;
+  current(): string;
+}
+
+export interface WorkerStartupInput {
+  queue: string;
+  registeredNames: readonly string[];
+}
+
+export type WorkerStartupState =
+  | {
+      state: 'ready';
+      protocol: 'worker-control-v1';
+      bindingDigest: string;
+      queue: string;
+      supportedNames: readonly string[];
+    }
+  | {
+      state: 'disabled' | 'blocked' | 'unsupported';
+      code: string;
+    };
+
+/**
+ * Finite controls for the existing worker and JobContext. No engine, transaction,
+ * SQL, schema initializer, publication authority, or credentials cross this port.
+ * A ready handshake is required before claiming work; registered names alone do
+ * not approve a task. Completion must verify any required native publications.
+ */
+export interface WorkerControlPort extends Pick<MinionQueue,
+  | 'claim' | 'renewLock' | 'completeJob' | 'failJob' | 'releaseLeaseFullJob'
+  | 'cancelJob' | 'handleTimeouts' | 'handleWallClockTimeouts'
+  | 'promoteDelayed' | 'handleStalled' | 'updateProgress' | 'updateTokens' | 'readInbox'
+> {
+  startup(input: WorkerStartupInput): Promise<WorkerStartupState>;
+  appendLog(id: number, lockToken: string, message: string | Record<string, unknown>): Promise<void>;
+  isActive(id: number, lockToken: string): Promise<boolean>;
+  releaseForPause(id: number, lockToken: string): Promise<MinionJob | null>;
+  deferQuietHours(id: number, lockToken: string, mode: 'skip' | 'defer'): Promise<MinionJob | null>;
+  waitingTtlTick(): ReturnType<typeof runWaitingTtlTick>;
+}
