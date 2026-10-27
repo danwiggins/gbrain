@@ -10,7 +10,7 @@ function configure(selected = model) {
 }
 beforeEach(() => { resetGateway(); configure(); });
 afterEach(() => { __setEmbedTransportForTests(null); resetGateway(); });
-const tracker = (cap: number | undefined = 3.25) => new BudgetTracker({ maxCostUsd: cap, auditPath: '/tmp/maintenance-provider-budget.jsonl' });
+const tracker = (cap: number | undefined = 3.25) => new BudgetTracker({ label: 'synthetic-maintenance-provider', maxCostUsd: cap, auditPath: '/tmp/maintenance-provider-budget.jsonl' });
 
 // This fixture retains actual native resolution/accounting and replaces ONLY
 // the SDK transport. It is not vendor execution or vendor model attestation.
@@ -84,7 +84,7 @@ test('nonfinite returned vectors are rejected while actual gateway spend remains
 test('explicit configured uncapped tracker is preserved rather than replaced by a new default', async () => {
   const budget = tracker(undefined);
   // Passing undefined uses this helper's default; construct the explicit policy directly.
-  const uncapped = new BudgetTracker({ auditPath: '/tmp/maintenance-provider-uncapped.jsonl' });
+  const uncapped = new BudgetTracker({ label: 'synthetic-maintenance-provider-uncapped', auditPath: '/tmp/maintenance-provider-uncapped.jsonl' });
   await withBudgetTracker(uncapped, async () => {
     expect(nativeMaintenanceEmbedding(prepared).model).toBe(model);
     expect(uncapped.cap).toBeUndefined();
