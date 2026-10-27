@@ -7,12 +7,14 @@ import { deny, lockService, type VerifiedService } from './authority.ts';
 import { EXTRACTION_OWNER_EVENT_KEY_PREFIX, EXTRACTION_OWNER_KIND, EXTRACTION_OWNER_QUEUE,
   EXTRACTION_QUEUE, RESERVED_EXTRACTION_PREFIX, MAX_EXTRACTION_ATTEMPTS,
   type ExtractionAttempt, type ExtractionAuthority, type ExtractionOwnerBinding, type ExtractionReplacementAuthority,
-  type ExtractionReplacementLink, type ExtractionReplacementRef, type ExtractionSnapshot, type ExtractionStart } from './extraction-contract.ts';
+  type ExtractionPlan, type ExtractionReplacementInput, type ExtractionReplacementLink, type ExtractionReplacementRef,
+  type ExtractionSnapshot, type ExtractionStart } from './extraction-contract.ts';
 import { EXTRACTION_OWNER_PROTOCOL, readQualifiedOwnerDomain, type OwnerDomainConfig } from './extraction-origin-owner.ts';
-import { ExtractionIntegrityError, extractionScalar, insertExtractionArtifact, MAX_ARTIFACT_BYTES,
-  readExtractionArtifact, REPLACEMENT_FILE, SNAPSHOT_FILE } from './extraction-plan.ts';
+import { buildExtractionPlan, ExtractionIntegrityError, extractionScalar, insertExtractionArtifact, MAX_ARTIFACT_BYTES,
+  PLAN_FILE, readExtractionArtifact, REPLACEMENT_FILE, SNAPSHOT_FILE } from './extraction-plan.ts';
 import { validateRealtimeRecoveryOrigin } from './extraction-realtime-origin.ts';
 import { originalReplacementInput } from './extraction-retry-contract.ts';
+import { isFactsExtractionEnabled } from '../facts/extract.ts';
 
 const MAX_METADATA_BYTES = 65536;
 const EVENT_NAME = 'extraction-origin-owner';
@@ -73,6 +75,7 @@ export interface IndexedParentRow {
   submission_authority: ExtractionAuthority;
   claim_generation: string | number;
   lock_token: string | null;
+  lock_until: Date | string | null;
   result: { planDigest?: string; quarantineDigest?: string; integrityFailure?: boolean; claimDigest?: string; providerClaim?: string } | null;
 }
 const bad = (): never => { throw new ExtractionIntegrityError(); };
@@ -195,11 +198,11 @@ const columns = `id,name,queue,status,idempotency_key,
   CASE WHEN octet_length(data::text)<=65536 THEN data ELSE NULL END AS data,
   CASE WHEN octet_length(submission_authority::text)<=65536 THEN submission_authority ELSE NULL END AS submission_authority`;
 async function eventState(tx: BrainEngine, snapshot: ExtractionSnapshot & { version: 2 }, config: OwnerDomainConfig,
-  context?: { qualifiedGate: QualifiedGate; ownJobId: number }) {
+  context?: { qualifiedGate: QualifiedGate; ownJobId: number; lockIndex?: boolean }) {
   if (snapshot.sourceId !== config.sourceId || snapshot.sourceIncarnation !== config.sourceIncarnation) return deny('The protected owner domain excludes this original source.');
   const gate = context?.qualifiedGate ?? await qualified(tx, config);
   const key = ownerEventKey(snapshot.sourceIncarnation, snapshot.origin.failure.id);
-  const indices = await tx.executeRaw<IndexRow>(`SELECT ${columns} FROM minion_jobs WHERE idempotency_key=$1 LIMIT 2`, [key]);
+  const indices = await tx.executeRaw<IndexRow>(`SELECT ${columns} FROM minion_jobs WHERE idempotency_key=$1 LIMIT 2${context?.lockIndex ? ' FOR UPDATE' : ''}`, [key]);
   const present = await tx.executeRaw<{ id: number }>('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=$2 LIMIT 2',
     [gate.gateId, ownerPresenceFile(snapshot.origin.failure.id)]);
   if (!indices.length && !present.length) return { gate, key, index: undefined };
@@ -276,7 +279,8 @@ async function eventState(tx: BrainEngine, snapshot: ExtractionSnapshot & { vers
 /** Caller proves own snapshot/current authority under its job guard or readonly
  * snapshot. This read helper takes no job/page/event lock; reservation and paid
  * discovery separately retain their declared S/A/J/P/E ordering. */
-export async function assertIndexedOwner(tx: BrainEngine, snapshot: ExtractionSnapshot, own: { id: number; authority: ExtractionAuthority }, config: OwnerDomainConfig): Promise<void> {
+export async function assertIndexedOwner(tx: BrainEngine, snapshot: ExtractionSnapshot, own: { id: number; authority: ExtractionAuthority },
+  config: OwnerDomainConfig, options: { allowHistorical?: boolean; lockIndex?: boolean } = {}) {
   originalSnapshot(snapshot);
   if (snapshot.sourceId !== config.sourceId || snapshot.sourceIncarnation !== config.sourceIncarnation) return deny('The protected owner domain excludes this original source.');
   // Qualify protected configuration BEFORE comparing it with retained own
@@ -289,11 +293,132 @@ export async function assertIndexedOwner(tx: BrainEngine, snapshot: ExtractionSn
     || ownBinding.indexKey !== ownerEventKey(snapshot.sourceIncarnation, snapshot.origin.failure.id)
     || ownBinding.deploymentEpoch !== config.deploymentEpoch
     || ownBinding.gateId !== gate.gateId || ownBinding.gateProofDigest !== gate.proofDigest) return bad();
-  const state = await eventState(tx, snapshot, config, { qualifiedGate: gate, ownJobId: own.id });
+  const state = await eventState(tx, snapshot, config, { qualifiedGate: gate, ownJobId: own.id, lockIndex: options.lockIndex });
   if (!state.index) throw new IndexedOwnerRefusal('owner_index_missing');
-  if (state.index.data.tipJobId !== own.id || state.index.data.tipRequestId !== snapshot.requestId
-    || state.index.data.tipSnapshotDigest !== digest(snapshot) || digest(state.index.binding) !== digest(ownBinding)) {
+  const point = state.index.points.find(p => p.jobId === own.id);
+  if (!point || point.requestId !== snapshot.requestId || point.snapshotDigest !== digest(snapshot)
+    || point.originDigest !== digest(snapshot.origin)) {
     throw new IndexedOwnerRefusal('owner_binding_changed');
+  }
+  if (digest({ ...state.index.binding, attempt: point.attempt }) !== digest(ownBinding)) return bad();
+  if (own.authority.originAttempt !== point.attempt) return bad();
+  if (point.replacement ? !own.authority.replacement || digest(own.authority.replacement) !== digest(point.replacement)
+    : own.authority.replacement !== undefined) return bad();
+  if (point.jobId !== state.index.data.tipJobId && !options.allowHistorical) throw new OperationError('extraction_attempt_replaced',
+    'This retained historical attempt no longer owns execution; its original bytes remain available through status.');
+  return { ...state.index, point };
+}
+
+const ineligible = (): never => { throw new OperationError('replacement_not_eligible',
+  'Only an explicitly failed current zero-publication attempt can be replaced.',
+  'Preserve completed, pending, ambiguous and integrity-failed work for protected disposition.'); };
+/** Caller has authenticated and locked this SAME-CLIENT J. No foreign row locks. */
+export async function failedReplacementPlan(tx: BrainEngine, row: IndexedParentRow, snapshot: ExtractionSnapshot) {
+  originalSnapshot(snapshot);
+  const result = row.result;
+  if (row.status !== 'failed' || row.lock_token !== null || row.lock_until !== null || !result
+    || Object.keys(result).sort().join(',') !== 'claimDigest,planDigest'
+    || !hash(result.planDigest) || !hash(result.claimDigest)) return ineligible();
+  if (digest(snapshot) !== row.submission_authority.snapshotDigest || snapshot.requestId !== row.data.requestId
+    || snapshot.slug !== row.data.slug || snapshot.task !== row.name) return bad();
+  const plan = await readExtractionArtifact<ExtractionPlan>(tx, Number(row.id), PLAN_FILE, result.planDigest);
+  shape(plan, ['version', 'snapshotDigest', 'outcome', 'reservations']);
+  const outcome = shape(plan.outcome, ['ok', 'reason']);
+  if (plan.version !== 2 || plan.snapshotDigest !== digest(snapshot) || outcome.ok !== false
+    || typeof outcome.reason !== 'string' || !Object.hasOwn(retryReasons, outcome.reason)
+    || !Array.isArray(plan.reservations) || plan.reservations.length) return ineligible();
+  if (digest(buildExtractionPlan(snapshot, plan.outcome)) !== result.planDigest) return bad();
+  const children = await tx.executeRaw('SELECT id FROM minion_jobs WHERE parent_job_id=$1 LIMIT 1', [row.id]);
+  const attachments = await tx.executeRaw<{ filename: string }>('SELECT filename FROM minion_attachments WHERE job_id=$1 LIMIT 3', [row.id]);
+  if (children.length || attachments.length !== 2
+    || attachments.map(a => a.filename).sort().join(',') !== [PLAN_FILE, SNAPSHOT_FILE].sort().join(',')) return ineligible();
+  const admitted = await tx.executeRaw(`SELECT 1 FROM persistence_requests WHERE principal_kind='oauth_client'
+    AND principal_id=$1 AND request_id=$2::uuid LIMIT 1`, [snapshot.clientId, snapshot.requestId]);
+  if (admitted.length) return ineligible();
+  return { planDigest: result.planDigest, failureReason: outcome.reason as ExtractionReplacementLink['failureReason'] };
+}
+
+async function currentDiscoveryAuthority(tx: BrainEngine, verified: VerifiedService, incarnation: string) {
+  if (await lockService(tx, verified) !== incarnation) return deny('The original source incarnation changed.');
+  const [grant] = await tx.executeRaw<{ scope: string | null; allowed_operations: string[] | null }>('SELECT scope,allowed_operations FROM oauth_clients WHERE client_id=$1', [verified.clientId]);
+  const [token] = await tx.executeRaw<{ scopes: string[] | null }>(`SELECT scopes FROM oauth_tokens WHERE token_hash=$1 AND client_id=$2
+    AND token_type='access' AND expires_at>EXTRACT(EPOCH FROM clock_timestamp())`, [verified.tokenHash, verified.clientId]);
+  if (typeof grant?.scope !== 'string' || !grant.scope.split(/\s+/).includes('read') || !token?.scopes?.includes('read')
+    || grant.allowed_operations !== null && (!grant.allowed_operations.includes('get_page') || !grant.allowed_operations.includes('extract_facts'))) {
+    return deny('The current grant excludes native recovery discovery.');
+  }
+}
+
+/** Explicit transition only. Caller holds S/A/previous same-client J/P/exact E;
+ * this takes I, then creates N. No old row, original body or receipt is rewritten. */
+export async function advanceIndexedOwner(tx: BrainEngine, previousRow: IndexedParentRow, previous: ExtractionSnapshot,
+  snapshot: ExtractionSnapshot, input: ExtractionStart, authority: ExtractionAuthority, supplied: ExtractionReplacementInput,
+  config: OwnerDomainConfig, verified: VerifiedService): Promise<IndexedParentRow> {
+  originalSnapshot(previous); originalSnapshot(snapshot);
+  const wire = originalReplacementInput(supplied);
+  const proof = await assertIndexedOwner(tx, previous, { id: Number(previousRow.id), authority: previousRow.submission_authority }, config, { lockIndex: true });
+  if (proof.data.clientId !== verified.clientId || snapshot.clientId !== verified.clientId
+    || snapshot.sourceId !== verified.sourceId || snapshot.sourceId !== previous.sourceId
+    || snapshot.sourceIncarnation !== previous.sourceIncarnation || snapshot.slug !== previous.slug
+    || snapshot.task !== previous.task || digest(snapshot.recipe) !== digest(previous.recipe)
+    || wire.previousRequestId !== previous.requestId || wire.newRequestId !== snapshot.requestId
+    || digest(snapshot.origin.failure) !== digest(previous.origin.failure) || digest(snapshot.origin.cutoff) !== digest(previous.origin.cutoff)
+    || input.requestId !== snapshot.requestId || input.slug !== snapshot.slug || input.task !== snapshot.task
+    || authority.clientId !== verified.clientId || authority.sourceId !== snapshot.sourceId
+    || authority.sourceIncarnation !== snapshot.sourceIncarnation || authority.requestId !== snapshot.requestId
+    || authority.requestDigest !== digest(input) || authority.snapshotDigest !== digest(snapshot)
+    || authority.originDigest !== digest(snapshot.origin) || authority.originFailureId !== snapshot.origin.failure.id
+    || authority.approvalDigest !== previousRow.submission_authority.approvalDigest
+    || authority.discoveryVersion !== 2 || authority.ownership !== undefined || authority.replacement !== undefined) {
+    throw new TypeError('Replacement requires the exact newly authorized intent and its retained same-owner predecessor.');
+  }
+  if (proof.data.attempt >= MAX_EXTRACTION_ATTEMPTS) throw new OperationError('replacement_attempts_exhausted',
+    'This exact native event has reached its five retained attempts; changing request UUID cannot reset it.');
+  const failure = await failedReplacementPlan(tx, previousRow, previous);
+  const nextAttempt = proof.data.attempt + 1;
+  if (!attempt(nextAttempt) || authority.originAttempt !== nextAttempt) throw new TypeError('Invalid next retained attempt.');
+  if (jsonBytes(snapshot) > MAX_ARTIFACT_BYTES) throw new OperationError('request_too_large', 'The replacement original snapshot exceeds its encoded private bound.');
+  const [allocated] = await tx.executeRaw<{ parent_id: string | number }>("SELECT nextval('minion_jobs_id_seq') AS parent_id");
+  const parentId = Number(allocated?.parent_id);
+  if (!positive(parentId)) throw new OperationError('storage_error', 'A native replacement identity was not allocated safely.');
+  const link: ExtractionReplacementLink = { version: 1, protocol: EXTRACTION_OWNER_PROTOCOL,
+    sourceId: snapshot.sourceId, sourceIncarnation: snapshot.sourceIncarnation, deploymentEpoch: config.deploymentEpoch,
+    indexId: Number(proof.row.id), indexKey: proof.data.indexKey, eventId: proof.data.eventId,
+    eventRecordDigest: proof.data.eventRecordDigest, clientId: verified.clientId,
+    rootJobId: proof.data.rootJobId, rootRequestId: proof.data.rootRequestId,
+    previousJobId: Number(previousRow.id), previousRequestId: previous.requestId,
+    previousSnapshotDigest: digest(previous), previousOriginDigest: digest(previous.origin), previousPlanDigest: failure.planDigest,
+    nextJobId: parentId, nextRequestId: snapshot.requestId, nextSnapshotDigest: digest(snapshot), nextOriginDigest: digest(snapshot.origin),
+    attempt: nextAttempt, previousLinkDigest: proof.data.links.at(-1)?.linkDigest ?? null,
+    input: wire, inputDigest: digest(wire), failureReason: failure.failureReason };
+  const linkDigest = digest(link);
+  const parentAuthority: ExtractionAuthority = { ...authority, ownership: { ...proof.binding, attempt: nextAttempt }, replacement: {
+    version: 1, method: 'replace-failed-v1', previousJobId: Number(previousRow.id), previousRequestId: previous.requestId,
+    inputDigest: digest(wire), linkDigest } };
+  const data: EventOwner = { ...proof.data, tipJobId: parentId, tipRequestId: snapshot.requestId,
+    tipSnapshotDigest: digest(snapshot), tipOriginDigest: digest(snapshot.origin), attempt: nextAttempt,
+    links: [...proof.data.links, { previousJobId: Number(previousRow.id), linkDigest }] };
+  const control = { version: 1, kind: EXTRACTION_OWNER_KIND, recordType: 'event-owner', sourceId: snapshot.sourceId,
+    sourceIncarnation: snapshot.sourceIncarnation, controlDigest: digest(data) };
+  if ([link, parentAuthority, data, control].some(v => jsonBytes(v) > MAX_METADATA_BYTES)) throw new OperationError('request_too_large', 'The bounded replacement metadata limit was exceeded.');
+  await currentDiscoveryAuthority(tx, verified, snapshot.sourceIncarnation);
+  if (!await isFactsExtractionEnabled(tx)) throw new OperationError('extraction_disabled', 'Automatic extraction is disabled; no replacement was committed.');
+  try {
+    const [parent] = await tx.executeRaw<IndexedParentRow>(`INSERT INTO minion_jobs(id,name,queue,data,submission_authority,idempotency_key)
+      VALUES($1,$2,$3,$4::text::jsonb,$5::text::jsonb,$6) RETURNING *`,
+      [parentId, input.task, EXTRACTION_QUEUE, JSON.stringify(input), JSON.stringify(parentAuthority), `${EXTRACTION_QUEUE}:${verified.clientId}:${input.requestId}`]);
+    if (!parent) throw new OperationError('storage_error', 'The replacement returned no original parent.');
+    await insertExtractionArtifact(tx, parentId, SNAPSHOT_FILE, snapshot);
+    await insertExtractionArtifact(tx, Number(previousRow.id), REPLACEMENT_FILE, link);
+    const changed = await tx.executeRaw(`UPDATE minion_jobs SET data=$2::text::jsonb,submission_authority=$3::text::jsonb,updated_at=clock_timestamp()
+      WHERE id=$1 AND queue=$4 AND idempotency_key=$5 AND submission_authority->>'controlDigest'=$6 RETURNING id`,
+      [proof.row.id, JSON.stringify(data), JSON.stringify(control), EXTRACTION_OWNER_QUEUE, proof.data.indexKey, digest(proof.data)]);
+    if (changed.length !== 1) throw new IndexedOwnerRefusal('owner_binding_changed');
+    return parent;
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === '23505') throw new OperationError('ownership_domain_conflict',
+      'A retained native replacement identity collided; all original work and the index were preserved.');
+    throw error;
   }
 }
 
@@ -343,14 +468,7 @@ export async function reserveIndexedParent(tx: BrainEngine, snapshot: Extraction
   }
   // Check current individual-token expiry after all bounded validation, before
   // the first write; the already-held client/token locks serialize revocation.
-  if (await lockService(tx, verified) !== snapshot.sourceIncarnation) return deny('The original source incarnation changed.');
-  const [grant] = await tx.executeRaw<{ scope: string | null; allowed_operations: string[] | null }>('SELECT scope,allowed_operations FROM oauth_clients WHERE client_id=$1', [verified.clientId]);
-  const [token] = await tx.executeRaw<{ scopes: string[] | null }>(`SELECT scopes FROM oauth_tokens WHERE token_hash=$1 AND client_id=$2
-    AND token_type='access' AND expires_at>EXTRACT(EPOCH FROM clock_timestamp())`, [verified.tokenHash, verified.clientId]);
-  if (typeof grant?.scope !== 'string' || !grant.scope.split(/\s+/).includes('read') || !token?.scopes?.includes('read')
-    || grant.allowed_operations !== null && (!grant.allowed_operations.includes('get_page') || !grant.allowed_operations.includes('extract_facts'))) {
-    return deny('The current grant excludes native recovery discovery.');
-  }
+  await currentDiscoveryAuthority(tx, verified, snapshot.sourceIncarnation);
   try {
     await tx.executeRaw(`INSERT INTO minion_jobs(id,name,queue,status,data,submission_authority,idempotency_key)
       VALUES($1,$2,$3,'paused',$4::text::jsonb,$5::text::jsonb,$6)`,
