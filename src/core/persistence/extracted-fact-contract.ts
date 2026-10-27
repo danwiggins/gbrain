@@ -41,23 +41,31 @@ export interface PreparedFactAuthority {
   sourceDependency: FactSourceDependency; intentDigest: string;
 }
 export interface InstalledFactOwner { readonly owner: PreparedFactOwner; readonly brainId: string; }
-const owners = new WeakMap<BrainEngine, InstalledFactOwner>();
+interface RegisteredFactOwner extends InstalledFactOwner { readonly registration: PreparedFactOwner; }
+const owners = new WeakMap<BrainEngine, RegisteredFactOwner>();
 const admission = new AsyncLocalStorage<PreparedFactAuthority>();
 export class PreparedFactPermitUnavailableError extends OperationError {
   constructor() { super('owner_unavailable', 'The original prepared fact is parked pending its protected execution permit.'); }
 }
 /** One actual private engine/brain; transaction clones use captured closures, not this lookup. */
 export async function installPreparedFactOwner(engine: BrainEngine, owner: PreparedFactOwner): Promise<InstalledFactOwner> {
-  if (isDeploymentRuntime(engine) || !/^[a-f0-9]{64}$/.test(owner.bindingDigest) || typeof owner.guard !== 'function') {
+  const fields = Object.getOwnPropertyDescriptors(owner);
+  const keys = Reflect.ownKeys(owner);
+  if (isDeploymentRuntime(engine) || keys.length !== 2 || keys.some(key => key !== 'bindingDigest' && key !== 'guard')
+    || !fields.bindingDigest || !('value' in fields.bindingDigest) || !fields.guard || !('value' in fields.guard)
+    || typeof fields.bindingDigest.value !== 'string' || !/^[a-f0-9]{64}$/.test(fields.bindingDigest.value)
+    || typeof fields.guard.value !== 'function') {
     throw new OperationError('permission_denied', 'Prepared fact publication requires a private protected owner.');
   }
+  const snapshot: PreparedFactOwner = Object.freeze({ bindingDigest: fields.bindingDigest.value, guard: fields.guard.value });
   const [brain] = await engine.executeRaw<{ brain_id: string }>('SELECT brain_id FROM persistence_brain WHERE singleton=1');
   const brainId = requireUuid(brain?.brain_id);
   const existing = owners.get(engine);
-  if (existing && (existing.owner !== owner || existing.brainId !== brainId)) {
+  if (existing && (existing.registration !== owner || existing.brainId !== brainId
+    || existing.owner.bindingDigest !== snapshot.bindingDigest || existing.owner.guard !== snapshot.guard)) {
     throw new OperationError('permission_denied', 'A prepared-fact owner cannot be rebound on a live engine.');
   }
-  const installed = existing ?? Object.freeze({ owner, brainId });
+  const installed = existing ?? Object.freeze({ owner: snapshot, brainId, registration: owner });
   owners.set(engine, installed);
   return installed;
 }
