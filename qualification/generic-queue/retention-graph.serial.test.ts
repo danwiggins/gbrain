@@ -42,7 +42,7 @@ async function snapshot() {
   return Promise.all(['minion_jobs', 'minion_inbox', 'minion_attachments', 'minion_lease_pressure_log',
     'minion_budget_log', 'minion_self_fix_log', 'migration_impact_log', 'op_checkpoints',
     'subagent_messages', 'subagent_tool_executions', 'subagent_rate_leases', 'mcp_spend_reservations'].map(table =>
-    engine.executeRaw(`SELECT to_jsonb(t) AS row FROM ${table} t ORDER BY ${table === 'op_checkpoints' ? 'op, fingerprint' : 'id'}`)));
+    engine.executeRaw(`SELECT to_jsonb(t) AS row FROM ${table} t ORDER BY ${table === 'op_checkpoints' ? 'op, fingerprint' : table === 'mcp_spend_reservations' ? 'reservation_id' : 'id'}`)));
 }
 const olderThan = () => new Date(Date.now() + 86_400_000);
 const actualPrune = () => withAutomaticRetention('receipt-history', () => queue.prune({ olderThan: olderThan() }));
