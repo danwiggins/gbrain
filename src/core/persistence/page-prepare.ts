@@ -1,5 +1,6 @@
-import { isEmbedSkipped } from '../embed-skip.ts';
-import { isQuarantined } from '../quarantine.ts';
+import { isEmbedSkipped, EMBED_SKIP_KEY } from '../embed-skip.ts';
+import { isQuarantined, QUARANTINE_KEY, CONTENT_FLAG_KEY } from '../quarantine.ts';
+import { ATOMS_SCAN_HASH_KEY } from '../utils.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { BrainEngine } from '../engine.ts';
@@ -180,7 +181,16 @@ export async function preparePageMutation(engine: BrainEngine, row: WriteRequest
     source_kind: typeof p.source_kind === 'string' ? p.source_kind : null,
     source_uri: typeof p.source_uri === 'string' ? p.source_uri : null,
     ingested_via: typeof p.ingested_via === 'string' ? p.ingested_via : null,
-    prepareFrontmatter: page => { provenance = putProvenance(row, snapshot, page); },
+    prepareFrontmatter: page => {
+      provenance = putProvenance(row, snapshot, page);
+      if (row.operation === 'extract_facts' && row.intent?.kind === 'prepared_fact_v1' && snapshot) {
+        for (const key of [QUARANTINE_KEY, CONTENT_FLAG_KEY, EMBED_SKIP_KEY, ATOMS_SCAN_HASH_KEY]) {
+          if (page.frontmatter[key] === undefined && snapshot.page.frontmatter[key] !== undefined) {
+            page.frontmatter[key] = snapshot.page.frontmatter[key];
+          }
+        }
+      }
+    },
     prepare: async value => { prepared = value; return value.result; },
   });
   if (!prepared) {

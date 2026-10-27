@@ -91,6 +91,9 @@ export async function prepareExtractedFactMutation(engine: BrainEngine, row: Wri
     const appended = appendPreparedFact(snapshot.page.compiled_truth, fact); rowNum = appended.rowNum;
     page = await preparePageMutation(engine, row, config, {
       content: serializePageToMarkdown({ ...snapshot.page, compiled_truth: appended.body }, snapshot.tags), expectedRevision: intent.expected_revision });
+    if (page.noop || !page.file || page.observedRevision !== intent.expected_revision) {
+      throw new OperationError('storage_error', 'The canonical fact append did not prepare its original exact target.');
+    }
   }
   return { observedRevision: intent.expected_revision, file: page?.file,
     // No canonical change means no projection/embedding work, even when the
