@@ -369,15 +369,32 @@ test('owner completion hook is immutable, sees only original native binding, and
     await expect(control.completeJob(claimed[name].id, claimed[name].token, handlerClaim)).rejects.toMatchObject({ code: 'worker_result_invalid' });
     expect(await state()).toEqual(before);
   }
-  // Lease revalidation happens AFTER the verifier: a lease lost while the
-  // verifier waited refuses completion and every fixed freshness write.
-  completionVerifier = async (tx, permit) => {
-    await tx.executeRaw("UPDATE minion_jobs SET lock_until=clock_timestamp()-interval '1 second' WHERE id=$1", [readWorkerExecutionBinding(engine, permit).jobId]);
+  // The verifier is read-only by construction: the database refuses any
+  // verifier write or row lock, and nothing is stamped or completed.
+  for (const attempt of ["UPDATE minion_jobs SET lock_until=clock_timestamp()+interval '1 hour' WHERE id=$1",
+    'SELECT id FROM minion_jobs WHERE id=$1 FOR SHARE']) {
+    let refused = '';
+    completionVerifier = async (tx, permit) => {
+      try { await tx.executeRaw(attempt, [readWorkerExecutionBinding(engine, permit).jobId]); }
+      catch (error) { refused = (error as Error).message; throw error; }
+      return { freshness: 'source-cycle' };
+    };
+    const before = await state();
+    await expect(control.completeJob(claimed['autopilot-cycle'].id, claimed['autopilot-cycle'].token)).rejects.toBeDefined();
+    expect(refused).toContain('read-only transaction');
+    expect(await state()).toEqual(before);
+  }
+  // Lease revalidation happens AFTER the verifier: a lease that expires while
+  // the verifier waits refuses completion and every fixed freshness write.
+  completionVerifier = async (_tx, permit) => {
+    await Bun.sleep(1500);
     return { freshness: readWorkerExecutionBinding(engine, permit).task === 'autopilot-cycle' ? 'source-cycle' : 'none' };
   };
-  { const before = await state();
+  { await engine.executeRaw("UPDATE minion_jobs SET lock_until=clock_timestamp()+interval '700 milliseconds' WHERE id=$1", [claimed['autopilot-cycle'].id]);
+    const before = await state();
     await expect(control.completeJob(claimed['autopilot-cycle'].id, claimed['autopilot-cycle'].token)).rejects.toMatchObject({ code: 'permission_denied' });
-    expect(await state()).toEqual(before); }
+    expect(await state()).toEqual(before);
+    await engine.executeRaw("UPDATE minion_jobs SET lock_until=clock_timestamp()+interval '30 seconds' WHERE id=$1", [claimed['autopilot-cycle'].id]); }
   const seen: string[] = [];
   completionVerifier = async (tx, permit) => {
     const b = readWorkerExecutionBinding(engine, permit); seen.push(b.task);

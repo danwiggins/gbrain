@@ -22,6 +22,22 @@ export function bindWorkerTaskCompletion(owner: BrainEngine, verifier: WorkerTas
   verifiers.set(owner, verifier);
 }
 
+const SAVEPOINT = 'gbrain_worker_completion_verifier';
+/** The verifier runs inside the completion TX that already holds the source
+ * NO KEY UPDATE and authority locks. A savepoint switched to READ ONLY makes the
+ * database itself refuse any verifier write or row lock (FOR SHARE/UPDATE). The
+ * rollback discards the subtransaction and restores read-write for the fixed,
+ * code-owned freshness stamp; no verifier-acquired lock outlives it. */
+async function readOnlyVerification<T>(tx: BrainEngine, verify: () => Promise<T>): Promise<T> {
+  await tx.executeRaw(`SAVEPOINT ${SAVEPOINT}`);
+  await tx.executeRaw("SELECT set_config('transaction_read_only','on',true)");
+  try { return await verify(); }
+  finally {
+    await tx.executeRaw(`ROLLBACK TO SAVEPOINT ${SAVEPOINT}`);
+    await tx.executeRaw(`RELEASE SAVEPOINT ${SAVEPOINT}`);
+  }
+}
+
 /** Existing S/A/parent/J completion TX only. Caller obtained source write lock before A. */
 export async function verifyWorkerTaskCompletion(owner: BrainEngine, tx: BrainEngine, scope: WorkerQueueScope,
   call: WorkerQueueCall, id: number, token: string): Promise<void> {
@@ -30,7 +46,7 @@ export async function verifyWorkerTaskCompletion(owner: BrainEngine, tx: BrainEn
   const verifier = verifiers.get(owner);
   if (!verifier) throw new OperationError('worker_completion_unavailable', 'This production task has no installed full-phase native completion verifier.');
   const permit = await issueWorkerExecutionPermit(owner, tx, scope, call, id, token);
-  const decision = normalizeServiceControlJson(await verifier(tx, permit));
+  const decision = normalizeServiceControlJson(await readOnlyVerification(tx, () => verifier(tx, permit)));
   const binding = readWorkerExecutionBinding(owner, permit);
   const allowed = row.name === 'autopilot-cycle' ? ['none', 'source-cycle']
     : row.name === 'autopilot-global-maintenance' ? ['none', 'global-maintenance'] : ['none'];
