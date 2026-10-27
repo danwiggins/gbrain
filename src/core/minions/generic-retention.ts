@@ -10,7 +10,7 @@ type Reason = 'privateDomain' | 'unreviewedAuthority' | 'changedEligibility' | '
 export interface GenericPruneOptions { olderThan: Date; status: string[]; dryRun?: boolean; afterId?: number }
 export interface GenericPruneReport {
   status: 'completed' | 'incomplete' | 'dry-run' | 'retention-held';
-  scanned: number; eligible: number; deleted: number; excluded: Record<Reason, number>;
+  visited: number; scanned: number; eligible: number; deleted: number; excluded: Record<Reason, number>;
   remaining: boolean; nextCursorId: number;
   scope: { afterId: number; throughId: number; cutoff: string; batchSize: number };
 }
@@ -75,7 +75,7 @@ export function emptyGenericPruneReport(opts: GenericPruneOptions, held = false)
   if (!Number.isSafeInteger(afterId) || afterId < 0 || afterId > 2_147_483_647
       || !Number.isFinite(opts.olderThan.getTime()) || !Array.isArray(opts.status)
       || opts.status.some(status => !TERMINAL.has(status))) throw new OperationError('invalid_params', 'Invalid generic retention scope.');
-  return { status: held ? 'retention-held' : opts.dryRun ? 'dry-run' : 'completed', scanned: 0, eligible: 0, deleted: 0,
+  return { status: held ? 'retention-held' : opts.dryRun ? 'dry-run' : 'completed', visited: 0, scanned: 0, eligible: 0, deleted: 0,
     excluded: { privateDomain: 0, unreviewedAuthority: 0, changedEligibility: 0, connectedJobs: 0, attachments: 0, dependentHistory: 0 },
     remaining: false, nextCursorId: afterId,
     scope: { afterId, throughId: afterId, cutoff: opts.olderThan.toISOString(), batchSize: GENERIC_RETENTION_BATCH_SIZE } };
@@ -89,23 +89,51 @@ export async function pruneGenericBatch(engine: BrainEngine, opts: GenericPruneO
   if (!opts.dryRun) checkPolicy();
   return engine.transaction(async tx => {
     verifyGenericRetentionCatalog(await tx.executeRaw<Record<string, unknown>>(GENERIC_RETENTION_CATALOG_SQL));
-    const rows = await tx.executeRaw<Candidate>(`SELECT ${META} FROM minion_jobs
-      WHERE id>$1 AND status=ANY($2::text[]) AND updated_at<$3::text::timestamptz ORDER BY id LIMIT ${GENERIC_RETENTION_BATCH_SIZE}`,
-    [report.scope.afterId, opts.status, report.scope.cutoff]);
+    // Page the primary key BEFORE age/state filtering. Sparse eligible history
+    // cannot force loading all lifetime metadata or strand the cursor on gaps.
+    const page = await tx.executeRaw<{ id: number }>(`SELECT id FROM minion_jobs WHERE id>$1 ORDER BY id LIMIT ${GENERIC_RETENTION_BATCH_SIZE}`, [report.scope.afterId]);
+    if (!Array.isArray(page) || page.length > GENERIC_RETENTION_BATCH_SIZE) refuse();
+    let previous = report.scope.afterId;
+    for (const row of page) { if (!row || id(row.id) <= previous) refuse(); previous = row.id; }
+    const pageIds = page.map(row => row.id), pageSet = new Set(pageIds);
+    report.visited = page.length;
+    report.nextCursorId = report.scope.throughId = previous;
+    const rows = page.length ? await tx.executeRaw<Candidate>(`SELECT ${META} FROM minion_jobs
+      WHERE id=ANY($1::int[]) AND status=ANY($2::text[]) AND updated_at<$3::text::timestamptz ORDER BY id`,
+    [pageIds, opts.status, report.scope.cutoff]) : [];
     if (!Array.isArray(rows) || rows.length > GENERIC_RETENTION_BATCH_SIZE) refuse();
     const originals = new Map<number, Candidate>();
-    let previous = report.scope.afterId;
+    let priorCandidate = report.scope.afterId;
     for (const row of rows) {
       if (!row || typeof row !== 'object' || Array.isArray(row)) refuse();
-      if (id(row.id) <= previous) refuse();
-      previous = row.id; report.scanned++;
+      if (id(row.id) <= priorCandidate || !pageSet.has(row.id)) refuse();
+      priorCandidate = row.id; report.scanned++;
       const reason = classify(row);
       if (reason) report.excluded[reason]++; else originals.set(row.id, row);
     }
-    report.nextCursorId = report.scope.throughId = previous;
     const locked = originals.size ? await tx.executeRaw<Candidate>(`SELECT ${META} FROM minion_jobs
       WHERE id=ANY($1::int[]) AND status=ANY($2::text[]) AND updated_at<$3::text::timestamptz ORDER BY id FOR UPDATE`,
     [[...originals.keys()], opts.status, report.scope.cutoff]) : [];
+    // Each source-owned reference table is probed once for this bounded ID
+    // set. DISTINCT limits each arm to256 narrow IDs, rather than256 repeated
+    // table scans or materialized history payloads.
+    const arms = GENERIC_RETENTION_REFERENCES.flatMap(ref => [
+      `SELECT DISTINCT r."${ref.column}" AS id,'${ref.reason}'::text AS reason FROM public."${ref.table}" r WHERE r."${ref.column}"=ANY($1::int[])`,
+      ...(ref.reason === 'connectedJobs' ? [`SELECT j.id,'connectedJobs'::text AS reason FROM public.minion_jobs j WHERE j.id=ANY($1::int[]) AND j."${ref.column}" IS NOT NULL`] : []),
+    ]);
+    const relations = locked.length ? await tx.executeRaw<{ id: number } & Record<Ref['reason'], unknown>>(`SELECT c.id,
+      COALESCE(bool_or(r.reason='connectedJobs'),false) AS "connectedJobs",
+      COALESCE(bool_or(r.reason='attachments'),false) AS attachments,
+      COALESCE(bool_or(r.reason='dependentHistory'),false) AS "dependentHistory"
+      FROM unnest($1::int[]) c(id) LEFT JOIN (${arms.join(' UNION ALL ')}) r ON r.id=c.id GROUP BY c.id ORDER BY c.id`, [locked.map(row => id(row.id))]) : [];
+    const relationMap = new Map<number, Record<Ref['reason'], unknown>>();
+    const reasons = ['connectedJobs', 'attachments', 'dependentHistory'] as const;
+    for (const row of relations) {
+      if (!row || relationMap.has(id(row.id)) || !reasons.every(reason => typeof row[reason] === 'boolean')
+          || Object.keys(row).some(key => key !== 'id' && !reasons.includes(key as Ref['reason']))) refuse();
+      relationMap.set(row.id, row);
+    }
+    if (relationMap.size !== locked.length) refuse();
     const current = new Map<number, Candidate>();
     for (const row of locked) {
       if (!row || typeof row !== 'object' || Array.isArray(row)) refuse();
@@ -117,18 +145,9 @@ export async function pruneGenericBatch(engine: BrainEngine, opts: GenericPruneO
       if (row.original_tuple !== prior.original_tuple) { report.excluded.changedEligibility++; continue; }
       // No further job locks. Incoming FK inserts need a conflicting key-share
       // lock on this held target before they can commit a new reference.
-      const flags = GENERIC_RETENTION_REFERENCES.map(ref => {
-        const incoming = `EXISTS(SELECT 1 FROM public."${ref.table}" r WHERE r."${ref.column}"=j.id)`;
-        return { ref, sql: ref.reason === 'connectedJobs' ? `(j."${ref.column}" IS NOT NULL OR ${incoming})` : incoming };
-      });
-      const expression = (reason: Ref['reason']) => flags.filter(flag => flag.ref.reason === reason).map(flag => flag.sql).join(' OR ');
-      const [relations] = await tx.executeRaw<Record<Ref['reason'], unknown>>(`SELECT (${expression('connectedJobs')}) AS "connectedJobs",
-        (${expression('attachments')}) AS attachments,(${expression('dependentHistory')}) AS "dependentHistory"
-        FROM minion_jobs j WHERE id=$1`, [row.id]);
-      const reasons = ['connectedJobs', 'attachments', 'dependentHistory'] as const;
-      if (!relations || !reasons.every(reason => typeof relations[reason] === 'boolean')
-          || Object.keys(relations).some(reason => !reasons.includes(reason as Ref['reason']))) refuse();
-      const excluded = (['connectedJobs', 'attachments', 'dependentHistory'] as const).find(reason => relations[reason] === true);
+      const references = relationMap.get(row.id);
+      if (!references) refuse();
+      const excluded = reasons.find(reason => references[reason] === true);
       if (excluded) { report.excluded[excluded]++; continue; }
       report.eligible++;
       if (!opts.dryRun) {
@@ -141,9 +160,7 @@ export async function pruneGenericBatch(engine: BrainEngine, opts: GenericPruneO
       }
     }
     report.excluded.changedEligibility += originals.size - current.size;
-    const remaining = await tx.executeRaw<{ id: number }>(`SELECT id FROM minion_jobs
-      WHERE id>$1 AND status=ANY($2::text[]) AND updated_at<$3::text::timestamptz ORDER BY id LIMIT 1`,
-    [previous, opts.status, report.scope.cutoff]);
+    const remaining = await tx.executeRaw<{ id: number }>('SELECT id FROM minion_jobs WHERE id>$1 ORDER BY id LIMIT 1', [previous]);
     if (!Array.isArray(remaining) || remaining.length > 1 || remaining.some(row => id(row.id) <= previous)) refuse();
     report.remaining = remaining.length === 1;
     if (report.remaining || Object.values(report.excluded).some(count => count > 0)) report.status = 'incomplete';
