@@ -106,7 +106,10 @@ test('scoped claim skips configured foreign principal rows; unsupported live leg
   const claimed = await control.claim('own-lease', 30000, 'default', ['probe']); expect(claimed?.id).toBe(own.id);
   expect(claimed?.submission_authority).toBeNull(); // No private->generic/application cast.
   expect((await engine.executeRaw<{ status: string }>('SELECT status FROM minion_jobs WHERE id=$1', [first.id]))[0].status).toBe('waiting');
-  await engine.executeRaw("INSERT INTO minion_jobs(name,queue,submission_authority) VALUES('probe','default',NULL)");
+  // A genuine pre-protocol producer row (application authority) on the protected
+  // queue. NULL authority is refused by the native queue protocol trigger itself.
+  const legacy = await new MinionQueue(engine).add('probe', { original: 'legacy' }, { queue: 'default' });
+  expect((await engine.executeRaw<{ submission_authority: { kind: string } }>('SELECT submission_authority FROM minion_jobs WHERE id=$1', [legacy.id]))[0].submission_authority.kind).toBe('application');
   const before = await snapshot();
   await expect(port([approval, foreignApproval]).startup({ queue: 'default', registeredNames: ['probe'] })).rejects.toMatchObject({ code: 'worker_startup_blocked' });
   expect(await snapshot()).toEqual(before);
