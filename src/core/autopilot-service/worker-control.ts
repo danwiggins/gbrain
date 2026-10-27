@@ -22,7 +22,7 @@ export function createWorkerControlPort(engine: BrainEngine, options: {
 }): WorkerControlPort {
   if (isDeploymentRuntime(engine)) throw new OperationError('permission_denied', 'Protected native worker construction requires its owner engine.');
   const enabled = options.enabled === true;
-  const approval = structuredClone(options.approval);
+  const approval = normalizeServiceControlJson(options.approval);
   const domains = structuredClone(options.privateDomains);
   if (!domains || Object.keys(domains).sort().join(',') !== 'extractionApprovals,ownerDomains,serviceApprovals'
     || ![domains.serviceApprovals, domains.extractionApprovals, domains.ownerDomains].every(list => Array.isArray(list) && list.length <= 128)) {
@@ -98,7 +98,7 @@ export function createWorkerControlPort(engine: BrainEngine, options: {
         await tx.executeRaw('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
         await tx.executeRaw('SELECT 1');
         await readWorkerQueueCall(tx, scope, call);
-        await validateWorkerPrivateInventory(tx, approval, domains);
+        await validateWorkerPrivateInventory(tx, { ...approval, queues: [input.queue] }, domains);
       }));
       if (readySignature && readySignature !== signature) return { state: 'blocked', code: 'worker_startup_binding_changed' };
       if (!ready) {

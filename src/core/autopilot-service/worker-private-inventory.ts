@@ -122,7 +122,12 @@ export async function validateWorkerPrivateInventory(tx: BrainEngine, worker: Wo
           if (!tip) return blocked();
           await parent(tip);
         }
-      } else if (!parseSubmissionAuthority(a)) return blocked();
+      } else if (!parseSubmissionAuthority(a) || worker.queues.includes(row.queue)) {
+        // Known generic authority is not an automatic transition into this
+        // protected service worker. Preserve same-queue legacy work for an
+        // explicit reviewed transition; unrelated known queues may coexist.
+        return blocked();
+      }
     }
   }
 }
