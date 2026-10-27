@@ -15,6 +15,7 @@ export interface PreparedFactRefs {
 }
 export interface FactSourceDependency {
   sourceId: string; sourceIncarnation: string; slug: string; pageId: number; revision: string;
+  predecessorRequestId?: string; predecessorIntentDigest?: string;
 }
 /** Exact immutable native wire. Facts come only from the canonical private plan. */
 export interface PreparedFactIntent {
@@ -22,10 +23,12 @@ export interface PreparedFactIntent {
   client_id: string; source_id: string; source_incarnation: string;
   slug: string; page_id: number; expected_revision: string; fence: boolean;
   sourceDependency: FactSourceDependency; factoryBindingDigest: string;
-  fact: FrozenExtractedFact; admittedAt: string;
+  fact: FrozenExtractedFact; resolvedEntitySlug: string | null; admittedAt: string;
 }
 export interface FactoryVerifiedPublication {
   authority: WriteAuthority; sourceDependency: FactSourceDependency; bindingDigest: string;
+  /** Derived only from the exact protected private-input/target permission. */
+  privatePagesAllowed: boolean;
 }
 export type PreparedFactPhase = 'admit' | 'apply' | 'status';
 /** Server-only code, never a callback, raw engine or proof received from a worker. */
