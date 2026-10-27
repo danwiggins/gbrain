@@ -137,8 +137,48 @@ function binding(raw: unknown): ExtractionOwnerBinding {
   return b as unknown as ExtractionOwnerBinding;
 }
 
+const LINK_FIELDS = ['version', 'protocol', 'sourceId', 'sourceIncarnation', 'deploymentEpoch', 'indexId', 'indexKey',
+  'eventId', 'eventRecordDigest', 'clientId', 'rootJobId', 'rootRequestId', 'previousJobId', 'previousRequestId',
+  'previousSnapshotDigest', 'previousOriginDigest', 'previousPlanDigest', 'nextJobId', 'nextRequestId',
+  'nextSnapshotDigest', 'nextOriginDigest', 'attempt', 'previousLinkDigest', 'inputDigest', 'input', 'failureReason'];
+interface OwnReplacementLink { previousJobId: number; linkDigest: string; link: ExtractionReplacementLink; }
+/** The direct predecessor link proves THIS job's own authority. Read it before
+ * the external-control catch; damage never authorizes paid-output custody. */
+async function ownReplacementLink(tx: BrainEngine, snapshot: ExtractionSnapshot & { version: 2 },
+  own: { id: number; authority: ExtractionAuthority }, b: ExtractionOwnerBinding): Promise<OwnReplacementLink | undefined> {
+  if (b.attempt === 1) {
+    if (own.authority.replacement !== undefined) return bad();
+    return;
+  }
+  const r = shape(own.authority.replacement, ['version', 'method', 'previousJobId', 'previousRequestId', 'inputDigest', 'linkDigest']);
+  if (r.version !== 1 || r.method !== 'replace-failed-v1' || !positive(r.previousJobId) || r.previousJobId === own.id
+    || !uuid(r.previousRequestId) || r.previousRequestId === snapshot.requestId || !hash(r.inputDigest) || !hash(r.linkDigest)) return bad();
+  const link = await readExtractionArtifact<ExtractionReplacementLink>(tx, r.previousJobId, REPLACEMENT_FILE, r.linkDigest, MAX_METADATA_BYTES);
+  shape(link, LINK_FIELDS);
+  let wire: ReturnType<typeof originalReplacementInput>;
+  try { wire = originalReplacementInput(link.input); }
+  catch (error) {
+    if (error instanceof OperationError && error.code === 'invalid_params') return bad();
+    throw error;
+  }
+  if (link.version !== 1 || link.protocol !== EXTRACTION_OWNER_PROTOCOL || link.sourceId !== snapshot.sourceId
+    || link.sourceIncarnation !== snapshot.sourceIncarnation || link.deploymentEpoch !== b.deploymentEpoch
+    || link.indexId !== b.indexId || link.indexKey !== b.indexKey || link.eventId !== snapshot.origin.failure.id
+    || link.eventRecordDigest !== snapshot.origin.failure.recordDigest || link.clientId !== snapshot.clientId
+    || link.rootJobId !== b.rootJobId || link.rootRequestId !== b.rootRequestId
+    || link.previousJobId !== r.previousJobId || link.previousRequestId !== r.previousRequestId
+    || !hash(link.previousSnapshotDigest) || !hash(link.previousOriginDigest) || !hash(link.previousPlanDigest)
+    || link.nextJobId !== own.id || link.nextRequestId !== snapshot.requestId || link.nextSnapshotDigest !== digest(snapshot)
+    || link.nextOriginDigest !== digest(snapshot.origin) || link.attempt !== b.attempt
+    || (b.attempt === 2 ? link.previousLinkDigest !== null : !hash(link.previousLinkDigest))
+    || link.inputDigest !== r.inputDigest || link.inputDigest !== digest(wire)
+    || wire.previousRequestId !== r.previousRequestId || wire.newRequestId !== snapshot.requestId
+    || typeof link.failureReason !== 'string' || !Object.hasOwn(retryReasons, link.failureReason)) return bad();
+  return { previousJobId: r.previousJobId, linkDigest: r.linkDigest, link };
+}
+
 /** At most four SMALL immutable links; never fetch historical prompt bodies. */
-async function ownerPoints(tx: BrainEngine, d: EventOwner, indexId: number): Promise<OwnerPoint[]> {
+async function ownerPoints(tx: BrainEngine, d: EventOwner, indexId: number, ownLink?: OwnReplacementLink): Promise<OwnerPoint[]> {
   if (!attempt(d.attempt) || !Array.isArray(d.links) || d.links.length !== d.attempt - 1
     || !positive(d.rootJobId) || !uuid(d.rootRequestId) || !hash(d.rootSnapshotDigest) || !hash(d.rootOriginDigest)) return bad();
   const points: OwnerPoint[] = [{ jobId: d.rootJobId, requestId: d.rootRequestId, snapshotDigest: d.rootSnapshotDigest,
@@ -148,11 +188,11 @@ async function ownerPoints(tx: BrainEngine, d: EventOwner, indexId: number): Pro
     const ref = shape(raw, ['previousJobId', 'linkDigest']) as unknown as ExtractionReplacementRef;
     const prior = points.at(-1)!;
     if (ref.previousJobId !== prior.jobId || !hash(ref.linkDigest)) return bad();
-    const link = await readExtractionArtifact<ExtractionReplacementLink>(tx, prior.jobId, REPLACEMENT_FILE, ref.linkDigest, MAX_METADATA_BYTES);
-    shape(link, ['version', 'protocol', 'sourceId', 'sourceIncarnation', 'deploymentEpoch', 'indexId', 'indexKey',
-      'eventId', 'eventRecordDigest', 'clientId', 'rootJobId', 'rootRequestId', 'previousJobId', 'previousRequestId',
-      'previousSnapshotDigest', 'previousOriginDigest', 'previousPlanDigest', 'nextJobId', 'nextRequestId',
-      'nextSnapshotDigest', 'nextOriginDigest', 'attempt', 'previousLinkDigest', 'inputDigest', 'input', 'failureReason']);
+    // Reuse the exact already-validated own link, so a second read cannot
+    // reclassify direct own damage as external control inside this catch.
+    const link = ownLink?.previousJobId === prior.jobId && ownLink.linkDigest === ref.linkDigest ? ownLink.link
+      : await readExtractionArtifact<ExtractionReplacementLink>(tx, prior.jobId, REPLACEMENT_FILE, ref.linkDigest, MAX_METADATA_BYTES);
+    shape(link, LINK_FIELDS);
     let wire: ReturnType<typeof originalReplacementInput>;
     try { wire = originalReplacementInput(link.input); }
     catch (error) {
@@ -198,7 +238,7 @@ const columns = `id,name,queue,status,idempotency_key,
   CASE WHEN octet_length(data::text)<=65536 THEN data ELSE NULL END AS data,
   CASE WHEN octet_length(submission_authority::text)<=65536 THEN submission_authority ELSE NULL END AS submission_authority`;
 async function eventState(tx: BrainEngine, snapshot: ExtractionSnapshot & { version: 2 }, config: OwnerDomainConfig,
-  context?: { qualifiedGate: QualifiedGate; ownJobId: number; lockIndex?: boolean }) {
+  context?: { qualifiedGate: QualifiedGate; ownJobId: number; lockIndex?: boolean; ownLink?: OwnReplacementLink }) {
   if (snapshot.sourceId !== config.sourceId || snapshot.sourceIncarnation !== config.sourceIncarnation) return deny('The protected owner domain excludes this original source.');
   const gate = context?.qualifiedGate ?? await qualified(tx, config);
   const key = ownerEventKey(snapshot.sourceIncarnation, snapshot.origin.failure.id);
@@ -233,7 +273,7 @@ async function eventState(tx: BrainEngine, snapshot: ExtractionSnapshot & { vers
       gateId: gate.gateId, gateProofDigest: gate.proofDigest, indexId: Number(row.id), indexKey: key,
       eventId: d.eventId, eventRecordDigest: d.eventRecordDigest, clientId: d.clientId,
       rootJobId: d.rootJobId, rootRequestId: d.rootRequestId, rootSnapshotDigest: d.rootSnapshotDigest, rootOriginDigest: d.rootOriginDigest })) return bad();
-    const points = await ownerPoints(tx, d, Number(row.id));
+    const points = await ownerPoints(tx, d, Number(row.id), context?.ownLink);
     const tip = points.at(-1)!;
     const parents = await tx.executeRaw<{ id: number; name: string; queue: string; data: unknown; submission_authority: unknown }>(`SELECT id,name,queue,
       CASE WHEN octet_length(data::text)<=65536 THEN data ELSE NULL END AS data,
@@ -293,7 +333,8 @@ export async function assertIndexedOwner(tx: BrainEngine, snapshot: ExtractionSn
     || ownBinding.indexKey !== ownerEventKey(snapshot.sourceIncarnation, snapshot.origin.failure.id)
     || ownBinding.deploymentEpoch !== config.deploymentEpoch
     || ownBinding.gateId !== gate.gateId || ownBinding.gateProofDigest !== gate.proofDigest) return bad();
-  const state = await eventState(tx, snapshot, config, { qualifiedGate: gate, ownJobId: own.id, lockIndex: options.lockIndex });
+  const ownLink = await ownReplacementLink(tx, snapshot, own, ownBinding);
+  const state = await eventState(tx, snapshot, config, { qualifiedGate: gate, ownJobId: own.id, lockIndex: options.lockIndex, ownLink });
   if (!state.index) throw new IndexedOwnerRefusal('owner_index_missing');
   const point = state.index.points.find(p => p.jobId === own.id);
   if (!point || point.requestId !== snapshot.requestId || point.snapshotDigest !== digest(snapshot)
@@ -349,6 +390,14 @@ async function currentDiscoveryAuthority(tx: BrainEngine, verified: VerifiedServ
   }
 }
 
+/** Caller holds A, which also serializes native admission's client FOR SHARE. */
+async function assertNewRequestNotJournaled(tx: BrainEngine, clientId: string, requestId: string) {
+  const admitted = await tx.executeRaw(`SELECT 1 FROM persistence_requests WHERE principal_kind='oauth_client'
+    AND principal_id=$1 AND request_id=$2::uuid LIMIT 1`, [clientId, requestId]);
+  if (admitted.length) throw new OperationError('idempotency_conflict',
+    'This new extraction request UUID already names a native submitted mutation.');
+}
+
 /** Explicit transition only. Caller holds S/A/previous same-client J/P/exact E;
  * this takes I, then creates N. No old row, original body or receipt is rewritten. */
 export async function advanceIndexedOwner(tx: BrainEngine, previousRow: IndexedParentRow, previous: ExtractionSnapshot,
@@ -375,6 +424,7 @@ export async function advanceIndexedOwner(tx: BrainEngine, previousRow: IndexedP
   if (proof.data.attempt >= MAX_EXTRACTION_ATTEMPTS) throw new OperationError('replacement_attempts_exhausted',
     'This exact native event has reached its five retained attempts; changing request UUID cannot reset it.');
   const failure = await failedReplacementPlan(tx, previousRow, previous);
+  await assertNewRequestNotJournaled(tx, verified.clientId, input.requestId);
   const nextAttempt = proof.data.attempt + 1;
   if (!attempt(nextAttempt) || authority.originAttempt !== nextAttempt) throw new TypeError('Invalid next retained attempt.');
   if (jsonBytes(snapshot) > MAX_ARTIFACT_BYTES) throw new OperationError('request_too_large', 'The replacement original snapshot exceeds its encoded private bound.');
@@ -440,6 +490,7 @@ export async function reserveIndexedParent(tx: BrainEngine, snapshot: Extraction
     throw new TypeError('The indexed reservation requires the original validated authority and snapshot.');
   }
   if (jsonBytes(snapshot) > MAX_ARTIFACT_BYTES) throw new OperationError('request_too_large', 'The original extraction snapshot exceeds its encoded private artifact bound.');
+  await assertNewRequestNotJournaled(tx, verified.clientId, input.requestId);
   // Sequences may retain gaps after rollback; no canonical identity is replaced.
   const [allocated] = await tx.executeRaw<{ index_id: string | number; parent_id: string | number }>(
     "SELECT nextval('minion_jobs_id_seq') AS index_id,nextval('minion_jobs_id_seq') AS parent_id");

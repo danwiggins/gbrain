@@ -303,6 +303,7 @@ test.each(['missing', 'tampered'] as const)('broken immutable %s link cannot be 
 
 for (const phase of ['before', 'during'] as const) test.each(['missing', 'tampered'] as const)(`direct own predecessor link %s damage ${phase} provider never grants custody`, async mode => {
   const first = await failOne();
+  let ownCalls = 0;
   const oldBody = await bytes(first.started.id, SNAPSHOT_FILE); const oldPlan = await bytes(first.started.id, PLAN_FILE);
   const damage = async () => {
     if (mode === 'missing') await engine.executeRaw('DELETE FROM minion_attachments WHERE job_id=$1 AND filename=$2', [first.started.id, REPLACEMENT_FILE]);
@@ -312,7 +313,7 @@ for (const phase of ['before', 'during'] as const) test.each(['missing', 'tamper
     }
   };
   const service = make(async () => {
-    calls++; if (phase === 'during') await damage();
+    calls++; ownCalls++; if (phase === 'during') await damage();
     return { ok: true, completion: 'provider', facts: [] };
   });
   const next = await service.replaceFailed(bearer, { previousRequestId: requestId, newRequestId: randomUUID() });
@@ -320,6 +321,7 @@ for (const phase of ['before', 'during'] as const) test.each(['missing', 'tamper
   if (phase === 'before') await damage();
   await expect(service.discover(bearer, lease)).rejects.toMatchObject({ code: 'extraction_integrity' });
   expect(calls).toBe(phase === 'before' ? 1 : 2);
+  expect(ownCalls).toBe(phase === 'before' ? 0 : 1);
   expect(await service.status(bearer, next.requestId)).toMatchObject({ state: 'failed', disposition: 'integrity-failure' });
   expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=ANY($2::text[])', [next.id, [PLAN_FILE, QUARANTINE_FILE]])).toHaveLength(0);
   expect(await bytes(first.started.id, SNAPSHOT_FILE)).toEqual(oldBody); expect(await bytes(first.started.id, PLAN_FILE)).toEqual(oldPlan);

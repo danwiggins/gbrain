@@ -441,7 +441,11 @@ old/new job/request/snapshot/origin references, original failed-plan digest/reas
 and the preceding link hash. At most four small links plus only the current full
 snapshot/plan are checked during current polling, so five large retained old
 inputs do not become a cumulative prompt-body scan. Old bodies remain retained
-and are independently checked on explicit historical observations.
+and are independently checked on explicit historical observations. Such an
+observation still requires coherent current controls and tip authority; damage
+to the current tip can make every historical observation for that event refuse
+integrity pending protected out-of-band reconciliation. Retained bytes are not
+an assertion that this typed API can bypass damaged current control proof.
 
 An accepted replacement UUID can only be replayed by the original replacement
 method and predecessor digest. Calling `start` with that UUID, or changing its
@@ -449,6 +453,15 @@ predecessor, is an explicit idempotency conflict. Same-key replay never reads a
 newer page, replaces an accepted snapshot, or pays the provider again. Historical
 `start`/status can report genuine original state and a next-request pointer, but
 only the current indexed tip can claim/renew/discover; old leases are not revived.
+
+The direct predecessor link proves the current job's own replacement authority.
+It is validated outside external-control custody conversion, before or after
+provider work. Missing or damaged own-link bytes cause own integrity refusal and
+never authorize a quarantine capsule. Other shared control proof retains its
+existing narrow classification. New realtime-v2 original or replacement parent UUIDs already
+present in this client's native journal are refused under the existing client
+guard before any private insertion or provider call; they cannot be adopted as
+extraction completion evidence.
 Status creates no replacement, link, preparation or send. A transaction refused
 before acceptance has made no provider/canonical send; retrying its identical
 wire can still reach the first successful guarded capture. This is distinct from
