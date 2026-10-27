@@ -5,12 +5,14 @@ import { isValidSourceId } from '../source-id.ts';
 import { digest, jsonBytes, requireUuid } from '../persistence/digest.ts';
 import { deny, lockService, type VerifiedService } from './authority.ts';
 import { EXTRACTION_OWNER_EVENT_KEY_PREFIX, EXTRACTION_OWNER_KIND, EXTRACTION_OWNER_QUEUE,
-  EXTRACTION_QUEUE, RESERVED_EXTRACTION_PREFIX,
-  type ExtractionAuthority, type ExtractionOwnerBinding, type ExtractionSnapshot, type ExtractionStart } from './extraction-contract.ts';
+  EXTRACTION_QUEUE, RESERVED_EXTRACTION_PREFIX, MAX_EXTRACTION_ATTEMPTS,
+  type ExtractionAttempt, type ExtractionAuthority, type ExtractionOwnerBinding, type ExtractionReplacementAuthority,
+  type ExtractionReplacementLink, type ExtractionReplacementRef, type ExtractionSnapshot, type ExtractionStart } from './extraction-contract.ts';
 import { EXTRACTION_OWNER_PROTOCOL, readQualifiedOwnerDomain, type OwnerDomainConfig } from './extraction-origin-owner.ts';
 import { ExtractionIntegrityError, extractionScalar, insertExtractionArtifact, MAX_ARTIFACT_BYTES,
-  readExtractionArtifact, SNAPSHOT_FILE } from './extraction-plan.ts';
+  readExtractionArtifact, REPLACEMENT_FILE, SNAPSHOT_FILE } from './extraction-plan.ts';
 import { validateRealtimeRecoveryOrigin } from './extraction-realtime-origin.ts';
+import { originalReplacementInput } from './extraction-retry-contract.ts';
 
 const MAX_METADATA_BYTES = 65536;
 const EVENT_NAME = 'extraction-origin-owner';
@@ -43,8 +45,8 @@ interface EventOwner extends OwnerDomainConfig {
   tipRequestId: string;
   tipSnapshotDigest: string;
   tipOriginDigest: string;
-  attempt: 1;
-  links: [];
+  attempt: ExtractionAttempt;
+  links: ExtractionReplacementRef[];
   presenceDigest: string;
 }
 interface EventPresence extends OwnerDomainConfig {
@@ -76,6 +78,19 @@ export interface IndexedParentRow {
 const bad = (): never => { throw new ExtractionIntegrityError(); };
 const positive = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
 const hash = (v: unknown): v is string => typeof v === 'string' && HASH.test(v);
+const attempt = (v: unknown): v is ExtractionAttempt => typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= MAX_EXTRACTION_ATTEMPTS;
+const uuid = (v: unknown): v is string => {
+  try { return typeof v === 'string' && requireUuid(v) === v; } catch { return false; }
+};
+const retryReasons: Record<ExtractionReplacementLink['failureReason'], true> = {
+  chat_unavailable: true, provider_error: true, refusal: true, content_filter: true, non_terminal_stop: true,
+  malformed_output: true, truncated_output: true, budget_exhausted: true, deadline: true, aborted: true,
+  recipe_changed: true, source_changed: true, artifact_capacity: true,
+};
+interface OwnerPoint {
+  jobId: number; requestId: string; snapshotDigest: string; originDigest: string; attempt: ExtractionAttempt;
+  replacement?: ExtractionReplacementAuthority; nextRequestId?: string;
+}
 function shape(value: unknown, fields: string[]): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)
     || Object.keys(value).sort().join(',') !== [...fields].sort().join(',')) return bad();
@@ -111,12 +126,59 @@ function originalSnapshot(snapshot: ExtractionSnapshot): asserts snapshot is Ext
 function binding(raw: unknown): ExtractionOwnerBinding {
   const b = shape(raw, ['version', 'protocol', 'deploymentEpoch', 'gateId', 'gateProofDigest', 'indexId', 'indexKey',
     'presenceDigest', 'rootJobId', 'rootRequestId', 'attempt']);
-  if (b.version !== 1 || b.protocol !== EXTRACTION_OWNER_PROTOCOL || b.attempt !== 1
+  if (b.version !== 1 || b.protocol !== EXTRACTION_OWNER_PROTOCOL || !attempt(b.attempt)
     || !positive(b.gateId) || !positive(b.indexId) || !positive(b.rootJobId)
     || !hash(b.gateProofDigest) || !hash(b.presenceDigest) || typeof b.indexKey !== 'string'
     || typeof b.deploymentEpoch !== 'string' || typeof b.rootRequestId !== 'string') return bad();
   try { requireUuid(b.deploymentEpoch); requireUuid(b.rootRequestId); } catch { return bad(); }
   return b as unknown as ExtractionOwnerBinding;
+}
+
+/** At most four SMALL immutable links; never fetch historical prompt bodies. */
+async function ownerPoints(tx: BrainEngine, d: EventOwner, indexId: number): Promise<OwnerPoint[]> {
+  if (!attempt(d.attempt) || !Array.isArray(d.links) || d.links.length !== d.attempt - 1
+    || !positive(d.rootJobId) || !uuid(d.rootRequestId) || !hash(d.rootSnapshotDigest) || !hash(d.rootOriginDigest)) return bad();
+  const points: OwnerPoint[] = [{ jobId: d.rootJobId, requestId: d.rootRequestId, snapshotDigest: d.rootSnapshotDigest,
+    originDigest: d.rootOriginDigest, attempt: 1 }];
+  const ids = new Set([d.rootJobId]); const requests = new Set([d.rootRequestId]); let previousLinkDigest: string | null = null;
+  for (const raw of d.links) {
+    const ref = shape(raw, ['previousJobId', 'linkDigest']) as unknown as ExtractionReplacementRef;
+    const prior = points.at(-1)!;
+    if (ref.previousJobId !== prior.jobId || !hash(ref.linkDigest)) return bad();
+    const link = await readExtractionArtifact<ExtractionReplacementLink>(tx, prior.jobId, REPLACEMENT_FILE, ref.linkDigest, MAX_METADATA_BYTES);
+    shape(link, ['version', 'protocol', 'sourceId', 'sourceIncarnation', 'deploymentEpoch', 'indexId', 'indexKey',
+      'eventId', 'eventRecordDigest', 'clientId', 'rootJobId', 'rootRequestId', 'previousJobId', 'previousRequestId',
+      'previousSnapshotDigest', 'previousOriginDigest', 'previousPlanDigest', 'nextJobId', 'nextRequestId',
+      'nextSnapshotDigest', 'nextOriginDigest', 'attempt', 'previousLinkDigest', 'inputDigest', 'input', 'failureReason']);
+    let wire: ReturnType<typeof originalReplacementInput>;
+    try { wire = originalReplacementInput(link.input); }
+    catch (error) {
+      if (error instanceof OperationError && error.code === 'invalid_params') return bad();
+      throw error;
+    }
+    if (link.version !== 1 || link.protocol !== EXTRACTION_OWNER_PROTOCOL || link.sourceId !== d.sourceId
+      || link.sourceIncarnation !== d.sourceIncarnation || link.deploymentEpoch !== d.deploymentEpoch
+      || link.indexId !== indexId || link.indexKey !== d.indexKey || link.eventId !== d.eventId
+      || link.eventRecordDigest !== d.eventRecordDigest || link.clientId !== d.clientId
+      || link.rootJobId !== d.rootJobId || link.rootRequestId !== d.rootRequestId
+      || link.previousJobId !== prior.jobId || link.previousRequestId !== prior.requestId
+      || link.previousSnapshotDigest !== prior.snapshotDigest || link.previousOriginDigest !== prior.originDigest
+      || !hash(link.previousPlanDigest) || !positive(link.nextJobId) || ids.has(link.nextJobId)
+      || !uuid(link.nextRequestId) || requests.has(link.nextRequestId)
+      || !hash(link.nextSnapshotDigest) || !hash(link.nextOriginDigest) || !attempt(link.attempt)
+      || link.attempt !== prior.attempt + 1 || link.previousLinkDigest !== previousLinkDigest
+      || link.inputDigest !== digest(wire) || wire.previousRequestId !== prior.requestId || wire.newRequestId !== link.nextRequestId
+      || typeof link.failureReason !== 'string' || !Object.hasOwn(retryReasons, link.failureReason)) return bad();
+    prior.nextRequestId = link.nextRequestId;
+    points.push({ jobId: link.nextJobId, requestId: link.nextRequestId, snapshotDigest: link.nextSnapshotDigest,
+      originDigest: link.nextOriginDigest, attempt: link.attempt, replacement: { version: 1, method: 'replace-failed-v1',
+        previousJobId: prior.jobId, previousRequestId: prior.requestId, inputDigest: link.inputDigest, linkDigest: ref.linkDigest } });
+    ids.add(link.nextJobId); requests.add(link.nextRequestId); previousLinkDigest = ref.linkDigest;
+  }
+  const tip = points.at(-1)!;
+  if (tip.jobId !== d.tipJobId || tip.requestId !== d.tipRequestId || tip.snapshotDigest !== d.tipSnapshotDigest
+    || tip.originDigest !== d.tipOriginDigest || tip.attempt !== d.attempt) return bad();
+  return points;
 }
 async function qualified(tx: BrainEngine, config: OwnerDomainConfig) {
   try {
@@ -156,9 +218,9 @@ async function eventState(tx: BrainEngine, snapshot: ExtractionSnapshot & { vers
       || d.sourceId !== config.sourceId || d.sourceIncarnation !== config.sourceIncarnation || d.deploymentEpoch !== config.deploymentEpoch
       || d.gateId !== gate.gateId || d.gateProofDigest !== gate.proofDigest || d.indexKey !== key
       || d.eventId !== snapshot.origin.failure.id || d.eventRecordDigest !== snapshot.origin.failure.recordDigest || d.slug !== snapshot.slug
-      || !positive(d.rootJobId) || d.rootJobId !== d.tipJobId || d.rootRequestId !== d.tipRequestId
-      || d.rootSnapshotDigest !== d.tipSnapshotDigest || d.rootOriginDigest !== d.tipOriginDigest || d.attempt !== 1
-      || !Array.isArray(d.links) || d.links.length || !hash(d.presenceDigest) || !hash(d.rootSnapshotDigest) || !hash(d.rootOriginDigest)
+      || !positive(d.rootJobId) || !uuid(d.rootRequestId) || !attempt(d.attempt)
+      || !Array.isArray(d.links) || d.links.length !== d.attempt - 1
+      || !hash(d.presenceDigest) || !hash(d.rootSnapshotDigest) || !hash(d.rootOriginDigest)
       || a.version !== 1 || a.kind !== EXTRACTION_OWNER_KIND || a.recordType !== 'event-owner'
       || a.sourceId !== d.sourceId || a.sourceIncarnation !== d.sourceIncarnation || a.controlDigest !== digest(d)) return bad();
     const p = await readExtractionArtifact<EventPresence>(tx, gate.gateId, ownerPresenceFile(d.eventId), d.presenceDigest, MAX_METADATA_BYTES);
@@ -168,6 +230,8 @@ async function eventState(tx: BrainEngine, snapshot: ExtractionSnapshot & { vers
       gateId: gate.gateId, gateProofDigest: gate.proofDigest, indexId: Number(row.id), indexKey: key,
       eventId: d.eventId, eventRecordDigest: d.eventRecordDigest, clientId: d.clientId,
       rootJobId: d.rootJobId, rootRequestId: d.rootRequestId, rootSnapshotDigest: d.rootSnapshotDigest, rootOriginDigest: d.rootOriginDigest })) return bad();
+    const points = await ownerPoints(tx, d, Number(row.id));
+    const tip = points.at(-1)!;
     const parents = await tx.executeRaw<{ id: number; name: string; queue: string; data: unknown; submission_authority: unknown }>(`SELECT id,name,queue,
       CASE WHEN octet_length(data::text)<=65536 THEN data ELSE NULL END AS data,
       CASE WHEN octet_length(submission_authority::text)<=65536 THEN submission_authority ELSE NULL END AS submission_authority
@@ -188,10 +252,12 @@ async function eventState(tx: BrainEngine, snapshot: ExtractionSnapshot & { vers
       || input.requestId !== d.tipRequestId || input.slug !== d.slug || !auth || auth.version !== 1 || auth.kind !== 'autopilot_extraction'
       || auth.discoveryVersion !== 2 || auth.clientId !== d.clientId || auth.sourceId !== d.sourceId || auth.sourceIncarnation !== d.sourceIncarnation
       || auth.requestId !== d.tipRequestId || auth.requestDigest !== digest(input) || auth.snapshotDigest !== d.tipSnapshotDigest
-      || auth.originDigest !== d.tipOriginDigest || auth.originFailureId !== d.eventId || auth.originAttempt !== 1) return parentFault();
+      || auth.originDigest !== d.tipOriginDigest || auth.originFailureId !== d.eventId || auth.originAttempt !== d.attempt) return parentFault();
+    if (tip.replacement ? !auth.replacement || digest(auth.replacement) !== digest(tip.replacement)
+      : auth.replacement !== undefined) return parentFault();
     const expected: ExtractionOwnerBinding = { version: 1, protocol: EXTRACTION_OWNER_PROTOCOL, deploymentEpoch: config.deploymentEpoch,
       gateId: gate.gateId, gateProofDigest: gate.proofDigest, indexId: Number(row.id), indexKey: key,
-      presenceDigest: d.presenceDigest, rootJobId: d.rootJobId, rootRequestId: d.rootRequestId, attempt: 1 };
+      presenceDigest: d.presenceDigest, rootJobId: d.rootJobId, rootRequestId: d.rootRequestId, attempt: d.attempt };
     let parentBinding: ExtractionOwnerBinding;
     try { parentBinding = binding(auth.ownership); }
     catch (error) {
@@ -199,7 +265,7 @@ async function eventState(tx: BrainEngine, snapshot: ExtractionSnapshot & { vers
       throw error;
     }
     if (digest(parentBinding) !== digest(expected)) return parentFault();
-    return { gate, key, index: { row, data: d, binding: expected } };
+    return { gate, key, index: { row, data: d, binding: expected, points } };
   } catch (error) {
     if (error instanceof OwnBindingIntegrityError) throw error;
     if (error instanceof ExtractionIntegrityError) throw new IndexedOwnerRefusal('owner_binding_changed');
@@ -244,7 +310,8 @@ export async function reserveIndexedParent(tx: BrainEngine, snapshot: Extraction
     || authority.sourceIncarnation !== snapshot.sourceIncarnation || authority.originDigest !== digest(snapshot.origin)
     || authority.originFailureId !== snapshot.origin.failure.id || authority.originAttempt !== 1
     || input.requestId !== snapshot.requestId || input.slug !== snapshot.slug || input.task !== snapshot.task
-    || authority.requestId !== snapshot.requestId || authority.discoveryVersion !== 2 || authority.ownership !== undefined) {
+    || authority.requestId !== snapshot.requestId || authority.discoveryVersion !== 2 || authority.ownership !== undefined
+    || authority.replacement !== undefined) {
     throw new TypeError('The indexed reservation requires the original validated authority and snapshot.');
   }
   if (jsonBytes(snapshot) > MAX_ARTIFACT_BYTES) throw new OperationError('request_too_large', 'The original extraction snapshot exceeds its encoded private artifact bound.');
