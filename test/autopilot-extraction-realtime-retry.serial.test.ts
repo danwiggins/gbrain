@@ -559,7 +559,7 @@ for (const phase of ['before', 'during'] as const) test.each(['missing', 'tamper
   const target = ids[1];
   const snapshots = await Promise.all(ids.map(id => bytes(id, SNAPSHOT_FILE)));
   const plans = await Promise.all(ids.map(id => bytes(id, PLAN_FILE)));
-  let links: Buffer[] = [];
+  let links: Awaited<ReturnType<typeof bytes>>[] = [];
   const damage = async () => {
     if (mode === 'missing') await engine.executeRaw('DELETE FROM minion_attachments WHERE job_id=$1 AND filename=$2', [target, REPLACEMENT_FILE]);
     else {
