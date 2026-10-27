@@ -20,7 +20,7 @@ const META = `id,queue,status,submission_authority,jsonb_typeof(submission_autho
 type Candidate = GenericAuthorityRow & { id: number; status: string; original_tuple: string };
 type Ref = { table: string; column: string; action: 'n' | 'c'; reason: 'connectedJobs' | 'attachments' | 'dependentHistory' };
 // Source-owned lifecycle census. Enumeration below validates it, never widens it.
-export const GENERIC_RETENTION_REFERENCES: readonly Ref[] = [
+export const GENERIC_RETENTION_REFERENCES: readonly Ref[] = Object.freeze(([
   { table: 'minion_jobs', column: 'parent_job_id', action: 'n', reason: 'connectedJobs' },
   { table: 'minion_jobs', column: 'budget_owner_job_id', action: 'n', reason: 'connectedJobs' },
   { table: 'minion_jobs', column: 'private_queue_owner_job_id', action: 'n', reason: 'connectedJobs' },
@@ -35,7 +35,7 @@ export const GENERIC_RETENTION_REFERENCES: readonly Ref[] = [
   { table: 'minion_self_fix_log', column: 'parent_id', action: 'n', reason: 'dependentHistory' },
   { table: 'minion_self_fix_log', column: 'child_id', action: 'n', reason: 'dependentHistory' },
   { table: 'migration_impact_log', column: 'job_id', action: 'n', reason: 'dependentHistory' },
-];
+] as Ref[]).map(ref => Object.freeze(ref)));
 export const GENERIC_RETENTION_CATALOG_SQL = `SELECT n.nspname AS source_schema,t.relname AS source_table,a.attname AS source_column,
   c.confdeltype::text AS delete_action,cardinality(c.conkey)::text AS source_columns,cardinality(c.confkey)::text AS target_columns,
   target.attname AS target_column,tn.nspname AS target_schema
@@ -76,6 +76,7 @@ export function emptyGenericPruneReport(opts: GenericPruneOptions, held = false)
   if (!Number.isSafeInteger(afterId) || afterId < 0 || afterId > 2_147_483_647
       || !Number.isSafeInteger(upperId) || upperId < afterId || upperId > 2_147_483_647
       || !Number.isFinite(opts.olderThan.getTime()) || !Array.isArray(opts.status)
+      || (opts.dryRun !== undefined && typeof opts.dryRun !== 'boolean')
       || opts.status.some(status => !TERMINAL.has(status))) throw new OperationError('invalid_params', 'Invalid generic retention scope.');
   return { status: held ? 'retention-held' : opts.dryRun ? 'dry-run' : 'completed', visited: 0, scanned: 0, eligible: 0, deleted: 0,
     excluded: { privateDomain: 0, unreviewedAuthority: 0, changedEligibility: 0, connectedJobs: 0, attachments: 0, dependentHistory: 0 },
@@ -87,6 +88,7 @@ export function emptyGenericPruneReport(opts: GenericPruneOptions, held = false)
  * One batch plus a one-row lookahead is bounded; caller owns durable continuation. */
 export async function pruneGenericBatch(engine: BrainEngine, opts: GenericPruneOptions): Promise<GenericPruneReport> {
   const report = emptyGenericPruneReport(opts);
+  const statuses = [...opts.status], dryRun = opts.dryRun === true;
   const checkPolicy = () => {
     assertAutomaticRetention('receipt-history');
     const decision = currentRetentionDecision('receipt-history');
@@ -95,7 +97,7 @@ export async function pruneGenericBatch(engine: BrainEngine, opts: GenericPruneO
     }
     return decision.hours!;
   };
-  const admittedHours = !opts.dryRun ? checkPolicy() : null;
+  const admittedHours = !dryRun ? checkPolicy() : null;
   return engine.transaction(async tx => {
     if (admittedHours !== null) {
       const [window] = await tx.executeRaw<{ allowed: unknown }>(
@@ -114,7 +116,7 @@ export async function pruneGenericBatch(engine: BrainEngine, opts: GenericPruneO
     report.nextCursorId = report.scope.throughId = previous;
     const rows = page.length ? await tx.executeRaw<Candidate>(`SELECT ${META} FROM minion_jobs
       WHERE id=ANY($1::int[]) AND status=ANY($2::text[]) AND updated_at<$3::text::timestamptz ORDER BY id`,
-    [pageIds, opts.status, report.scope.cutoff]) : [];
+    [pageIds, statuses, report.scope.cutoff]) : [];
     if (!Array.isArray(rows) || rows.length > GENERIC_RETENTION_BATCH_SIZE) refuse();
     const originals = new Map<number, Candidate>();
     let priorCandidate = report.scope.afterId;
@@ -127,7 +129,7 @@ export async function pruneGenericBatch(engine: BrainEngine, opts: GenericPruneO
     }
     const locked = originals.size ? await tx.executeRaw<Candidate>(`SELECT ${META} FROM minion_jobs
       WHERE id=ANY($1::int[]) AND status=ANY($2::text[]) AND updated_at<$3::text::timestamptz ORDER BY id FOR UPDATE`,
-    [[...originals.keys()], opts.status, report.scope.cutoff]) : [];
+    [[...originals.keys()], statuses, report.scope.cutoff]) : [];
     // Each source-owned reference table is probed once for this bounded ID
     // set. DISTINCT limits each arm to256 narrow IDs, rather than256 repeated
     // table scans or materialized history payloads.
@@ -164,12 +166,12 @@ export async function pruneGenericBatch(engine: BrainEngine, opts: GenericPruneO
       const excluded = reasons.find(reason => references[reason] === true);
       if (excluded) { report.excluded[excluded]++; continue; }
       report.eligible++;
-      if (!opts.dryRun) {
+      if (!dryRun) {
         const currentHours = checkPolicy();
         const deleted = await tx.executeRaw<{ id: number }>(`DELETE FROM minion_jobs WHERE id=$1 AND queue=$2
           AND submission_authority=$3::jsonb AND status=ANY($4::text[]) AND updated_at<$5::text::timestamptz
           AND $5::text::timestamptz<=statement_timestamp()-($6::double precision*interval '1 hour') RETURNING id`,
-        [row.id, row.queue, row.submission_authority, opts.status, report.scope.cutoff, currentHours]);
+        [row.id, row.queue, row.submission_authority, statuses, report.scope.cutoff, currentHours]);
         if (!Array.isArray(deleted) || deleted.length !== 1 || id(deleted[0].id) !== row.id) refuse();
         report.deleted++;
       }
