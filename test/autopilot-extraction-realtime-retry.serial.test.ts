@@ -51,14 +51,19 @@ async function edit(content: string, title?: string) {
     { sourceId: 'default', expectedRevision: before!.revision });
 }
 async function admitNative(id: string) {
+  const nativeSlug = `input/collision-${randomUUID()}`;
+  await engine.putPage(nativeSlug, { type: 'note', title: 'Synthetic native target',
+    compiled_truth: 'Original synthetic native target before journal admission.' }, { sourceId: 'default' });
+  const before = await engine.readPageSnapshot(nativeSlug, { sourceId: 'default' });
+  if (!before) throw new Error('Missing seeded native target');
   await oauth.rescopeClient(approval.clientId, { allowedOperations: ['get_page', 'extract_facts', 'put_page'] });
   const auth = await oauth.verifyAccessToken(bearer) as unknown as AuthInfo;
   const ctx: OperationContext = { engine, config: { engine: 'pglite', embedding_disabled: true }, auth,
     sourceId: 'default', remote: true, dryRun: false, transport: 'http', logger: { info() {}, warn() {}, error() {} } };
   try {
-    await submitPageMutation(ctx, { operation: 'put_page', params: { slug: `input/collision-${randomUUID()}`,
+    await submitPageMutation(ctx, { operation: 'put_page', params: { slug: nativeSlug,
       content: 'An unrelated synthetic native request is not the failed extraction intent.', source_id: 'default',
-      request_id: id, expected_revision: null } });
+      request_id: id, expected_revision: before.revision } });
   } catch (error) {
     if (!(error instanceof OperationError && error.code === 'write_pending')) throw error;
   }
