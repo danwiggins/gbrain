@@ -3,7 +3,7 @@
 The base is qualified source b690777d657cb2982acdd3368814e6571e6badc9,
 schema 159. Current work contains a closed source-derived inventory and native
 read-only catalog capture/metadata validation and a low-level full row-image
-capture. It does not publish a qualified export, import, activate serving, replay a
+capture with private backup framing. It does not publish a qualified export, import, activate serving, replay a
 request, initialize recovery state, or qualify G5. No production data belongs
 in this repository or its tests.
 
@@ -20,7 +20,7 @@ sequences remain explicit. No provider data is silently omitted or authorized.
 External blobs and
 tombstones require actual per-record inventories, not empty declarations.
 
-Next source steps are secure native export packages, exact row-image import into
+Next source steps are qualified native export boundaries, exact row-image import into
 a separately restored/fenced target with before-image checks, current auth and
 revocation overlays, and real older159/newer-cursor reconciliation. Original row
 IDs, source incarnations, revisions, journal IDs, UUID keys, outcomes and history
@@ -43,7 +43,13 @@ The row reader rechecks actual read-only/RR state, snapshot, schema, brain and
 UTF8 encoding. It requires empty private caller-owned POSIX staging, writes
 bounded 0600 streams, and preserves failed partial captures. Sequence values are
 separate because they are not MVCC: these reads do not prove writer quiescence.
-No importer may treat this capture as a complete or authenticated recovery
+`createNativeRecoveryCapture` establishes its own direct-route read-only RR
+transaction, verifies the independently expected brain/schema fingerprint,
+captures all row-bearing catalog relations, and uses the existing private
+checksum/size/path-bounded backup container. It records producer expectations
+as caller-supplied, unqualified expectations. Neither the archive nor a journal
+min/max/count is a no-gap, last-acknowledgement or artifact-authenticity proof.
+No importer may treat this capture as a qualified or authenticated recovery
 package. External assets, pending-family closure, producer quiescence and
 concurrent-DDL exclusion are still unqualified prerequisites.
 
