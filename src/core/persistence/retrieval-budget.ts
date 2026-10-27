@@ -90,43 +90,89 @@ async function guardedEffect(tx: BrainEngine, effect: PersistenceEffect, hostId:
   return { current, maintenance };
 }
 
+interface OriginalProjection {
+  page_id: number; revision: string; source_incarnation: string; indexing_context: string; chunk_set_sha256?: string;
+}
+/** Original identities come from the locked effect row (already bound to its
+ * committed request by guardedEffect) and its retained maintenance record,
+ * never from a caller-supplied snapshot. */
+function originalProjection(current: PersistenceEffect, maintenance: ArmedMaintenance): OriginalProjection {
+  if (!Number.isSafeInteger(current.data.page_id) || !current.revision) return corrupt();
+  return { page_id: current.data.page_id!, revision: current.revision, source_incarnation: current.source_incarnation,
+    indexing_context: maintenance.indexing_context };
+}
+
 /** Called after the native effect guard, under P. A sealed old projection
  * remains readable while a forced rebuild is queued, so sealing alone does
- * not establish that this maintenance request's rebuild has completed. */
-async function readyProjection(tx: BrainEngine, effect: PersistenceEffect, expected: {
-  page_id: number; revision: string; source_incarnation: string; indexing_context: string; chunk_set_sha256?: string;
-}): Promise<ProjectionSnapshot> {
+ * not establish that this maintenance request's rebuild has completed: any
+ * pending projection job for the page parks the effect. A canonical change
+ * past the original revision is reported, not thrown, so installation can
+ * finish as superseded exactly like the ordinary embedding path. */
+async function readyProjection(tx: BrainEngine, effect: PersistenceEffect, expected: OriginalProjection): Promise<ProjectionSnapshot | 'superseded'> {
+  // readProjectionSnapshot takes the page key lock for the enclosing transaction.
   const fresh = await readProjectionSnapshot(tx, effect.data.slug!, effect.source_id);
-  if (!fresh || fresh.snapshot.page.id !== expected.page_id || fresh.snapshot.revision !== expected.revision
-    || fresh.snapshot.sourceIncarnation !== expected.source_incarnation || fresh.indexingContext !== expected.indexing_context
+  const canonical = fresh?.snapshot ?? await tx.readPageSnapshot(effect.data.slug!, { sourceId: effect.source_id });
+  if (!canonical || canonical.page.deleted_at || canonical.page.id !== expected.page_id || canonical.revision !== expected.revision
+    || canonical.sourceIncarnation !== expected.source_incarnation) return 'superseded';
+  const pending = await tx.executeRaw('SELECT 1 FROM page_projection_jobs WHERE source_incarnation=$1::uuid AND slug=$2 LIMIT 1',
+    [expected.source_incarnation, canonical.page.slug]);
+  if (pending.length || !fresh) throw new OperationError('projection_pending', 'The admitted maintenance rebuild must complete before embedding.');
+  if (fresh.indexingContext !== expected.indexing_context
     || expected.chunk_set_sha256 !== undefined && chunkSet(fresh) !== expected.chunk_set_sha256) {
     throw new OperationError('revision_conflict', 'The original maintenance projection changed.');
   }
-  const pending = await tx.executeRaw('SELECT 1 FROM page_projection_jobs WHERE source_incarnation=$1::uuid AND slug=$2 LIMIT 1',
-    [effect.source_incarnation, fresh.snapshot.page.slug]);
-  if (pending.length) throw new OperationError('projection_pending', 'The admitted maintenance rebuild must complete before embedding.');
   return fresh;
 }
+async function requireReady(tx: BrainEngine, effect: PersistenceEffect, expected: OriginalProjection): Promise<ProjectionSnapshot> {
+  const fresh = await readyProjection(tx, effect, expected);
+  // The next claim observes the newer canonical revision and supersedes the effect.
+  if (fresh === 'superseded') throw new OperationError('revision_conflict', 'The original maintenance projection changed.');
+  return fresh;
+}
+const sameProjection = (a: ProjectionSnapshot, b: ProjectionSnapshot) => a.snapshot.page.id === b.snapshot.page.id
+  && a.snapshot.revision === b.snapshot.revision && a.snapshot.sourceIncarnation === b.snapshot.sourceIncarnation
+  && a.indexingContext === b.indexingContext && chunkSet(a) === chunkSet(b);
 
 /** No vector-only inference or old signature grandfathering. This is an actual
  * current native column/hash/model proof, with no pending rebuild, before a
- * claimed maintenance effect can finish without another provider invocation. */
+ * claimed maintenance effect can finish without another provider invocation.
+ * Adoption additionally requires a retained paid reservation of this effect
+ * for the exact original projection and provider profile, and every vector
+ * row must have been installed no earlier than that reservation. */
 export async function completeInstalledMaintenance(engine: BrainEngine, effect: PersistenceEffect, prepared: ProjectionSnapshot,
   profile: { signature: string; model: string }, hostId: string): Promise<boolean> {
   return engine.transaction(async tx => {
     await tx.executeRaw("SELECT set_config('synchronous_commit','on',true),set_config('lock_timeout','1s',true),set_config('statement_timeout','5s',true)");
-    await guardedEffect(tx, effect, hostId);
-    const fresh = await readyProjection(tx, effect, { page_id: prepared.snapshot.page.id, revision: prepared.snapshot.revision,
-      source_incarnation: prepared.snapshot.sourceIncarnation, indexing_context: prepared.indexingContext, chunk_set_sha256: chunkSet(prepared) });
+    const { current, maintenance } = await guardedEffect(tx, effect, hostId);
+    const original = originalProjection(current, maintenance);
+    const fresh = await requireReady(tx, effect, original);
+    if (!sameProjection(fresh, prepared)) throw new OperationError('revision_conflict', 'The original maintenance projection changed.');
+    if (fresh.chunks.length === 0) {
+      await completeEffect(tx, effect, { embedding: 'already_current', page_id: fresh.snapshot.page.id,
+        revision: fresh.snapshot.revision, model: profile.model, signature: profile.signature, chunk_count: 0 });
+      return true;
+    }
+    const chunkSetSha256 = chunkSet(fresh);
+    const paid = maintenance.attempts.filter(a => a.page_id === original.page_id && a.revision === original.revision
+      && a.source_incarnation === original.source_incarnation && a.indexing_context === original.indexing_context
+      && a.chunk_set_sha256 === chunkSetSha256 && a.provider_signature === profile.signature && a.model === profile.model);
+    if (!paid.length) return false;
+    const since = paid.map(a => a.reserved_at).sort()[0];
     const column = fresh.embeddingColumn;
     if (!column || column.dimensions !== fresh.embeddingDimensions) return corrupt();
-    const [proof] = await tx.executeRaw<{ count: number; complete: boolean | null }>(`SELECT count(*)::int AS count,
-      bool_and(c.${quoteIdentifier(column.name)} IS NOT NULL AND vector_dims(c.${quoteIdentifier(column.name)})=$3
-        AND c.model=$2 AND c.embedded_text_hash=md5(c.chunk_text) AND c.embedded_at IS NOT NULL) AS complete
-      FROM content_chunks c WHERE c.page_id=$1`, [fresh.snapshot.page.id, profile.model, column.dimensions]);
-    const [page] = await tx.executeRaw<{ matches: boolean | null }>('SELECT embedding_signature=$2 AS matches FROM pages WHERE id=$1',
+    const name = quoteIdentifier(column.name);
+    // Every per-row predicate is COALESCEd: a NULL model/hash/timestamp row is
+    // a failed proof, never a row that bool_and silently ignores.
+    const [proof] = await tx.executeRaw<{ count: number; matched: number; complete: boolean }>(`SELECT count(*)::int AS count,
+      (count(*) FILTER (WHERE c.id::text IN (SELECT jsonb_array_elements_text($5::text::jsonb))))::int AS matched,
+      COALESCE(bool_and(COALESCE(c.${name} IS NOT NULL AND vector_dims(c.${name})=$3 AND c.model=$2
+        AND c.embedded_text_hash=md5(c.chunk_text) AND c.embedded_at IS NOT NULL AND c.embedded_at>=$4::timestamptz, false)), false) AS complete
+      FROM content_chunks c WHERE c.page_id=$1`,
+    [fresh.snapshot.page.id, profile.model, column.dimensions, since, JSON.stringify(fresh.chunks.map(c => String(c.id)))]);
+    const [page] = await tx.executeRaw<{ matches: boolean }>('SELECT COALESCE(embedding_signature=$2,false) AS matches FROM pages WHERE id=$1',
       [fresh.snapshot.page.id, profile.signature]);
-    if (!proof || proof.count !== fresh.chunks.length || fresh.chunks.length > 0 && (!proof.complete || page?.matches !== true)) return false;
+    if (!proof || proof.count !== fresh.chunks.length || proof.matched !== fresh.chunks.length || proof.complete !== true
+      || page?.matches !== true) return false;
     await completeEffect(tx, effect, { embedding: 'already_current', page_id: fresh.snapshot.page.id,
       revision: fresh.snapshot.revision, model: profile.model, signature: profile.signature, chunk_count: fresh.chunks.length });
     return true;
@@ -152,9 +198,8 @@ export async function reserveMaintenanceAttempt(engine: BrainEngine, effect: Per
       || maintenance.attempts.reduce((sum, a) => sum + a.input_bytes, 0) + bytes > maintenance.limits.max_input_bytes) {
       throw new OperationError('maintenance_budget_exhausted', 'The original finite maintenance attempt budget is exhausted.');
     }
-    const fresh = await readyProjection(tx, effect, { page_id: current.data.page_id!, revision: current.revision!,
-      source_incarnation: effect.source_incarnation, indexing_context: maintenance.indexing_context, chunk_set_sha256: chunkSet(prepared) });
-    if (fresh.snapshot.page.id !== prepared.snapshot.page.id || fresh.snapshot.revision !== prepared.snapshot.revision) return corrupt();
+    const fresh = await requireReady(tx, effect, { ...originalProjection(current, maintenance), chunk_set_sha256: chunkSet(prepared) });
+    if (!sameProjection(fresh, prepared)) throw new OperationError('revision_conflict', 'The original maintenance projection changed.');
     const [clock] = await tx.executeRaw<{ now: string }>("SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS now");
     if (!clock || typeof clock.now !== 'string') return corrupt();
     const attempt: MaintenanceAttempt = { execution_token: requireUuid(current.execution_token!), page_id: fresh.snapshot.page.id,
@@ -167,12 +212,17 @@ export async function reserveMaintenanceAttempt(engine: BrainEngine, effect: Per
   });
 }
 
-/** Caller owns the native installation transaction; no provider work occurs here. */
-export async function guardMaintenanceInstallation(tx: BrainEngine, effect: PersistenceEffect, attempt: MaintenanceAttempt, hostId: string): Promise<void> {
-  const { maintenance } = await guardedEffect(tx, effect, hostId);
+/** Caller owns the native installation transaction; no provider work occurs here.
+ * Returns false when the canonical page moved past the original revision: the
+ * caller must not install and finishes the effect as superseded. */
+export async function guardMaintenanceInstallation(tx: BrainEngine, effect: PersistenceEffect, attempt: MaintenanceAttempt, hostId: string): Promise<boolean> {
+  const { current, maintenance } = await guardedEffect(tx, effect, hostId);
   if (attempt.execution_token !== effect.execution_token || !maintenance.attempts.some(a => digest(a) === digest(attempt))) {
     throw new OperationError('write_claim_lost', 'The original paid maintenance reservation no longer owns installation.');
   }
-  await readyProjection(tx, effect, { page_id: attempt.page_id, revision: attempt.revision,
-    source_incarnation: attempt.source_incarnation, indexing_context: attempt.indexing_context, chunk_set_sha256: attempt.chunk_set_sha256 });
+  const original = originalProjection(current, maintenance);
+  if (attempt.page_id !== original.page_id || attempt.revision !== original.revision
+    || attempt.source_incarnation !== original.source_incarnation || attempt.indexing_context !== original.indexing_context) return corrupt();
+  const fresh = await readyProjection(tx, effect, { ...original, chunk_set_sha256: attempt.chunk_set_sha256 });
+  return fresh !== 'superseded';
 }

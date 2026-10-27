@@ -151,7 +151,7 @@ async function embedPage(engine: BrainEngine, config: GBrainConfig, effect: Pers
     if (vectors.length !== chunks.length) throw new OperationError('embedding_unavailable', 'The provider returned an incomplete embedding batch.');
     const installed = await engine.transaction(async tx => {
       native?.verify();
-      if (reservation) await guardMaintenanceInstallation(tx, effect, reservation, opts.hostId);
+      if (reservation) { if (!await guardMaintenanceInstallation(tx, effect, reservation, opts.hostId)) return false; }
       else await guardEffectSource(tx, effect, opts.hostId);
       const installed = await installPageEmbeddings(tx, prepared, chunks.map((chunk, i) => ({ chunk_index: chunk.chunk_index,
         chunk_text: chunk.chunk_text, chunk_source: chunk.chunk_source, embedding: vectors[i], model: provider?.model })), signature);
