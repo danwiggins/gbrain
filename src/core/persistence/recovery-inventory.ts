@@ -97,7 +97,7 @@ export function assertRecoveryIdentity(actual: unknown, expected: Readonly<Recov
     || Object.keys(actual).sort().join(',') !== [...IDENTITY_KEYS].sort().join(',')) refuse('Malformed recovery identity.');
   const identity = actual as Record<string, unknown>;
   if (identity.format !== NATIVE_RECOVERY_FORMAT || identity.schema !== NATIVE_RECOVERY_SCHEMA
-    || !['postgres', 'pglite'].includes(String(identity.engine))
+    || identity.engine !== 'postgres' && identity.engine !== 'pglite'
     || typeof identity.brainId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(identity.brainId)
     || typeof identity.producerSource !== 'string' || !/^[a-f0-9]{40}$/.test(identity.producerSource)
     || ['producerArtifactSha256', 'schemaSha256'].some(key => typeof identity[key] !== 'string' || !/^[a-f0-9]{64}$/.test(identity[key] as string))) {

@@ -1,8 +1,8 @@
 # Same-schema native recovery work in progress
 
 The base is qualified source b690777d657cb2982acdd3368814e6571e6badc9,
-schema 159. This first checkpoint contains only a closed source-derived inventory
-and metadata validation. It does not export, import, activate serving, replay a
+schema 159. Current work contains a closed source-derived inventory and native
+read-only catalog capture/metadata validation. It does not export data, import, activate serving, replay a
 request, initialize recovery state, or qualify G5. No production data belongs
 in this repository or its tests.
 
@@ -11,7 +11,12 @@ autopilot jobs/artifacts, permanent request/effect history, identity, permission
 and checkpoints. Class membership grants no omission of caches or derived data.
 Missing/unknown storage refuses the entire inventory. This candidate census
 still needs comparison against actual schema159 catalogs on both engines;
-source parsing alone is not live schema qualification. External blobs and
+source parsing alone is not live schema qualification. The catalog reader also
+records non-system provider/extension storage, ownership, types, functions,
+ACLs and policies. The 104-table all-schema restore inventory is not the same
+scope as the engine-only source list; materialized/foreign relations and
+sequences remain explicit. No provider data is silently omitted or authorized.
+External blobs and
 tombstones require actual per-record inventories, not empty declarations.
 
 Next source steps are secure native export packages, exact row-image import into
@@ -24,4 +29,6 @@ keeps serving fenced. No old145 rollback is allowed after an acknowledged write.
 
 The new tests are pure metadata checks. They have not executed at this checkpoint;
 Ubuntu/native execution remains separately scheduled. The inventory supplies no
-raw SQL, filesystem, credential or administration capability.
+row mutation, filesystem, credential or administration capability. The fixed
+catalog SQL requires an actual read-only repeatable-read transaction and has
+not executed at this checkpoint.
