@@ -95,6 +95,10 @@ export async function captureRealtimeRecoveryOrigin(tx: BrainEngine, snapshot: E
     if (!(error instanceof ExtractionIntegrityError) && !(error instanceof OperationError && error.code === 'invalid_params')) throw error;
     throw new OperationError('recovery_origin_invalid', 'The native failure metadata is outside the bounded recovery origin contract.');
   }
+  return originFromFailure(tx, snapshot, failure);
+}
+async function originFromFailure(tx: BrainEngine, snapshot: ExtractionSnapshot,
+  failure: RealtimeRecoveryOrigin['failure']): Promise<RealtimeRecoveryOrigin> {
   const [clock] = await tx.executeRaw<{ now: string }>(`SELECT ${UTC_TIME('clock_timestamp()')} AS now`);
   let type: PageType;
   try { type = extractionScalar(snapshot.projection.type, 255) as PageType; }
@@ -146,6 +150,22 @@ export async function realtimeRecoveryOriginResolved(tx: BrainEngine, snapshot: 
     AND r.source_id=$1 AND r.source_ref=$2 AND r.created_at>=$3::timestamptz LIMIT 1`,
     [snapshot.sourceId, snapshot.slug, origin.failure.createdAt]);
   return resolved.length > 0;
+}
+
+/** Explicit NEW replacement intent only. Caller holds S/A/old-J/P; validate and
+ * lock the exact retained event E, never select a newer failure or refresh a
+ * same-key intent. The new current projection/CAS was deliberately authorized. */
+export async function captureExactRealtimeRecoveryOrigin(tx: BrainEngine, snapshot: ExtractionSnapshot,
+  previous: ExtractionSnapshot): Promise<RealtimeRecoveryOrigin> {
+  validateRealtimeRecoveryOrigin(previous);
+  if (previous.version !== 2 || snapshot.sourceId !== previous.sourceId
+    || snapshot.sourceIncarnation !== previous.sourceIncarnation || snapshot.slug !== previous.slug
+    || snapshot.clientId !== previous.clientId || snapshot.task !== REALTIME_RECOVERY_TASK
+    || snapshot.requestId === previous.requestId) throw new ExtractionIntegrityError();
+  if (!await isFactsExtractionEnabled(tx)) throw new OperationError('extraction_disabled', 'Automatic extraction is disabled; no replacement origin was captured.');
+  if (await realtimeRecoveryOriginResolved(tx, previous)) throw new OperationError('recovery_origin_resolved',
+    'The exact retained native failure is already resolved; no replacement was created.');
+  return originFromFailure(tx, snapshot, previous.origin.failure);
 }
 
 /** Historical bounded-scan validator, retained for direct diagnostic regression
