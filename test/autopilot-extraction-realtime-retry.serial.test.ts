@@ -158,8 +158,10 @@ test('five retained attempts exhaust persistently; historical replay never reviv
 test.each(['parent', 'snapshot', 'link', 'index'] as const)('failure at replacement %s rolls back all four records and same wire retries', async stage => {
   const { service } = await failOne(); const wire = { previousRequestId: requestId, newRequestId: randomUUID() };
   const beforeJobs = await jobs(); const beforeFiles = await files(); const injected = new Error('SYNTHETIC_REPLACEMENT_TRANSACTION_FAILURE'); let hit = false;
-  const transaction = engine.transaction.bind(engine);
-  engine.transaction = fn => transaction(async tx => {
+  const transaction = engine.transaction;
+  engine.transaction = new Proxy(transaction, { apply(target, self, args) {
+    const [fn] = args;
+    return Reflect.apply(target, self, [async (tx: BrainEngine) => {
     const execute = tx.executeRaw;
     tx.executeRaw = new Proxy(execute, { apply(target, self, args) {
       const sql = String(args[0]); const params = args[1] as unknown[] | undefined;
@@ -170,7 +172,8 @@ test.each(['parent', 'snapshot', 'link', 'index'] as const)('failure at replacem
       return Reflect.apply(target, self, args);
     } });
     try { return await fn(tx); } finally { tx.executeRaw = execute; }
-  });
+    }]);
+  } });
   try { await expect(service.replaceFailed(bearer, wire)).rejects.toBe(injected); }
   finally { engine.transaction = transaction; }
   expect(hit).toBe(true); expect(await jobs()).toEqual(beforeJobs); expect(await files()).toEqual(beforeFiles); expect(calls).toBe(1);
@@ -350,16 +353,16 @@ test('tampered own replacement method after paid provider is own integrity, neve
 
 test('external edit after capture read conflicts without new rows, and edit after admission never refreshes same wire', async () => {
   const { service } = await failOne(); const beforeJobs = await jobs(); const beforeFiles = await files();
-  const read = engine.readPageSnapshot.bind(engine); let changed = false;
+  const read = engine.readPageSnapshot; let changed = false;
   let expectedRevision: string | undefined; let currentRevision: string | undefined;
-  engine.readPageSnapshot = async (...args) => {
-    const value = await read(...args);
-    if (!changed && args[0] === slug) {
+  engine.readPageSnapshot = async function (this: BrainEngine, ...args: Parameters<BrainEngine['readPageSnapshot']>) {
+    const value = await read.call(this, ...args);
+    if (this === engine && !changed && args[0] === slug) {
       changed = true;
       expectedRevision = value!.revision;
       await engine.putPage(slug, { ...value!.page, compiled_truth: 'A concurrent sufficiently long synthetic decision changed after the authorized read and before final guarded capture.' },
         { sourceId: 'default', expectedRevision: value!.revision });
-      currentRevision = (await read(slug, { sourceId: 'default' }))!.revision;
+      currentRevision = (await read.call(engine, slug, { sourceId: 'default' }))!.revision;
     }
     return value;
   };
@@ -389,8 +392,10 @@ test('five large retained bodies do not become a cumulative poll read; only curr
   }
   let retainedBytes = 0; for (const id of ids) retainedBytes += (await bytes(id, SNAPSHOT_FILE)).length;
   expect(retainedBytes).toBeGreaterThan(16 * 1024 * 1024);
-  const transaction = engine.transaction.bind(engine); const bodyReads: number[] = []; let actualBytes = 0;
-  engine.transaction = fn => transaction(async tx => {
+  const transaction = engine.transaction; const bodyReads: number[] = []; let actualBytes = 0;
+  engine.transaction = new Proxy(transaction, { apply(target, self, args) {
+    const [fn] = args;
+    return Reflect.apply(target, self, [async (tx: BrainEngine) => {
     const execute = tx.executeRaw;
     tx.executeRaw = new Proxy(execute, { apply(target, self, args) {
       return Promise.resolve(Reflect.apply(target, self, args)).then(result => {
@@ -402,7 +407,8 @@ test('five large retained bodies do not become a cumulative poll read; only curr
       });
     } });
     try { return await fn(tx); } finally { tx.executeRaw = execute; }
-  });
+    }]);
+  } });
   try { expect(await service.status(bearer, currentRequest)).toMatchObject({ id: current.started.id, state: 'failed' }); }
   finally { engine.transaction = transaction; }
   expect(bodyReads).toEqual([current.started.id]); expect(actualBytes).toBeLessThanOrEqual(4194304); expect(calls).toBe(5);
