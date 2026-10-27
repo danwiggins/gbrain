@@ -35,6 +35,7 @@
  *     the next call free to claim.
  */
 import { tryAcquireDbLock } from '../../db-lock.ts';
+import type { DbLockHandle } from '../../db-lock.ts';
 import {
   BudgetTracker,
   BudgetExhausted,
@@ -59,6 +60,14 @@ import { recordMinionJobSpend } from '../../minion-spend.ts';
 import { embedBackfillLockId, EMBED_BACKFILL_LOCK_TTL_MIN } from '../../embed-backfill-lock.ts';
 
 const DEFAULT_MAX_USD_PER_JOB = 10;
+
+export interface NativeEmbedBackfillInput { readonly jobId: number; readonly sourceId: string; }
+/** Factory checks the actual canonical job/owner; an ID is not authority. */
+export interface NativeEmbedBackfillPort {
+  acquireSourceLock(input: NativeEmbedBackfillInput): Promise<DbLockHandle | null>;
+  drain(input: NativeEmbedBackfillInput, options: Omit<EmbedStaleOpts, 'embedFn'>): Promise<EmbedStaleResult>;
+  recordSpend(input: NativeEmbedBackfillInput, spendCents: number): Promise<void>;
+}
 
 export interface EmbedBackfillJobData {
   sourceId: string;
@@ -220,7 +229,7 @@ export function makeEmbedBackfillHandler(
   deps: {
     runStale?: typeof embedStaleForSource;
     /** Exact factory-owned native maintenance port; no raw engine is passed. */
-    runMaintenance?: (sourceId: string, options: Omit<EmbedStaleOpts, 'embedFn'>) => Promise<EmbedStaleResult>;
+    maintenance?: NativeEmbedBackfillPort;
   } = {},
 ) {
   const governed = requiresDeploymentWriter(engine);
@@ -230,14 +239,16 @@ export function makeEmbedBackfillHandler(
     job: MinionJobContext,
   ): Promise<EmbedBackfillResult> {
     const { sourceId, batchSize } = parseParams(job.data);
-    if (governed && !deps.runMaintenance) {
+    if (governed && (!deps.maintenance || !Number.isSafeInteger(job.id) || job.id < 1)) {
       throw new OperationError('owner_unavailable', 'Embedding backfill requires its protected native maintenance owner.');
     }
+    const maintenanceInput = Object.freeze({ jobId: job.id, sourceId });
 
     // D2: per-source lock at handler entry. The submit-side cooldown (D19)
     // prevents most contention but this is the run-side safety net.
     const lockKey = embedBackfillLockId(sourceId);
-    const lock = await tryAcquireDbLock(engine, lockKey, EMBED_BACKFILL_LOCK_TTL_MIN);
+    const lock = governed ? await deps.maintenance!.acquireSourceLock(maintenanceInput)
+      : await tryAcquireDbLock(engine, lockKey, EMBED_BACKFILL_LOCK_TTL_MIN);
     if (!lock) {
       return {
         status: 'already_in_progress',
@@ -290,7 +301,7 @@ export function makeEmbedBackfillHandler(
 
     try {
       const run = async (options: EmbedStaleOpts) => governed
-        ? deps.runMaintenance!(sourceId, options)
+        ? deps.maintenance!.drain(maintenanceInput, options)
         : runStale(engine, sourceId, options);
       const result = await withBudgetTracker(tracker, async () =>
         run({
@@ -394,7 +405,8 @@ export function makeEmbedBackfillHandler(
       // sub-cent spend still counts against the per-client daily cap.
       if (tracker.totalSpent > 0) {
         try {
-          await recordMinionJobSpend(engine, { id: job.id, data: job.data }, {
+          if (governed) await deps.maintenance!.recordSpend(maintenanceInput, Math.ceil(tracker.totalSpent * 100));
+          else await recordMinionJobSpend(engine, { id: job.id, data: job.data }, {
             operation: 'embed-backfill',
             spendCents: Math.ceil(tracker.totalSpent * 100),
           });
