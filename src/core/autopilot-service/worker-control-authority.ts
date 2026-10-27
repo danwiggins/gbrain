@@ -30,6 +30,9 @@ function callState(scope: WorkerQueueScope, call: WorkerQueueCall) {
   if (!value || value.scope !== scope) return deny('This worker call belongs to a different native scope.');
   return value;
 }
+export function assertWorkerQueueOwner(scope: WorkerQueueScope, engine: BrainEngine): void {
+  if (state(scope).engine !== engine) return deny('This worker scope belongs to another native engine instance.');
+}
 /** Called only by the private owner factory with server-owned configuration. */
 export function createWorkerQueueScope(engine: BrainEngine, supplied: WorkerControlApproval, credential: WorkerCredential): WorkerQueueScope {
   const approval = normalizeServiceControlJson(supplied);
@@ -75,6 +78,14 @@ export async function lockWorkerQueueCall(tx: BrainEngine, scope: WorkerQueueSco
 export async function readWorkerQueueCall(tx: BrainEngine, scope: WorkerQueueScope, call: WorkerQueueCall): Promise<void> {
   const { verified } = callState(scope, call);
   if (await lockService(tx, verified, undefined, [], true) !== state(scope).approval.sourceIncarnation) return deny('The protected worker source was replaced.');
+}
+/** Read proof shares native S/A/token locks; never upgrades A or locks a job. */
+export async function shareWorkerQueueCall(tx: BrainEngine, scope: WorkerQueueScope, call: WorkerQueueCall): Promise<void> {
+  const { verified } = callState(scope, call);
+  await tx.executeRaw('SELECT id FROM sources WHERE id=$1 FOR SHARE', [verified.sourceId]);
+  await tx.executeRaw('SELECT client_id FROM oauth_clients WHERE client_id=$1 FOR SHARE', [verified.clientId]);
+  await tx.executeRaw("SELECT token_hash FROM oauth_tokens WHERE token_hash=$1 AND client_id=$2 AND token_type='access' FOR SHARE", [verified.tokenHash, verified.clientId]);
+  await readWorkerQueueCall(tx, scope, call);
 }
 /** Closed SQL expression; no caller-supplied column names, operators or SQL. */
 export function workerQueuePredicate(scope: WorkerQueueScope, offset: number, alias: '' | 'j' | 'c' | 'p' | 'm' = '') {
