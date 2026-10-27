@@ -92,7 +92,7 @@ async function prepareAdmission(engine: BrainEngine, input: WriteAdmission, over
   assertOutsidePreparedFactReceipt();
   if (input.operation === 'extract_facts') {
     const { assertPreparedFactAdmission } = await import('./extracted-fact-contract.ts');
-    assertPreparedFactAdmission(input.principal, input.authority);
+    assertPreparedFactAdmission(input);
   }
   if (isRetrievalMaintenance(input.operation)) assertRetrievalMaintenanceAdmission(input.principal, input.authority);
   const limits = await readJournalLimits(engine,overrides);

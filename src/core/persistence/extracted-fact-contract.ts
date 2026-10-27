@@ -161,10 +161,19 @@ export async function permitsPreparedFactPrivatePage(engine: SqlEngine, authorit
   [authority.sourceId, slug, target.pageId, target.revision, authority.sourceIncarnation]);
   return !!row;
 }
-export function assertPreparedFactAdmission(principal: WriteAuthority['principal'], authority: WriteAuthority): void {
+export function assertPreparedFactAdmission(input: {
+  principal: WriteAuthority['principal']; authority: WriteAuthority; requestId?: string;
+  sourceId: string; sourceIncarnation: string; slug: string; pageId?: number | null;
+  callerIntent: Record<string, unknown>; intent: Record<string, unknown>;
+}): void {
+  const { principal, authority } = input;
   const active = currentPreparedFactAdmission();
   if (!active || !authority.preparedFact || digest(active) !== digest(authority.preparedFact)
-    || principal.kind !== 'oauth_client' || principal.id !== authority.principal.id || authority.remote !== true) {
+    || principal.kind !== 'oauth_client' || principal.id !== authority.principal.id || authority.remote !== true
+    || input.requestId !== active.refs.requestId || input.sourceId !== authority.sourceId || input.sourceIncarnation !== authority.sourceIncarnation
+    || input.slug !== input.intent.slug || input.pageId !== input.intent.page_id
+    || input.intent.client_id !== principal.id || input.intent.source_id !== input.sourceId || input.intent.source_incarnation !== input.sourceIncarnation
+    || digest(input.intent) !== active.intentDigest || digest(input.callerIntent) !== active.intentDigest) {
     throw new OperationError('permission_denied', 'Prepared facts require their protected native admission context.');
   }
 }

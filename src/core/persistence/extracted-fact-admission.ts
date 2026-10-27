@@ -113,6 +113,7 @@ function assertNativeRow(row: WriteRequest, intent: PreparedFactIntent, brainId:
     || retained.bindingDigest !== intent.factoryBindingDigest || digest(retained.refs) !== digest(intent.refs)
     || digest(retained.sourceDependency) !== digest(intent.sourceDependency)
     || row.operation !== PREPARED_FACT_OPERATION || row.principal_kind !== 'oauth_client' || row.principal_id !== intent.client_id
+    || row.request_id !== intent.refs.requestId
     || row.source_id !== intent.source_id || row.source_incarnation !== intent.source_incarnation
     || row.slug !== intent.slug || row.page_id !== intent.page_id
     || row.digest !== intentDigest({ operation: PREPARED_FACT_OPERATION, sourceId: intent.source_id, slug: intent.slug, callerIntent: nativeIntent(intent) })

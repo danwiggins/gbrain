@@ -13,8 +13,9 @@ import { sqlQueryForEngine } from '../src/core/sql-query.ts';
 import { hashToken } from '../src/core/utils.ts';
 import { createExtractionProducer } from '../src/core/autopilot-service/extraction-producer.ts';
 import type { ExtractionApproval, ExtractionProvider } from '../src/core/autopilot-service/extraction-contract.ts';
-import { createPreparedFactAdapter, readOriginalExtractionPlan } from '../src/core/persistence/extracted-fact-admission.ts';
-import { PREPARED_FACT_FILE, type PreparedFactAdapter, type PreparedFactOwner, type PreparedFactRefs } from '../src/core/persistence/extracted-fact-contract.ts';
+import { createPreparedFactAdapter, readOriginalExtractionPlan, readVerifiedPreparedFactRequest } from '../src/core/persistence/extracted-fact-admission.ts';
+import { PREPARED_FACT_FILE, requirePreparedFactPublication, withPreparedFactReceiptVisibility, withPreparedFactAdmission,
+  withPreparedFactVisibility, type PreparedFactAdapter, type PreparedFactOwner, type PreparedFactRefs } from '../src/core/persistence/extracted-fact-contract.ts';
 import { getWriteRequest, admitWrite, claimNextWrite } from '../src/core/persistence/journal.ts';
 import { waitForWrite, disposePersistenceConsumer, startPersistenceConsumer } from '../src/core/persistence/service.ts';
 import { prepareExtractedFactMutation } from '../src/core/persistence/extracted-fact-prepare.ts';
@@ -138,9 +139,61 @@ test('missing prepared wire never reconstructs from latest state or adopts the e
   const before = await engine.executeRaw('SELECT * FROM persistence_requests');
   await expect(adapter.admit(refs)).rejects.toMatchObject({ code: 'extraction_integrity' });
   await expect(adapter.status(refs)).rejects.toMatchObject({ code: 'extraction_integrity' });
+  await expect(readVerifiedPreparedFactRequest(engine, refs, row.authority.preparedFact!.brainId)).rejects.toMatchObject({ code: 'extraction_integrity' });
   expect(await engine.executeRaw('SELECT * FROM persistence_requests')).toEqual(before);
   expect((await getWriteRequest(engine, row.authority.principal, refs.requestId))?.state).toBe('committed');
   expect(await engine.executeRaw('SELECT id FROM minion_attachments WHERE filename=$1', [PREPARED_FACT_FILE])).toHaveLength(0);
+});
+
+test('private historical receipt survives later target edit and soft deletion without new mutation authority', async () => {
+  const row = await committed();
+  const proof = (await readVerifiedPreparedFactRequest(engine, refs, row.authority.preparedFact!.brainId))!;
+  await engine.putPage('entities/private', { type: 'note', title: 'Later', compiled_truth: 'Later private body',
+    frontmatter: { visibility: 'private' } }, { sourceId: 'default' });
+  const later = (await engine.readPageSnapshot('entities/private', { sourceId: 'default' }))!;
+  expect(later.revision).not.toBe(row.outcome?.revision);
+  const before = await engine.executeRaw('SELECT * FROM persistence_requests');
+  expect(await adapter.status(refs)).toMatchObject({ state: 'committed', revision: row.outcome?.revision });
+  expect(await adapter.admit(refs)).toMatchObject({ state: 'committed', revision: row.outcome?.revision });
+  const verified = requirePreparedFactPublication(await owner.guard(engine, refs, 'status', { intent: proof.intent, intentDigest: digest(proof.intent) }));
+  let applied = 0;
+  await withPreparedFactReceiptVisibility(engine, proof.row, proof.intent, verified, async () => {
+    await expect(publishMutation(engine, proof.row, { observedRevision: proof.intent.expected_revision,
+      apply: async () => { applied++; return {}; } })).rejects.toMatchObject({ code: 'permission_denied' });
+    expect(() => withPreparedFactAdmission(row.authority.preparedFact!, async () => {})).toThrow(OperationError);
+    expect(() => withPreparedFactVisibility(engine, row.authority.preparedFact!, proof.intent, verified, async () => {})).toThrow(OperationError);
+  });
+  expect(applied).toBe(0);
+  expect(await engine.executeRaw('SELECT * FROM persistence_requests')).toEqual(before);
+  await engine.softDeletePage('entities/private', { sourceId: 'default' });
+  expect(await adapter.status(refs)).toMatchObject({ state: 'committed', request_id: refs.requestId });
+  expect(await adapter.admit(refs)).toMatchObject({ state: 'committed', request_id: refs.requestId });
+  await expect(authorizePageVisibility(engine, row.authority, row.slug)).rejects.toMatchObject({ code: 'page_not_found' });
+});
+
+test('original private admission capability cannot bless a different UUID or native tuple', async () => {
+  const row = await committed();
+  const marker = row.authority.preparedFact!;
+  const input = { principal: row.authority.principal, operation: row.operation, sourceId: row.source_id,
+    sourceIncarnation: row.source_incarnation, slug: row.slug, pageId: row.page_id,
+    requestId: row.request_id, callerIntent: row.intent!, intent: row.intent!, authority: row.authority };
+  for (const change of [{ requestId: randomUUID() }, { slug: 'another-target' }, { pageId: row.page_id! + 1 },
+    { sourceId: 'foreign-source' }, { intent: { ...row.intent, admittedAt: '2026-01-01T00:00:00.000Z' } }]) {
+    await expect(withPreparedFactAdmission(marker, () => admitWrite(engine, { ...input, ...change }))).rejects.toMatchObject({ code: 'permission_denied' });
+  }
+  expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(1);
+});
+
+test('pure native request proof distinguishes absent from an orphaned prepared artifact without any preparation', async () => {
+  const [brain] = await engine.executeRaw<{ brain_id: string }>('SELECT brain_id FROM persistence_brain WHERE singleton=1');
+  expect(await readVerifiedPreparedFactRequest(engine, refs, brain.brain_id)).toBeNull();
+  await committed();
+  await engine.executeRaw('DELETE FROM persistence_requests WHERE principal_kind=$1 AND principal_id=$2 AND request_id=$3::uuid',
+    ['oauth_client', clientId, refs.requestId]);
+  const before = await engine.executeRaw('SELECT * FROM minion_attachments ORDER BY id');
+  await expect(readVerifiedPreparedFactRequest(engine, refs, brain.brain_id)).rejects.toMatchObject({ code: 'extraction_integrity' });
+  expect(await engine.executeRaw('SELECT * FROM minion_attachments ORDER BY id')).toEqual(before);
+  expect(await engine.executeRaw('SELECT id FROM persistence_requests')).toHaveLength(0);
 });
 
 test('external input edit conflicts without target publication or roster completion', async () => {

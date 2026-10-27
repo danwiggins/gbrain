@@ -75,7 +75,7 @@ export async function prepareExtractedFactMutation(engine: BrainEngine, row: Wri
   if (!intent || digest(intent) !== marker.intentDigest || digest(row.intent) !== digest(intent)
     || row.digest !== intentDigest({ operation: row.operation, sourceId: row.source_id, slug: row.slug,
       callerIntent: intent as unknown as Record<string, unknown> })
-    || row.slug !== intent.slug || row.page_id !== intent.page_id || row.principal_id !== intent.client_id
+    || row.request_id !== intent.refs.requestId || row.slug !== intent.slug || row.page_id !== intent.page_id || row.principal_id !== intent.client_id
     || row.principal_kind !== 'oauth_client' || row.source_id !== intent.source_id || row.source_incarnation !== intent.source_incarnation) {
     throw new ExtractionIntegrityError();
   }
