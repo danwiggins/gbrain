@@ -18,7 +18,7 @@ import { assertDeploymentOperation } from '../src/core/persistence/deployment-po
 import { runPersistenceEffects } from '../src/core/persistence/effects.ts';
 import { RETRIEVAL_MAINTENANCE } from '../src/core/persistence/retrieval-maintenance-policy.ts';
 import type { GBrainConfig } from '../src/core/config.ts';
-import { maintenanceAttemptBudget, reserveMaintenanceAttempt, guardMaintenanceInstallation } from '../src/core/persistence/retrieval-budget.ts';
+import { reserveMaintenanceAttempt, guardMaintenanceInstallation } from '../src/core/persistence/retrieval-budget.ts';
 import { claimPersistenceEffect, retryEffect, failEffect } from '../src/core/persistence/effect-journal.ts';
 import type { PersistenceEffect } from '../src/core/persistence/effect-model.ts';
 import { resolveActiveEmbeddingColumnFromEngine } from '../src/core/search/embedding-column.ts';
@@ -300,4 +300,20 @@ test('reclaimed token cannot install an old reservation; original slots remain c
   if (current.data.maintenance?.version !== 2) throw new Error('Missing budget');
   expect(current.data.maintenance.attempts).toHaveLength(2); expect(current.data.maintenance.attempts[0]).toEqual(old);
   await failEffect(engine, next, 'synthetic_fixture_complete');
+}));
+
+test('a source-specific embed job leaves foreign sources and other effect kinds entirely unclaimed', () => fixture(async f => {
+  const foreign = await setup(); const untouched = await armedEnrollment(foreign);
+  const own = await armedEnrollment(f); const profile = await syntheticProfile();
+  const [otherKind] = await engine.executeRaw<PersistenceEffect>(`INSERT INTO persistence_effects(request_id,kind,revision,data,source_id,source_incarnation)
+    VALUES($1::uuid,'facts-backstop',$2::uuid,$3::text::jsonb,$4,$5::uuid) RETURNING *`,
+    [own.row.id, own.row.outcome?.revision ?? own.row.intent?.expected_revision,
+      JSON.stringify({ slug: 'item', page_id: own.row.page_id }), f.sourceId, own.row.source_incarnation]);
+  const foreignBefore = await effectFor(untouched.effect.id); const otherBefore = await effectFor(otherKind.id);
+  let calls = 0;
+  await runPersistenceEffects(engine, { engine: 'pglite' }, { hostId: localHostId(), embeddingSourceId: f.sourceId, limit: 20,
+    embedding: { ...profile, embed: async texts => { calls++; return profile.vectors(texts); } } });
+  expect(calls).toBe(1); expect((await effectFor(own.effect.id)).state).toBe('committed');
+  expect(await effectFor(untouched.effect.id)).toEqual(foreignBefore);
+  expect(await effectFor(otherKind.id)).toEqual(otherBefore);
 }));
