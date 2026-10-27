@@ -1119,8 +1119,10 @@ export class MinionQueue {
    * every surface keyed on a reason prefix (jobs stats, doctor) would
    * silently report zero without this parameter.
    */
-  async cancelJobs(ids: number[], opts?: { reason?: string; rootStatuses?: MinionJobStatus[]; ownerClientId?: string }): Promise<MinionJob[]> {
+  async cancelJobs(ids: number[], opts?: { reason?: string; rootStatuses?: MinionJobStatus[]; ownerClientId?: string;
+    workerLease?: { id: number; lockToken: string } }): Promise<MinionJob[]> {
     if (ids.length === 0) return [];
+    if (opts?.workerLease && !this.workerScope) throw new OperationError('permission_denied', 'Worker lease cancellation requires a protected native scope.');
     const call = await this.controlCall();
     const scope = this.controlPredicate(4);
     const descendantsScope = this.controlPredicate(4, 'm');
@@ -1141,6 +1143,7 @@ export class MinionQueue {
     const ownerClientId = opts?.ownerClientId ?? null;
     return this.engine.transaction(async (tx) => {
       await this.controlEntry(tx, call);
+      if (opts?.workerLease) await this.controlTarget(tx, call, opts.workerLease.id, opts.workerLease.lockToken);
       await this.controlGraph(tx, call, ids);
       const rows = await tx.executeRaw<Record<string, unknown>>(
         `WITH RECURSIVE descendants AS (
@@ -2452,6 +2455,57 @@ export class MinionQueue {
       [tokens.input ?? 0, tokens.output ?? 0, tokens.cache_read ?? 0, id, lockToken]
     );
     return rows.length > 0;
+    });
+  }
+
+  /** Fixed owner-only context controls. No SQL, credentials or engine escape. */
+  async authorizeWorkerExecution(id: number, lockToken: string): Promise<void> {
+    if (!this.workerScope) throw new OperationError('permission_denied', 'A protected worker scope is required.');
+    await this.controlSingle(id, lockToken, async () => undefined);
+  }
+  async appendWorkerLog(id: number, lockToken: string, message: string | Record<string, unknown>): Promise<void> {
+    if (!this.workerScope) throw new OperationError('permission_denied', 'A protected worker scope is required.');
+    const safe = normalizeServiceControlJson(message);
+    const value = typeof safe === 'string' ? safe : JSON.stringify(safe);
+    await this.controlSingle(id, lockToken, async tx => {
+      await tx.executeRaw(`UPDATE minion_jobs SET stacktrace=COALESCE(stacktrace,'[]'::jsonb)||to_jsonb($1::text),updated_at=now()
+        WHERE id=$2 AND status='active' AND lock_token=$3`, [value, id, lockToken]);
+    });
+  }
+  async isWorkerJobActive(id: number, lockToken: string): Promise<boolean> {
+    const scope = this.workerScope;
+    if (!scope) throw new OperationError('permission_denied', 'A protected worker scope is required.');
+    const call = await this.controlCall();
+    if (!call) throw new OperationError('permission_denied', 'A protected worker call is required.');
+    const where = this.controlPredicate(2);
+    return this.engine.transaction(async tx => {
+      await tx.executeRaw('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
+      await tx.executeRaw('SELECT 1');
+      await readWorkerQueueCall(tx, scope, call);
+      const rows = await tx.executeRaw(`SELECT id FROM minion_jobs WHERE id=$1 AND lock_token=$2 AND status='active'
+        AND lock_until>clock_timestamp() AND (${where.sql})`, [id, lockToken, ...where.params]);
+      return rows.length === 1;
+    });
+  }
+  async releaseWorkerForPause(id: number, lockToken: string): Promise<MinionJob | null> {
+    if (!this.workerScope) throw new OperationError('permission_denied', 'A protected worker scope is required.');
+    return this.controlSingle(id, lockToken, async tx => {
+      const rows = await tx.executeRaw<Record<string, unknown>>(`UPDATE minion_jobs SET status='delayed',lock_token=NULL,lock_until=NULL,
+        delay_until=now()+interval '1 minute',updated_at=now() WHERE id=$1 AND status='active' AND lock_token=$2 RETURNING *`, [id, lockToken]);
+      return rows[0] ? rowToMinionJob(rows[0]) : null;
+    });
+  }
+  async deferWorkerQuietHours(id: number, lockToken: string, mode: 'skip' | 'defer'): Promise<MinionJob | null> {
+    if (!this.workerScope) throw new OperationError('permission_denied', 'A protected worker scope is required.');
+    if (mode === 'skip') {
+      const cancelled = await this.cancelJobs([id], { reason: 'skipped_quiet_hours', workerLease: { id, lockToken } });
+      return cancelled.find(row => row.id === id) ?? null;
+    }
+    if (mode !== 'defer') throw new OperationError('invalid_params', 'Invalid quiet-hours worker disposition.');
+    return this.controlSingle(id, lockToken, async tx => {
+      const rows = await tx.executeRaw<Record<string, unknown>>(`UPDATE minion_jobs SET status='delayed',lock_token=NULL,lock_until=NULL,
+        delay_until=now()+interval '15 minutes',updated_at=now() WHERE id=$1 AND status='active' AND lock_token=$2 RETURNING *`, [id, lockToken]);
+      return rows[0] ? rowToMinionJob(rows[0]) : null;
     });
   }
 
