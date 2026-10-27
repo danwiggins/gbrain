@@ -3030,9 +3030,7 @@ export async function registerBuiltinHandlers(
   // embedding-only spend, no API-by-the-minute risk like subagent.
   registerBuiltinJob(worker, engine, 'embed-backfill', async (job) => {
     const { makeEmbedBackfillHandler, protectedEmbedBackfillPort } = await import('../core/minions/handlers/embed-backfill.ts');
-    // Protected worker context: the native maintenance port routes lock, drain
-    // and spend through the job's own permit. Absent it, governed refuses.
-    return await makeEmbedBackfillHandler(engine, { maintenance: protectedEmbedBackfillPort(job) })(job);
+    return await makeEmbedBackfillHandler(engine, { maintenance: protectedEmbedBackfillPort(job) })(job); // permit-bound port
   });
   // connector-sync: fetch a chat provider's history and ingest it. Fetch+ingest
   // needs no LLM, but the PGLite embed kickoff calls runEmbedCore inline, so
