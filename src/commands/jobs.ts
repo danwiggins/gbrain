@@ -143,6 +143,9 @@ function registerBuiltinJob(
     return;
   }
   worker.register(name, async (job) => {
+    // Protected cycle provider/config preparation belongs to its factory-owned
+    // phase pump, after native job/lease proof, not the legacy handler wrapper.
+    if (name === 'autopilot-cycle' && job.runProtectedExtraction) return handler(job);
     await refreshGatewayForJob(engine);
     return await handler(job);
   });
@@ -2634,6 +2637,12 @@ export async function registerBuiltinHandlers(
   // `gbrain jobs get <id>` shows the full structured report. Does NOT
   // throw on partial: a flaky phase must not block every future cycle.
   registerBuiltinJob(worker, engine, 'autopilot-cycle', async (job) => {
+    if (job.runProtectedExtraction) {
+      // This is phase progress only. Native completeJob separately requires
+      // the owner's full configured-phase/receipt proof before any freshness.
+      const publication = await job.runProtectedExtraction();
+      return { status: 'native_phase_completed', publication };
+    }
     const { runCycle } = await import('../core/cycle.ts');
     // v0.41.30 (T2): fall back to null (NOT cwd '.') when no repo is configured.
     // The queued cycle is the same primitive `gbrain dream` uses; a checkout-less
@@ -2785,6 +2794,10 @@ export async function registerBuiltinHandlers(
   // No source_id → uses the legacy global cycle lock; stamps autopilot.last_global_at
   // on success so the dispatch gate backs off.
   worker.register('autopilot-global-maintenance', async (job) => {
+    if (job.runProtectedExtraction) {
+      const publication = await job.runProtectedExtraction();
+      return { status: 'native_phase_completed', publication };
+    }
     const { runCycle, MAINTENANCE_PHASES, LAST_GLOBAL_AT_KEY } = await import('../core/cycle.ts');
     const repoPath: string | null = typeof job.data.repoPath === 'string'
       ? job.data.repoPath
