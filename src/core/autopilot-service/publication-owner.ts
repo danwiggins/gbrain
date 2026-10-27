@@ -9,7 +9,7 @@ import { digest } from '../persistence/digest.ts';
 import { authorizeWrite } from '../persistence/authority.ts';
 import { excludesPrivateWrites } from '../persistence/page-visibility.ts';
 import { readOriginalPreparedFact } from '../persistence/extracted-fact-admission.ts';
-import type { PreparedFactGuard, PreparedFactOwner } from '../persistence/extracted-fact-contract.ts';
+import { PreparedFactPermitUnavailableError, type PreparedFactGuard, type PreparedFactOwner } from '../persistence/extracted-fact-contract.ts';
 import type { WriteAuthority } from '../persistence/model.ts';
 import { isFactsExtractionEnabled } from '../facts/extract.ts';
 import { isLoadedAutopilotOwnerFiles } from './owner-files.ts';
@@ -52,12 +52,18 @@ export function createProtectedPublicationOwner(runtime: ProtectedOwnerRuntime):
     if (!source || source.archived || source.incarnation !== snapshot.sourceIncarnation) return deny();
     const domain = domains.find(d => d.sourceId === snapshot.sourceId && d.sourceIncarnation === source.incarnation);
     if (!domain) return deny();
-    await tx.executeRaw('SELECT client_id FROM oauth_clients WHERE client_id=$1 FOR SHARE', [snapshot.clientId]);
+    const [client] = await tx.executeRaw<{ deleted_at: unknown; source_id: string; scope: string | null }>(
+      'SELECT deleted_at,source_id,scope FROM oauth_clients WHERE client_id=$1 FOR SHARE', [snapshot.clientId]);
+    if (!client || client.deleted_at != null || client.source_id !== snapshot.sourceId
+      || !client.scope?.split(/\s+/).includes('read') || !client.scope.split(/\s+/).includes('write')) return deny();
     const bearer = credentials.current(snapshot.clientId); // memory only; caller prepared outside TX
     const [token] = await tx.executeRaw<{ live: boolean; scopes: string[] | null }>(
       `SELECT expires_at>EXTRACT(EPOCH FROM clock_timestamp()) AS live,scopes FROM oauth_tokens
         WHERE token_hash=$1 AND client_id=$2 AND token_type='access' FOR SHARE`, [hashToken(bearer), snapshot.clientId]);
-    if (!token?.live || !token.scopes?.includes('read') || !token.scopes.includes('write')) return deny();
+    if (!token || !token.scopes?.includes('read') || !token.scopes.includes('write')) return deny();
+    // Natural expiry after outside-TX preparation parks this original request.
+    // Missing/revoked tokens and removed client grants remain explicit denial.
+    if (!token.live) throw new PreparedFactPermitUnavailableError();
     const oauth = new GBrainOAuthProvider({ sql: sqlQueryForEngine(tx) });
     const auth = await oauth.verifyAccessToken(bearer) as unknown as AuthInfo;
     if (auth.principal?.kind !== 'oauth_client' || auth.principal.id !== snapshot.clientId
