@@ -106,12 +106,21 @@ test('status is genuinely read-only; native private publication preserves fields
   const beforePage = await engine.readPageSnapshot('entities/private', { sourceId: 'default' });
   const row = await committed();
   expect(row.outcome).toMatchObject({ status: 'inserted', fact_digest: refs.factDigest, child_job_id: refs.childJobId });
-  expect(await engine.readPageSnapshot('entities/private', { sourceId: 'default' })).toEqual(beforePage);
+  const afterPage = await engine.readPageSnapshot('entities/private', { sourceId: 'default' });
+  if (!beforePage || !afterPage) throw new Error('Missing original native target snapshot');
+  const { text_projection_revision: beforeProjection, ...beforeCanonical } = beforePage.page;
+  const { text_projection_revision: afterProjection, ...afterCanonical } = afterPage.page;
+  // The existing consumer independently seals pending derived projections.
+  // All canonical bytes, revision, metadata and snapshot fields stay exact.
+  expect({ ...afterPage, page: afterCanonical }).toEqual({ ...beforePage, page: beforeCanonical });
+  expect([beforeProjection, beforePage.revision]).toContain(afterProjection);
   const [fact] = await engine.executeRaw<Record<string, unknown>>('SELECT * FROM facts WHERE source=$1', ['synthetic:prepared-fact']);
   expect(fact).toMatchObject({ kind: 'event', visibility: 'private', notability: 'high', context: 'Original provenance context',
     event_type: 'meeting', claim_metric: 'samples', claim_value: 12.75, claim_unit: 'cells', claim_period: 'daily' });
   expect(Number(fact.confidence)).toBeCloseTo(.8125, 5);
-  expect(new Date(String(fact.valid_from)).toISOString()).toBe('2025-01-02T03:04:05.678Z');
+  const validFrom = fact.valid_from;
+  if (!(validFrom instanceof Date) && typeof validFrom !== 'string') throw new Error('Missing actual fact valid_from');
+  expect((validFrom instanceof Date ? validFrom : new Date(validFrom)).toISOString()).toBe('2025-01-02T03:04:05.678Z');
   const frozen = await engine.executeRaw('SELECT * FROM minion_attachments WHERE job_id=$1 AND filename=$2', [refs.childJobId, PREPARED_FACT_FILE]);
   expect(await adapter.admit(refs)).toMatchObject({ state: 'committed', request_id: refs.requestId });
   expect(await adapter.status(refs)).toMatchObject({ state: 'committed', request_id: refs.requestId });

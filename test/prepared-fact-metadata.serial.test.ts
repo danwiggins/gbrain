@@ -68,11 +68,15 @@ for (const withVector of [false, true]) for (const supersede of [false, true]) {
       extract(epoch from valid_from)::text AS valid_from,
       extract(epoch from valid_until)::text AS valid_until,
       extract(epoch from expired_at)::text AS expired_at FROM facts WHERE id=$1 AND source_id=$2`, [result.id, sourceId]);
-    console.log('PREPARED_FACT_TIMESTAMP_DIAGNOSTIC', JSON.stringify({ withVector, supersede, stored,
-      decoded: Object.fromEntries(['valid_from', 'valid_until', 'expired_at'].map(key => [key,
-        row[key] instanceof Date ? row[key].toISOString() : String(row[key])])) }));
     for (const key of ['valid_from', 'valid_until', 'expired_at'] as const) {
-      expect(new Date(String(row[key])).toISOString()).toBe(original[key]!);
+      const expected = original[key], decoded = row[key];
+      if (typeof expected !== 'string' || (!(decoded instanceof Date) && typeof decoded !== 'string')) {
+        throw new Error('Missing actual native fact timestamp');
+      }
+      // String(Date) omits milliseconds. Check both the decoded native value
+      // and the independent database epoch, preserving original precision.
+      expect((decoded instanceof Date ? decoded : new Date(decoded)).toISOString()).toBe(expected);
+      expect(Math.round(Number(stored[key]) * 1000)).toBe(new Date(expected).getTime());
     }
     expect(row.embedding != null).toBe(withVector);
     if (prior) {
