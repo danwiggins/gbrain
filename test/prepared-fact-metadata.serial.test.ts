@@ -36,8 +36,10 @@ test('prepared mapping and fence preserve original semantic metadata without cha
   expect(mapped.entity_slug).toBe('people/entity');
   expect(mapped.embedding).toEqual(new Float32Array(original.embedding));
   expect(mapped.valid_from?.toISOString()).toBe(original.valid_from);
-  expect(mapped.valid_until?.toISOString()).toBe(original.valid_until);
-  expect(mapped.expired_at?.toISOString()).toBe(original.expired_at);
+  const until = original.valid_until, expired = original.expired_at;
+  if (typeof until !== 'string' || typeof expired !== 'string') throw new Error('The fixture must retain both original non-null timestamps');
+  expect(mapped.valid_until?.toISOString()).toBe(until);
+  expect(mapped.expired_at?.toISOString()).toBe(expired);
   expect(mapped).toMatchObject({ confidence: .8125, notability: 'high', context: 'Original context', event_type: 'meeting',
     claim_metric: 'sample_count', claim_value: 12.75, claim_unit: 'cells', claim_period: 'daily', source_session: null });
   const appended = appendPreparedFact('Original body', mapped);
