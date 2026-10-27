@@ -4,8 +4,8 @@ import type { GBrainConfig } from '../config.ts';
 import { OperationError } from '../ops/contract.ts';
 import { isDeploymentRuntime } from '../persistence/deployment-runtime.ts';
 
-type Bootstrap = (config: GBrainConfig) => Promise<void>;
-interface Registration { bootstrap: Bootstrap; pending?: Promise<void>; completed: boolean; }
+type Bootstrap = (config: GBrainConfig, clientId: string) => Promise<void>;
+interface Registration { bootstrap: Bootstrap; pending: Map<string, Promise<void>>; }
 const registrations = new WeakMap<BrainEngine, Registration>();
 
 export function registerAutopilotFactBootstrap(engine: BrainEngine, bootstrap: Bootstrap): void {
@@ -16,7 +16,7 @@ export function registerAutopilotFactBootstrap(engine: BrainEngine, bootstrap: B
   if (existing && existing.bootstrap !== bootstrap) {
     throw new OperationError('permission_denied', 'A live autopilot bootstrap cannot be rebound.');
   }
-  if (!existing) registrations.set(engine, { bootstrap, completed: false });
+  if (!existing) registrations.set(engine, { bootstrap, pending: new Map() });
 }
 
 /**
@@ -25,18 +25,22 @@ export function registerAutopilotFactBootstrap(engine: BrainEngine, bootstrap: B
  * Every consumer entry point converges here; no private-family FIFO skipping.
  * An operator fixture may instead install its explicit fact owner directly.
  */
-export async function ensureAutopilotFactBootstrap(engine: BrainEngine, config: GBrainConfig): Promise<void> {
+export async function ensureAutopilotFactBootstrap(engine: BrainEngine, config: GBrainConfig, clientId: string): Promise<void> {
+  if (typeof clientId !== 'string' || !clientId || clientId.length > 255) {
+    throw new OperationError('permission_denied', 'A prepared fact requires its original native service principal.');
+  }
   const registration = registrations.get(engine);
-  if (!registration || registration.completed) return;
-  if (registration.pending) return registration.pending;
-  const pending = Promise.resolve().then(() => registration.bootstrap(config));
-  registration.pending = pending;
+  if (!registration) return;
+  const existing = registration.pending.get(clientId);
+  if (existing) return existing;
+  const pending = Promise.resolve().then(() => registration.bootstrap(config, clientId));
+  registration.pending.set(clientId, pending);
   try {
     await pending;
-    registration.completed = true;
   } finally {
-    registration.pending = undefined;
+    registration.pending.delete(clientId);
   }
-  // The preparer must still verify actual brain ID, owner binding and current
-  // credentials on every call. This completion flag is not authorization.
+  // The factory retains its immutable owner installation but prepares the
+  // original principal's live credential outside the TX on EVERY action.
+  // A successful earlier bootstrap is never cached authorization.
 }
