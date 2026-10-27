@@ -173,7 +173,7 @@ test('read-only observed old claim cannot borrow a replacement claim future leas
   const task = await service().schedule(bearer, input()); const control = await started();
   await control.claim('observed-old-token', 30000, 'default', ['probe']);
   const [observed] = await engine.executeRaw<WorkerControlRow>('SELECT * FROM minion_jobs WHERE id=$1', [task.id]);
-  await engine.executeRaw("UPDATE minion_jobs SET lock_until=clock_timestamp()-interval '1 second' WHERE id=$1", [task.id]);
+  await engine.executeRaw("UPDATE minion_jobs SET lock_until=clock_timestamp()-interval '1 second',max_stalled=2 WHERE id=$1", [task.id]);
   await control.handleStalled(100);
   const replacement = await control.claim('replacement-token', 30000, 'default', ['probe']);
   expect(replacement?.id).toBe(task.id);
