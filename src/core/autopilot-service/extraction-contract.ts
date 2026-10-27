@@ -10,6 +10,47 @@ export const EXTRACTION_OWNER_KIND = 'autopilot_extraction_origin_owner';
 export const EXTRACTION_OWNER_EVENT_KEY_PREFIX = `${EXTRACTION_OWNER_QUEUE}:event:`;
 export const EXTRACTION_OWNER_DOMAIN_KEY_PREFIX = `${EXTRACTION_OWNER_QUEUE}:domain:`;
 export const RESERVED_EXTRACTION_PREFIX = '.gbrain-autopilot-extraction-v1.';
+export const MAX_EXTRACTION_ATTEMPTS = 5;
+export type ExtractionAttempt = 1 | 2 | 3 | 4 | 5;
+export interface ExtractionReplacementInput { previousRequestId: string; newRequestId: string; }
+export interface ExtractionReplacementAuthority {
+  version: 1;
+  method: 'replace-failed-v1';
+  previousJobId: number;
+  previousRequestId: string;
+  inputDigest: string;
+  linkDigest: string;
+}
+export interface ExtractionReplacementRef { previousJobId: number; linkDigest: string; }
+/** Immutable private control lineage, not a completion/receipt ledger. */
+export interface ExtractionReplacementLink {
+  version: 1;
+  protocol: 'native-recovery-origin-owner-v1';
+  sourceId: string;
+  sourceIncarnation: string;
+  deploymentEpoch: string;
+  indexId: number;
+  indexKey: string;
+  eventId: number;
+  eventRecordDigest: string;
+  clientId: string;
+  rootJobId: number;
+  rootRequestId: string;
+  previousJobId: number;
+  previousRequestId: string;
+  previousSnapshotDigest: string;
+  previousOriginDigest: string;
+  previousPlanDigest: string;
+  nextJobId: number;
+  nextRequestId: string;
+  nextSnapshotDigest: string;
+  nextOriginDigest: string;
+  attempt: ExtractionAttempt;
+  previousLinkDigest: string | null;
+  inputDigest: string;
+  input: ExtractionReplacementInput;
+  failureReason: Exclude<Extract<FrozenDiscoveryOutcome, { ok: false }>['reason'], 'origin_resolved'>;
+}
 
 /** Protected deployment configuration, never caller-supplied discovery authority. */
 export interface ExtractionRecipe {
@@ -48,7 +89,7 @@ export interface ExtractionOwnerBinding {
   presenceDigest: string;
   rootJobId: number;
   rootRequestId: string;
-  attempt: 1;
+  attempt: ExtractionAttempt;
 }
 export interface ExtractionAuthority {
   version: 1;
@@ -63,8 +104,9 @@ export interface ExtractionAuthority {
   discoveryVersion?: 2;
   originDigest?: string;
   originFailureId?: number;
-  originAttempt?: 1;
+  originAttempt?: ExtractionAttempt;
   ownership?: ExtractionOwnerBinding;
+  replacement?: ExtractionReplacementAuthority;
 }
 /** Only the authenticated get_page projection enters a provider prompt. */
 interface ExtractionSnapshotData {
@@ -137,4 +179,8 @@ export interface ExtractionProducer {
   renew(bearer: string, lease: Lease): Promise<ExtractionStatus>;
   discover(bearer: string, lease: Lease, signal?: AbortSignal): Promise<ExtractionStatus>;
   status(bearer: string, requestId: string): Promise<ExtractionStatus | null>;
+}
+/** New method is exposed only by the recovery-v2 factory after full wiring. */
+export interface RealtimeRecoveryProducer extends ExtractionProducer {
+  replaceFailed(bearer: string, input: ExtractionReplacementInput): Promise<ExtractionStatus>;
 }
