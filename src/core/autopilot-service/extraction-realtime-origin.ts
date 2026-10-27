@@ -8,6 +8,13 @@ import type { ExtractionSnapshot } from './extraction-contract.ts';
 import { EXTRACTION_QUEUE, ExtractionIntegrityError, extractionScalar, MAX_ARTIFACT_BYTES, readExtractionArtifact, SNAPSHOT_FILE } from './extraction-plan.ts';
 
 export const REALTIME_RECOVERY_TASK = 'realtime-absorb-recovery-v2';
+export const REALTIME_RECOVERED_V2 = 'facts:absorb-recovered-v2';
+/** Fixed alias f; v2 timestamps NEVER cover another failure on the same slug. */
+export const REALTIME_UNRESOLVED_FAILURE_SQL = `NOT EXISTS (
+  SELECT 1 FROM ingest_log r WHERE r.source_id=f.source_id AND (
+    (r.source_type='facts:absorb-recovered' AND r.source_ref=f.source_ref AND r.created_at>=f.created_at)
+    OR (r.source_type='facts:absorb-recovered-v2' AND r.source_ref=
+      (SELECT incarnation::text FROM sources WHERE id=f.source_id)||':'||f.id::text)))`;
 export interface RealtimeRecoveryOrigin {
   version: 2;
   producer: typeof REALTIME_RECOVERY_TASK;
@@ -85,8 +92,7 @@ export async function captureRealtimeRecoveryOrigin(tx: BrainEngine, snapshot: E
   if (!await isFactsExtractionEnabled(tx)) throw new OperationError('extraction_disabled', 'Automatic extraction is currently disabled; no native origin was captured.');
   const [row] = await tx.executeRaw<FailureRow>(`SELECT ${failureColumns} FROM ingest_log f
     WHERE f.source_id=$1 AND f.source_ref=$2 AND f.source_type='facts:absorb'
-      AND NOT EXISTS (SELECT 1 FROM ingest_log r WHERE r.source_type='facts:absorb-recovered'
-        AND r.source_id=f.source_id AND r.source_ref=f.source_ref AND r.created_at>=f.created_at)
+      AND ${REALTIME_UNRESOLVED_FAILURE_SQL}
     ORDER BY f.created_at DESC,f.id DESC LIMIT 1 FOR UPDATE OF f`, [snapshot.sourceId, snapshot.slug]);
   if (!row) throw new OperationError('recovery_origin_missing', 'No unresolved native facts absorption failure names this source page.');
   let failure;
@@ -146,10 +152,60 @@ export async function realtimeRecoveryOriginResolved(tx: BrainEngine, snapshot: 
     throw new RealtimeOriginChangedError('origin_changed');
   }
   if (digest(current) !== digest(origin.failure)) throw new RealtimeOriginChangedError('origin_changed');
-  const resolved = await tx.executeRaw(`SELECT 1 FROM ingest_log r WHERE r.source_type='facts:absorb-recovered'
-    AND r.source_id=$1 AND r.source_ref=$2 AND r.created_at>=$3::timestamptz LIMIT 1`,
-    [snapshot.sourceId, snapshot.slug, origin.failure.createdAt]);
-  return resolved.length > 0;
+  const unresolved = await tx.executeRaw(`SELECT 1 FROM ingest_log f WHERE f.id=$1
+    AND f.source_id=$2 AND ${REALTIME_UNRESOLVED_FAILURE_SQL}`, [origin.failure.id, snapshot.sourceId]);
+  return unresolved.length === 0;
+}
+
+/**
+ * Factory-only completion helper. Caller has verified the complete native
+ * receipt roster and current S/A/J ownership in this SAME write transaction.
+ * This function is not a public operation or a credential/receipt substitute.
+ * The caller must leave its parent pending while more=true.
+ */
+export async function appendExactRecoveryAcknowledgments(tx: BrainEngine, snapshot: ExtractionSnapshot,
+  proof: { parentJobId: number; planDigest: string }): Promise<{ acknowledged: number; more: boolean }> {
+  validateRealtimeRecoveryOrigin(snapshot);
+  if (snapshot.version !== 2 || !Number.isSafeInteger(proof.parentJobId) || proof.parentJobId < 1
+    || !/^[a-f0-9]{64}$/.test(proof.planDigest)) throw new ExtractionIntegrityError();
+  const origin = snapshot.origin;
+  const [source] = await tx.executeRaw<{ incarnation: string; archived: boolean }>(
+    'SELECT incarnation,archived FROM sources WHERE id=$1', [snapshot.sourceId]);
+  if (!source || source.archived || source.incarnation !== snapshot.sourceIncarnation) {
+    throw new OperationError('source_changed', 'The original recovery source changed before acknowledgment.');
+  }
+  const candidates = await tx.executeRaw<{ id: number }>(`SELECT f.id FROM ingest_log f
+    WHERE f.source_id=$1 AND f.source_ref=$2 AND f.source_type='facts:absorb'
+      AND f.id<=$3 AND f.created_at<=$4::timestamptz AND ${REALTIME_UNRESOLVED_FAILURE_SQL}
+    ORDER BY f.id LIMIT 257`, [snapshot.sourceId, snapshot.slug, origin.cutoff.failureId, origin.cutoff.createdAt]);
+  const selected = candidates.slice(0, 256).map(r => Number(r.id));
+  // Include original E in the same ascending lock set. Taking original first
+  // and then older events could deadlock overlapping cutoff acknowledgments.
+  const ids = [...new Set([...selected, origin.failure.id])].sort((a, b) => a - b);
+  const locked = await tx.executeRaw<FailureRow>(`SELECT ${failureColumns} FROM ingest_log f
+    WHERE f.id=ANY($1::integer[]) AND f.source_id=$2 AND f.source_type='facts:absorb'
+    ORDER BY f.id FOR UPDATE OF f`, [ids, snapshot.sourceId]);
+  const captured = locked.find(r => Number(r.id) === origin.failure.id);
+  if (!captured || digest(failureProjection(captured)) !== digest(origin.failure)) throw new RealtimeOriginChangedError('origin_changed');
+  let acknowledged = 0;
+  for (const id of selected) {
+    const row = locked.find(r => Number(r.id) === id);
+    if (!row || row.source_ref !== snapshot.slug || row.created_at > origin.cutoff.createdAt) throw new ExtractionIntegrityError();
+    // Fresh statement after E locks: another valid parent may have committed an
+    // acknowledgment while this transaction waited. Never overwrite that row.
+    const unresolved = await tx.executeRaw(`SELECT 1 FROM ingest_log f WHERE f.id=$1
+      AND f.source_id=$2 AND ${REALTIME_UNRESOLVED_FAILURE_SQL}`, [id, snapshot.sourceId]);
+    if (!unresolved.length) continue;
+    const record = failureProjection(row);
+    await tx.executeRaw(`INSERT INTO ingest_log(source_id,source_type,source_ref,pages_updated,summary)
+      VALUES($1,$2,$3,$4::text::jsonb,$5)`, [snapshot.sourceId, REALTIME_RECOVERED_V2,
+      `${snapshot.sourceIncarnation}:${id}`, JSON.stringify([snapshot.slug]), JSON.stringify({
+        version: 2, protocol: 'exact-native-recovery-ack-v2', failureId: id, failureRecordDigest: record.recordDigest,
+        sourceIncarnation: snapshot.sourceIncarnation, parentJobId: proof.parentJobId,
+        snapshotDigest: digest(snapshot), planDigest: proof.planDigest, cutoff: origin.cutoff })]);
+    acknowledged++;
+  }
+  return { acknowledged, more: candidates.length > selected.length };
 }
 
 /** Explicit NEW replacement intent only. Caller holds S/A/old-J/P; validate and
