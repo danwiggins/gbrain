@@ -12,6 +12,8 @@ export interface WriteAuthority {
   autoLinkTrusted?: boolean;
   /** Code-owned trusted maintenance, never synthesized from an ordinary operation body. */
   retrievalMaintenance?: { version: 1; planSha256: string };
+  /** Private server-owned extraction family, never supplied through ordinary ops. */
+  preparedFact?: import('./extracted-fact-contract.ts').PreparedFactAuthority;
   restrictedNamespace?: boolean;
   sourceId: string;
   sourceIncarnation: string;

@@ -2,10 +2,11 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { BrainEngine } from '../engine.ts';
 import type { FrozenExtractedFact } from '../autopilot-service/extraction-contract.ts';
 import { OperationError } from '../ops/contract.ts';
-import type { WriteAuthority } from './model.ts';
+import type { SqlEngine, WriteAuthority } from './model.ts';
 import type { WriteReceipt } from './types.ts';
 import { isDeploymentRuntime } from './deployment-runtime.ts';
 import { requireUuid } from './digest.ts';
+import { digest } from './digest.ts';
 
 export const PREPARED_FACT_OPERATION = 'extract_facts';
 export const PREPARED_FACT_FILE = '.gbrain-autopilot-extraction-v1.prepared-fact-v1.json';
@@ -47,6 +48,11 @@ export interface InstalledFactOwner { readonly owner: PreparedFactOwner; readonl
 interface RegisteredFactOwner extends InstalledFactOwner { readonly registration: PreparedFactOwner; }
 const owners = new WeakMap<BrainEngine, RegisteredFactOwner>();
 const admission = new AsyncLocalStorage<PreparedFactAuthority>();
+interface PrivatePublication {
+  engine: SqlEngine; authority: PreparedFactAuthority; intent: PreparedFactIntent;
+  targetRevision: string; privatePagesAllowed: boolean;
+}
+const privatePublication = new AsyncLocalStorage<PrivatePublication>();
 export class PreparedFactPermitUnavailableError extends OperationError {
   constructor() { super('owner_unavailable', 'The original prepared fact is parked pending its protected execution permit.'); }
 }
@@ -86,3 +92,36 @@ export function withPreparedFactAdmission<T>(authority: PreparedFactAuthority, r
   return admission.run(authority, run);
 }
 export function currentPreparedFactAdmission(): PreparedFactAuthority | undefined { return admission.getStore(); }
+
+/** A retained JSON marker alone never grants private access. */
+export function withPreparedFactVisibility<T>(engine: SqlEngine, authority: PreparedFactAuthority,
+  intent: PreparedFactIntent, verified: FactoryVerifiedPublication, run: () => Promise<T>,
+  targetRevision = intent.expected_revision): Promise<T> {
+  if (verified.bindingDigest !== authority.bindingDigest || digest(verified.sourceDependency) !== digest(intent.sourceDependency)) {
+    throw new OperationError('permission_denied', 'The protected prepared-fact dependency changed.');
+  }
+  return privatePublication.run({ engine, authority, intent, targetRevision, privatePagesAllowed: verified.privatePagesAllowed }, run);
+}
+export async function permitsPreparedFactPrivatePage(engine: SqlEngine, authority: WriteAuthority, slug: string): Promise<boolean> {
+  const context = privatePublication.getStore();
+  const retained = authority.preparedFact;
+  if (!context || context.engine !== engine || !context.privatePagesAllowed || !retained
+    || digest(retained) !== digest(context.authority) || authority.principal.kind !== 'oauth_client'
+    || authority.principal.id !== context.intent.client_id || authority.sourceId !== context.intent.source_id
+    || authority.sourceIncarnation !== context.intent.source_incarnation) return false;
+  const target = slug === context.intent.slug ? { pageId: context.intent.page_id, revision: context.targetRevision }
+    : slug === context.intent.sourceDependency.slug ? context.intent.sourceDependency : null;
+  if (!target) return false;
+  const [row] = await engine.executeRaw(`SELECT 1 FROM pages p JOIN sources s ON s.id=p.source_id
+    WHERE p.source_id=$1 AND p.slug=$2 AND p.id=$3 AND p.knowledge_revision=$4::uuid
+      AND s.incarnation=$5::uuid AND p.deleted_at IS NULL AND NOT s.archived`,
+  [authority.sourceId, slug, target.pageId, target.revision, authority.sourceIncarnation]);
+  return !!row;
+}
+export function assertPreparedFactAdmission(principal: WriteAuthority['principal'], authority: WriteAuthority): void {
+  const active = currentPreparedFactAdmission();
+  if (!active || !authority.preparedFact || digest(active) !== digest(authority.preparedFact)
+    || principal.kind !== 'oauth_client' || principal.id !== authority.principal.id || authority.remote !== true) {
+    throw new OperationError('permission_denied', 'Prepared facts require their protected native admission context.');
+  }
+}

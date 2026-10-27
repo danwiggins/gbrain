@@ -41,7 +41,9 @@ test('prepared mapping and fence preserve original semantic metadata without cha
   expect(mapped).toMatchObject({ confidence: .8125, notability: 'high', context: 'Original context', event_type: 'meeting',
     claim_metric: 'sample_count', claim_value: 12.75, claim_unit: 'cells', claim_period: 'daily', source_session: null });
   const appended = appendPreparedFact('Original body', mapped);
-  expect(parseFactsFence(appended.body).facts[0]).toMatchObject({ claim: original.fact, confidence: .8125,
+  // The existing text fence has two-decimal confidence; the original wire and
+  // actual native fact row above/below retain the full value independently.
+  expect(parseFactsFence(appended.body).facts[0]).toMatchObject({ claim: original.fact, confidence: .81,
     notability: 'high', visibility: 'private', context: 'Original context', active: false,
     claimMetric: 'sample_count', claimValue: 12.75, claimUnit: 'cells', claimPeriod: 'daily' });
 });
