@@ -1031,11 +1031,11 @@ export async function runJobs(engineOrNull: BrainEngine | null, args: string[]):
       const report = await queue.pruneWithReport({ olderThan: new Date(Date.now() - days * 86400000), dryRun });
       const count = dryRun ? report.eligible : report.deleted;
       if (dryRun) {
-        console.log(`[dry-run] Would prune ${count} jobs older than ${days} days. Nothing deleted.`);
+        console.log(`[dry-run] Would prune ${count} jobs in this bounded batch with effective cutoff ${report.scope.cutoff}. Nothing deleted.`);
       } else {
-        console.log(`Pruned ${count} jobs older than ${days} days.`);
+        console.log(`Pruned ${count} jobs in this bounded batch with effective cutoff ${report.scope.cutoff}.`);
       }
-      console.log(`Retention batch: ${report.status}; visited ${report.visited}, candidates ${report.scanned}, eligible ${report.eligible}, deleted ${report.deleted}, excluded ${JSON.stringify(report.excluded)}; more ID scope ${report.remaining ? 'yes' : 'no'}, cursor ${report.nextCursorId}.`);
+      console.log(`Retention batch: ${report.status}; ID range (${report.scope.afterId}, ${report.scope.throughId}]; visited ${report.visited}, candidates ${report.scanned}, eligible ${report.eligible}, deleted ${report.deleted}, excluded ${JSON.stringify(report.excluded)}; more ID scope ${report.remaining ? 'yes' : 'no'}, cursor ${report.nextCursorId}.`);
       break;
     }
 

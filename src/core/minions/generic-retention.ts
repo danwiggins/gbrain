@@ -141,8 +141,10 @@ export async function pruneGenericBatch(engine: BrainEngine, opts: GenericPruneO
       const reason = classify(row);
       if (reason) report.excluded[reason]++; else originals.set(row.id, row);
     }
+    // A preview is advisory and must work in a real READ ONLY transaction.
+    // Actual deletion still locks and rechecks the same targets in ID order.
     const locked = originals.size ? await tx.executeRaw<Candidate>(`SELECT ${META} FROM minion_jobs
-      WHERE id=ANY($1::int[]) AND status=ANY($2::text[]) AND updated_at<$3::text::timestamptz ORDER BY id FOR UPDATE`,
+      WHERE id=ANY($1::int[]) AND status=ANY($2::text[]) AND updated_at<$3::text::timestamptz ORDER BY id${dryRun ? '' : ' FOR UPDATE'}`,
     [[...originals.keys()], statuses, report.scope.cutoff]) : [];
     // Each source-owned reference table is probed once for this bounded ID
     // set. DISTINCT limits each arm to256 narrow IDs, rather than256 repeated
@@ -198,7 +200,7 @@ export async function pruneGenericBatch(engine: BrainEngine, opts: GenericPruneO
     // Intentional holds are normal retained counts, not an endless warning.
     // Incomplete means the admitted range still has unvisited IDs; schema,
     // driver and policy failures already throw and roll back the transaction.
-    if (report.remaining) report.status = 'incomplete';
+    if (report.remaining && !dryRun) report.status = 'incomplete';
     if (report.scanned !== report.eligible + Object.values(report.excluded).reduce((a, b) => a + b, 0)) refuse();
     return report;
   });
