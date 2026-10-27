@@ -14,8 +14,11 @@ export function originalReplacementInput(raw: ExtractionReplacementInput): Reado
     const fields = Object.getOwnPropertyDescriptors(raw);
     if (Object.values(fields).some(field => !field.enumerable || !('value' in field)
       || typeof field.value !== 'string' || field.value.length !== 36)) return invalid();
-    const previousRequestId = requireUuid(fields.previousRequestId.value);
-    const newRequestId = requireUuid(fields.newRequestId.value);
+    const previousValue = fields.previousRequestId.value;
+    const newValue = fields.newRequestId.value;
+    if (typeof previousValue !== 'string' || typeof newValue !== 'string') return invalid();
+    const previousRequestId = requireUuid(previousValue);
+    const newRequestId = requireUuid(newValue);
     if (previousRequestId === newRequestId) return invalid();
     return Object.freeze({ previousRequestId, newRequestId });
   } catch (error) {
