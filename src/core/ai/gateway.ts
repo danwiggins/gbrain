@@ -1917,6 +1917,8 @@ export interface EmbedOpts {
   splitOnTokenLimit?: boolean;
   /** Awaited before EVERY provider send (each pre-split sub-batch); a throw stops before that send. */
   beforeSend?: (texts: number) => Promise<void>;
+  /** Called synchronously at the transport call itself (the send is now in flight). */
+  onSend?: (texts: number) => void;
 }
 
 export async function embed(texts: string[], opts?: EmbedOpts): Promise<Float32Array[]> {
@@ -2174,7 +2176,7 @@ async function embedSubBatch(
       maxInputTokens: recipe.touchpoints.embedding?.max_batch_tokens
         ?? (recipe.touchpoints.embedding?.max_input_tokens?.[modelId] !== undefined
           ? recipe.touchpoints.embedding.max_input_tokens[modelId]! * texts.length : undefined),
-      maxOutputTokens: 0 }, () => _embedTransport({
+      maxOutputTokens: 0 }, () => (opts?.onSend?.(texts.length), _embedTransport)({
       model,
       values: texts,
       providerOptions: providerOpts,

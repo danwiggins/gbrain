@@ -17,14 +17,15 @@ import { buildRebuildPlan, writePlan, type RebuildDriver } from '../core/retriev
 import { runRebuildWindow } from '../core/retrieval-rebuild/execute.ts';
 import { readReadiness } from '../core/retrieval-rebuild/inventory.ts';
 import { configuredProfile } from '../core/retrieval-rebuild/profile.ts';
-import { cumulativeUsd, loadJournal, openReservations, stateDir } from '../core/retrieval-rebuild/state.ts';
+import { cumulativeUsd, loadJournal, openReservations, quarantinedPages, stateDir } from '../core/retrieval-rebuild/state.ts';
 
 export const RETRIEVAL_REBUILD_HELP = `Usage:
   gbrain retrieval-rebuild plan   --state-dir <abs-dir> [--adopt-old-vectors --assume-old-context-plain] [--price-model <provider:model,...>]
                                   [--sources <id,...>] [--driver-manifest <abs> [--source-archive <abs>]] [--allow-dirty]
   gbrain retrieval-rebuild run    --state-dir <abs-dir> --plan-sha256 <hex> --max-usd <usd> --max-minutes <n>
                                   [--window-max-usd <usd>] [--batch-size <n>] [--pace <off|gentle|balanced|aggressive>]
-                                  [--retry-ambiguous] [--driver-manifest <abs> [--source-archive <abs>]] [--allow-dirty]
+                                  [--retry-ambiguous] [--quarantine <slug|source:slug,...>]
+                                  [--driver-manifest <abs> [--source-archive <abs>]] [--allow-dirty]
   gbrain retrieval-rebuild status --state-dir <abs-dir>
 
 plan    Offline: counts the activation-held backlog, prices it with the configured cost
@@ -37,14 +38,15 @@ run     One execution window under a hard cumulative USD cap (--max-usd, per pla
 status  Read-only readiness proof plus journal spend.
 Adoption of pre-migration vectors is OFF unless the plan was written with --adopt-old-vectors, which
 also requires --assume-old-context-plain (the owner's assertion; no stored column records it).
-A page whose earlier dispatch has no settlement is never re-sent unless --retry-ambiguous is given.`;
+A page whose earlier dispatch has no settlement is never re-sent unless --retry-ambiguous is given;
+a token-limit rejection is never retried: --quarantine excludes that target (receipted) so the plan can complete.`;
 
 const VALUE_FLAGS = new Set(['--state-dir', '--plan-sha256', '--max-usd', '--window-max-usd', '--max-minutes', '--batch-size',
-  '--pace', '--price-model', '--sources', '--driver-manifest', '--source-archive']);
+  '--pace', '--price-model', '--sources', '--driver-manifest', '--source-archive', '--quarantine']);
 const BOOL_FLAGS = new Set(['--adopt-old-vectors', '--assume-old-context-plain', '--retry-ambiguous', '--allow-dirty', '--json']);
 const ALLOWED: Record<string, string[]> = {
   plan: ['--state-dir', '--adopt-old-vectors', '--assume-old-context-plain', '--price-model', '--sources', '--driver-manifest', '--source-archive', '--allow-dirty', '--json'],
-  run: ['--state-dir', '--plan-sha256', '--max-usd', '--window-max-usd', '--max-minutes', '--batch-size', '--pace', '--retry-ambiguous',
+  run: ['--state-dir', '--plan-sha256', '--max-usd', '--window-max-usd', '--max-minutes', '--batch-size', '--pace', '--retry-ambiguous', '--quarantine',
     '--driver-manifest', '--source-archive', '--allow-dirty', '--json'],
   status: ['--state-dir', '--json'],
 };
@@ -102,7 +104,8 @@ export async function runRetrievalRebuildCli(engine: BrainEngine, args: string[]
         sources: list(values['--sources']), priceModels: list(values['--price-model']), pricingOverrides: await loadPricingOverrides(engine) });
       const written = writePlan(dir, plan);
       const { targets: _targets, ...summary } = plan;
-      await writeStdoutFinal(JSON.stringify({ status: 'planned', plan_path: written.path, plan_sha256: written.sha256, ...summary }, null, 2) + '\n');
+      await writeStdoutFinal(JSON.stringify({ status: 'planned', plan_path: written.path, plan_sha256: written.sha256,
+        adoption_assertion_scope: plan.adoption.assertion_scope, ...summary }, null, 2) + '\n');
       return;
     }
     if (sub === 'status') {
@@ -115,7 +118,7 @@ export async function runRetrievalRebuildCli(engine: BrainEngine, args: string[]
       const readiness = await readReadiness(engine, profile, { sources: plan ? [...new Set<string>(plan.targets.map((t: [string]) => t[0]))] : null });
       await writeStdoutFinal(JSON.stringify({ status: 'status', plan_sha256: planSha, targets: plan?.targets.length ?? null,
         adoption: plan?.adoption ?? null, windows: journal?.windows ?? 0, cumulative_policy_usd: journal ? cumulativeUsd(journal) : 0,
-        unsettled_reservations: journal?.unsettled.length ?? 0, ambiguous_attempts: journal ? openReservations(journal) : [], pages_installed: journal?.installedPages ?? 0,
+        unsettled_reservations: journal?.unsettled.length ?? 0, ambiguous_attempts: journal ? openReservations(journal) : [], quarantined_pages: journal ? [...quarantinedPages(journal)] : [], pages_installed: journal?.installedPages ?? 0,
         adopted_chunks: journal?.adoptedChunks ?? 0, reembedded_chunks: journal?.embeddedChunks ?? 0,
         completion: existsSync(join(dir, 'completion.json')), readiness }, null, 2) + '\n');
       return;
@@ -127,7 +130,7 @@ export async function runRetrievalRebuildCli(engine: BrainEngine, args: string[]
         maxUsd: num(values['--max-usd'], '--max-usd', true)!, windowMaxUsd: num(values['--window-max-usd'], '--window-max-usd', false),
         maxMinutes: num(values['--max-minutes'], '--max-minutes', true)!, batchSize: num(values['--batch-size'], '--batch-size', false),
         driver: rebuildDriver(values, flags.has('--allow-dirty')), config: loadConfig(), readConfig: loadConfig,
-        retryAmbiguous: flags.has('--retry-ambiguous'), pricingOverrides: await loadPricingOverrides(engine),
+        retryAmbiguous: flags.has('--retry-ambiguous'), quarantine: list(values['--quarantine']), pricingOverrides: await loadPricingOverrides(engine),
         pacer, signal: abort.signal });
       await writeStdoutFinal(JSON.stringify({ status: result.completion ? 'complete' : 'window_ended', stop_reason: result.stopReason,
         receipt_path: result.receiptPath, receipt_sha256: result.receiptSha256, completion: result.completion, receipt: result.receipt }, null, 2) + '\n');

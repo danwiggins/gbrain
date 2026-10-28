@@ -80,13 +80,19 @@ export interface LockHeartbeat { readonly signal: AbortSignal; lost(): boolean;
 export function startLockHeartbeat(locks: HeldLocks, opts: { intervalMs?: number; tickTimeoutMs?: number } = {}): LockHeartbeat {
   const abort = new AbortController();
   let last = locks.acquiredAt, lost = false, inFlight: Promise<void> | null = null;
+  // The refresh itself can outlive the per-tick timeout (PGLite ignores the
+  // cancellation signal): every issued refresh is drained before release.
+  const outstanding = new Set<Promise<unknown>>();
   const fail = () => { lost = true; abort.abort(new OperationError('lock_lost', 'A rebuild source lock could not be refreshed.')); };
   const tick = async () => {
     const issued = Date.now();
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(), opts.tickTimeoutMs ?? 30_000);
     try {
-      const ok = await Promise.race([locks.refresh(timeout.signal),
+      const refresh = locks.refresh(timeout.signal);
+      const tracked = refresh.catch(() => false).finally(() => outstanding.delete(tracked));
+      outstanding.add(tracked);
+      const ok = await Promise.race([refresh,
         new Promise<boolean>(resolve => timeout.signal.addEventListener('abort', () => resolve(false), { once: true }))]);
       if (ok) last = issued; else fail();
     } catch { fail(); } finally { clearTimeout(timer); }
@@ -96,14 +102,14 @@ export function startLockHeartbeat(locks: HeldLocks, opts: { intervalMs?: number
     inFlight = tick().finally(() => { inFlight = null; });
   }, opts.intervalMs ?? Math.floor(LOCK_TTL_MS / 3));
   return { signal: abort.signal, lost: () => lost, lastOk: () => last,
-    stop: async () => { clearInterval(interval); if (inFlight) await inFlight; } };
+    stop: async () => { clearInterval(interval); if (inFlight) await inFlight; await Promise.allSettled([...outstanding]); } };
 }
 
 function staleHint(path: string): string {
   let holder: { pid?: unknown; host?: unknown } = {};
   try { holder = JSON.parse(readFileSync(path, 'utf8')); } catch { /* unreadable: say so below */ }
   const base = `${path} exists: another run holds this state directory, or a crashed run left it.`;
-  if (holder.host !== hostname() || !Number.isSafeInteger(holder.pid)) {
+  if (holder.host !== hostname() || !Number.isSafeInteger(holder.pid) || (holder.pid as number) <= 0) {
     return `${base} It was written on another host or is unreadable; verify no run is active there, then remove it.`;
   }
   try { process.kill(holder.pid as number, 0); return `${base} Its pid ${holder.pid} is alive on this host: a run is active.`; }

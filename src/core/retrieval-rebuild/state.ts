@@ -107,10 +107,20 @@ export const cumulativeUsd = (j: JournalState) => j.settledUsd + j.unsettledUsd;
 /** Reservations with no settlement: a dispatch whose outcome is unknown (crash
  * between reservation and settlement). Their spend is counted; they are never
  * re-sent automatically. */
-export function openReservations(j: JournalState): Array<{ seq: number; page_id: number; revision: string; estimate_usd: number; window: number }> {
+export interface OpenReservation { seq: number; page_id: number; revision: string; estimate_usd: number; window: number;
+  /** From the failing path's 'open' record; null after a process crash (no record). */
+  error_class: string | null }
+export function openReservations(j: JournalState): OpenReservation[] {
   const open = new Set(j.unsettled);
+  const cls = new Map(j.records.filter(r => r.kind === 'open').map(r => [Number(r.reserve_seq), String(r.error_class ?? r.error ?? '')]));
   return j.records.filter(r => r.kind === 'reserve' && open.has(r.seq))
-    .map(r => ({ seq: r.seq, page_id: Number(r.page_id), revision: String(r.revision), estimate_usd: Number(r.estimate_usd), window: r.window }));
+    .map(r => ({ seq: r.seq, page_id: Number(r.page_id), revision: String(r.revision), estimate_usd: Number(r.estimate_usd), window: r.window,
+      error_class: cls.get(r.seq) ?? null }));
+}
+
+/** Pages an operator quarantined (receipted); never dispatched again under this plan. */
+export function quarantinedPages(j: JournalState): Set<number> {
+  return new Set(j.records.filter(r => r.kind === 'page' && r.outcome === 'quarantined').map(r => Number(r.page_id)));
 }
 
 /** Truncate ONLY the torn suffix in place; the durable prefix is never rewritten.

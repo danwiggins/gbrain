@@ -21,7 +21,7 @@ import type { BrainEngine } from '../engine.ts';
 import type { GBrainConfig } from '../config.ts';
 import type { ChunkInput } from '../types.ts';
 import { BudgetExhausted, BudgetTracker, isModelPriceable, type PricingOverrides } from '../budget/budget-tracker.ts';
-import { withBudgetTracker } from '../ai/gateway.ts';
+import { isTokenLimitError, withBudgetTracker } from '../ai/gateway.ts';
 import { installPageEmbeddings, installPageProjection, projectionChunkInputs, readProjectionSnapshot, type ProjectionSnapshot } from '../page-state/projections.ts';
 import { PageRevisionConflictError } from '../page-state/types.ts';
 import { wrapChunkTextsForStoredMode } from '../embedding-context.ts';
@@ -34,7 +34,7 @@ export { REBUILD_STATUS_KEY };
 import { readReadiness, unverifiedChunkIndexes, type PlanTarget, type Readiness } from './inventory.ts';
 import { applyAdoption, noRefusals, readOldChunks, type AdoptionRefusals } from './adoption.ts';
 import { acquireRebuildLocks, acquireStateLock, assertRebuildPause, liveWriterLocks, LOCK_TTL_MS, startLockHeartbeat, type LockHeartbeat } from './preconditions.ts';
-import { appendJournal, COMPLETION_FORMAT, cumulativeUsd, journalDigest, loadJournal, openReservations, readPinned, stateDir, WINDOW_FORMAT, writeOnce, type JournalState } from './state.ts';
+import { appendJournal, COMPLETION_FORMAT, cumulativeUsd, journalDigest, loadJournal, openReservations, quarantinedPages, readPinned, stateDir, WINDOW_FORMAT, writeOnce, type JournalState } from './state.ts';
 import type { RebuildDriver, RebuildPlan } from './plan.ts';
 import { PLAN_FORMAT } from './state.ts';
 
@@ -47,35 +47,41 @@ export interface RunOptions {
   stateDir: string; planSha256: string; maxUsd: number; windowMaxUsd?: number; maxMinutes: number;
   batchSize?: number; driver: RebuildDriver; config: GBrainConfig | null; pricingOverrides?: PricingOverrides;
   pacer?: DbPacer; signal?: AbortSignal;
-  /** Re-send pages whose earlier dispatch has no settlement (recorded in the receipt). */
+  /** Re-send pages whose earlier dispatch has no settlement (recorded in the receipt).
+   * Never applies to a deterministic token-limit rejection: quarantine those. */
   retryAmbiguous?: boolean;
+  /** Plan target slugs (or source:slug) the operator excludes from this plan, receipted. */
+  quarantine?: string[];
   /** Re-read the file-plane pause before each paid dispatch (CLI: loadConfig). Defaults to `config`. */
   readConfig?: () => GBrainConfig | null;
   /** Failure-boundary injection and clock/heartbeat seams for tests; production never supplies them. */
   boundary?: (name: 'after_projection' | 'after_reserve' | 'after_dispatch' | 'after_install') => Promise<void> | void;
   heartbeatMs?: number; lockTtlMs?: number; now?: () => number;
 }
-type Outcome = 'installed' | 'already_ready' | 'superseded' | 'paid_not_installed' | 'ambiguous_attempt';
+type Outcome = 'installed' | 'already_ready' | 'superseded' | 'paid_not_installed' | 'ambiguous_attempt' | 'quarantined';
 interface Counts { installed: number; already_ready: number; superseded: number; paid_not_installed: number; ambiguous_attempt: number;
-  ambiguous_retried: number; ambiguous_resolved: number; adopted_chunks: number; embedded_chunks: number; adoption_refusals: AdoptionRefusals; provider_dispatches: number }
+  ambiguous_retried: number; ambiguous_resolved: number; retry_refused_token_limit: number; quarantined: number; adopted_chunks: number; embedded_chunks: number; adoption_refusals: AdoptionRefusals; provider_dispatches: number }
 
 const refuse = (code: string, message: string): never => { throw new OperationError(code, message); };
 const finite = (n: unknown, max: number) => typeof n === 'number' && Number.isFinite(n) && n > 0 && n <= max;
 
 interface Ctx { engine: BrainEngine; plan: RebuildPlan; planSha: string; profile: RebuildProfile; journal: JournalState; window: number;
   tracker: BudgetTracker; cap: number; cpt: number; pacer: DbPacer; opts: RunOptions; counts: Counts;
-  heartbeat: LockHeartbeat; signal: AbortSignal; sources: string[]; ambiguous: Map<number, ReturnType<typeof openReservations>> }
+  heartbeat: LockHeartbeat; signal: AbortSignal; sources: string[]; ambiguous: Map<number, ReturnType<typeof openReservations>>;
+  quarantined: Set<number>; quarantineNow: Set<number> }
 
-/** Re-proven before every seal and before EVERY provider send: lock (freshness
- * only for spend), pause switch, no live cycle/sync writer, operator abort. */
-async function dispatchGate(ctx: Ctx, opts: { freshness?: boolean } = {}): Promise<StopReason | null> {
-  if (ctx.heartbeat.lost()) return 'lock_lost';
-  if (opts.freshness !== false && Date.now() - ctx.heartbeat.lastOk() >= (ctx.opts.lockTtlMs ?? LOCK_TTL_MS)) return 'lock_lost';
+/** Re-proven before every seal and before EVERY provider send: lock refreshed
+ * within its TTL, pause switch, no live cycle/sync writer, operator abort. */
+async function dispatchGate(ctx: Ctx): Promise<StopReason | null> {
+  if (ctx.heartbeat.lost() || Date.now() - ctx.heartbeat.lastOk() >= (ctx.opts.lockTtlMs ?? LOCK_TTL_MS)) return 'lock_lost';
   try { assertRebuildPause(ctx.opts.readConfig ? ctx.opts.readConfig() : ctx.opts.config); } catch { return 'autopilot_unpaused'; }
   if ((await liveWriterLocks(ctx.engine, ctx.sources)).length) return 'writer_active';
   if (ctx.opts.signal?.aborted) return 'aborted';
   return null;
 }
+
+/** Cancellation observed after a provider response (abort or lost lock). */
+const halted = (ctx: Ctx): StopReason | null => ctx.heartbeat.lost() ? 'lock_lost' : ctx.opts.signal?.aborted ? 'aborted' : null;
 
 /** Thrown by the per-send hook: the gate refused before that send. */
 class GateStop extends Error { constructor(readonly reason: StopReason) { super(`dispatch gate: ${reason}`); } }
@@ -122,7 +128,7 @@ async function rebuildProjection(ctx: Ctx, target: PlanTarget): Promise<{ adopte
     for (const [field, n] of Object.entries(result.refusals)) ctx.counts.adoption_refusals[field as keyof AdoptionRefusals] += n;
   }
   // Sealing is free but still a derived write: no seal once the window lost its guard.
-  const gate = await dispatchGate(ctx, { freshness: false });
+  const gate = await dispatchGate(ctx);
   if (gate) return gate;
   try {
     // The installer CAS binds the exact old chunk set (identity, text, embedding
@@ -139,6 +145,14 @@ async function rebuildProjection(ctx: Ctx, target: PlanTarget): Promise<{ adopte
 async function rebuildTarget(ctx: Ctx, target: PlanTarget): Promise<Outcome | StopReason> {
   const [sourceId, slug, pageId, revision] = target;
   const superseded = (): Outcome => { retireOpen(ctx, pageId, false, 'retired_superseded'); return 'superseded'; };
+  if (ctx.quarantined.has(pageId)) return 'quarantined';
+  if (ctx.quarantineNow.has(pageId)) {
+    retireOpen(ctx, pageId, false, 'retired_quarantined');
+    appendJournal(ctx.journal, { kind: 'page', plan_sha256: ctx.planSha, window: ctx.window, page_id: pageId, revision,
+      outcome: 'quarantined', source_id: sourceId, slug });
+    ctx.quarantined.add(pageId);
+    return 'quarantined';
+  }
   const row = await pageRow(ctx.engine, sourceId, slug);
   if (!row || row.deleted || row.id !== pageId || row.rev !== revision) return superseded();
   let projected = false;
@@ -176,6 +190,8 @@ async function rebuildTarget(ctx: Ctx, target: PlanTarget): Promise<Outcome | St
   // vendor charge) is unknown. Never re-send it unless the operator asked.
   const open = ctx.ambiguous.get(pageId);
   if (open?.length && !ctx.opts.retryAmbiguous) return 'ambiguous_attempt';
+  // A token-limit rejection repeats deterministically: re-sending only pays again.
+  if (open?.some(r => r.error_class === 'token_limit')) { ctx.counts.retry_refused_token_limit++; return 'ambiguous_attempt'; }
   // Same admission rule as BudgetTracker.reserve(): never dispatch past the cap.
   if (ctx.tracker.totalSpent + estimate > ctx.cap) return 'budget_cap';
   await ctx.pacer.pace(ctx.signal);
@@ -194,16 +210,24 @@ async function rebuildTarget(ctx: Ctx, target: PlanTarget): Promise<Outcome | St
   let vectors: Float32Array[] | undefined, failure: unknown, sends = 0;
   ctx.counts.provider_dispatches++;
   // The gate runs before EVERY provider send (each native 100-text group and
-  // each recipe pre-split sub-batch), and each send is journaled first.
-  const beforeSend = async (n: number) => {
+  // each recipe pre-split sub-batch). A send is counted, and journaled, at the
+  // transport call itself, so a stop between gate and transport is not a send.
+  const beforeSend = async () => {
     const stop = await dispatchGate(ctx);
     if (stop) throw new GateStop(stop);
+  };
+  const onSend = (n: number) => {
     sends++;
     appendJournal(ctx.journal, { kind: 'send', plan_sha256: ctx.planSha, window: ctx.window, reserve_seq: reserve.seq, page_id: pageId, send: sends, texts: n });
   };
+  const keepOpen = (errorClass: string, error: string, installed = false) => {
+    appendJournal(ctx.journal, { kind: 'open', plan_sha256: ctx.planSha, window: ctx.window, reserve_seq: reserve.seq, page_id: pageId, sends,
+      error, error_class: errorClass, installed });
+    ctx.ambiguous.set(pageId, [{ seq: reserve.seq, page_id: pageId, revision, estimate_usd: estimate, window: ctx.window, error_class: errorClass }]);
+  };
   try {
     vectors = await withBudgetTracker(ctx.tracker, async () => {
-      const native = nativeMaintenanceEmbedding(prepared, { beforeSend });
+      const native = nativeMaintenanceEmbedding(prepared, { beforeSend, onSend });
       if (native.signature !== ctx.profile.signature) refuse('embedding_configuration_changed', 'The native route differs from the plan profile.');
       const result = await native.embed(texts, { abortSignal: ctx.signal });
       native.verify();
@@ -218,8 +242,8 @@ async function rebuildTarget(ctx: Ctx, target: PlanTarget): Promise<Outcome | St
     if (sends > 0) {
       // A request may have reached the vendor: the outcome is unknown. The
       // reservation stays OPEN (spent, ambiguous); it is never settled here.
-      appendJournal(ctx.journal, { kind: 'open', plan_sha256: ctx.planSha, window: ctx.window, reserve_seq: reserve.seq, page_id: pageId, sends, error: code });
-      ctx.ambiguous.set(pageId, [{ seq: reserve.seq, page_id: pageId, revision, estimate_usd: estimate, window: ctx.window }]);
+      keepOpen(isTokenLimitError(failure) ? 'token_limit' : failure instanceof GateStop ? 'gate' : failure instanceof BudgetExhausted ? 'budget'
+        : halted(ctx) ? 'cancelled' : 'provider_error', code);
     } else {
       appendJournal(ctx.journal, { kind: 'settle', plan_sha256: ctx.planSha, window: ctx.window, reserve_seq: reserve.seq,
         actual_usd: settleUsd(actual, estimate), installed: false, error: code, sends: 0 });
@@ -230,9 +254,14 @@ async function rebuildTarget(ctx: Ctx, target: PlanTarget): Promise<Outcome | St
     if (ctx.opts.signal?.aborted) return 'aborted';
     return 'provider_error';
   }
+  // Cancelled after the response: do not install, do not settle; keep it open.
+  const before_install = halted(ctx);
+  if (before_install) { keepOpen('cancelled', `cancelled_${before_install}`); return before_install; }
   const installed = await installPageEmbeddings(ctx.engine, prepared, chunks.map((c, i) => ({ chunk_index: c.chunk_index,
     chunk_text: c.chunk_text, chunk_source: c.chunk_source, embedding: vectors![i], model: ctx.profile.model })), ctx.profile.signature);
   await ctx.opts.boundary?.('after_install');
+  const before_settle = halted(ctx);
+  if (before_settle) { keepOpen('cancelled', `cancelled_${before_settle}`, installed); return before_settle; }
   appendJournal(ctx.journal, { kind: 'settle', plan_sha256: ctx.planSha, window: ctx.window, reserve_seq: reserve.seq,
     actual_usd: settleUsd(actual, estimate), installed, sends });
   if (!installed) return 'paid_not_installed';
@@ -265,6 +294,12 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
   if (!(unit !== null && unit > 0)) refuse('price_zero', 'The configured embedding model prices at $0; a USD cap cannot bound it.');
   if (Math.abs(unit! - plan.price.usd_per_mtok) > 1e-12 * Math.max(1, Math.abs(plan.price.usd_per_mtok))) refuse('price_changed', `The resolved price $${unit}/1M differs from the planned $${plan.price.usd_per_mtok}/1M; re-plan.`);
   const sources = [...new Set(plan.targets.map(t => t[0]))].sort();
+  const quarantineNow = new Set<number>();
+  for (const name of opts.quarantine ?? []) {
+    const matches = plan.targets.filter(t => t[1] === name || `${t[0]}:${t[1]}` === name);
+    if (matches.length !== 1) refuse('invalid_params', `--quarantine ${name} must name exactly one plan target (use source:slug when a slug repeats).`);
+    quarantineNow.add(matches[0][2]);
+  }
   // Mutual exclusion BEFORE the journal is read: the DB source locks, then the
   // state-directory run lock. A second run on this journal refuses here.
   const locks = await acquireRebuildLocks(engine, sources);
@@ -280,7 +315,7 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
     heartbeat = startLockHeartbeat(locks, { intervalMs: opts.heartbeatMs });
     const signal = opts.signal ? AbortSignal.any([opts.signal, heartbeat.signal]) : heartbeat.signal;
     const window = journal.windows + 1;
-    const counts: Counts = { installed: 0, already_ready: 0, superseded: 0, paid_not_installed: 0, ambiguous_attempt: 0, ambiguous_retried: 0, ambiguous_resolved: 0,
+    const counts: Counts = { installed: 0, already_ready: 0, superseded: 0, paid_not_installed: 0, ambiguous_attempt: 0, ambiguous_retried: 0, ambiguous_resolved: 0, retry_refused_token_limit: 0, quarantined: 0,
       adopted_chunks: 0, embedded_chunks: 0, adoption_refusals: noRefusals(), provider_dispatches: 0 };
     const tracker = new BudgetTracker({ maxCostUsd: cap, maxRuntimeMs: opts.maxMinutes * 60_000, label: `retrieval-rebuild:${opts.planSha256.slice(0, 12)}`,
       pricingOverrides: opts.pricingOverrides, auditPath: join(dir, 'budget-audit.jsonl') });
@@ -289,7 +324,7 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
     const ambiguous = new Map<number, ReturnType<typeof openReservations>>();
     for (const r of openReservations(journal)) ambiguous.set(r.page_id, [...(ambiguous.get(r.page_id) ?? []), r]);
     const ctx: Ctx = { engine, plan, planSha: opts.planSha256, profile, journal, window, tracker, cap, cpt: charsPerToken(profile.model), pacer, opts, counts,
-      heartbeat, signal, sources, ambiguous };
+      heartbeat, signal, sources, ambiguous, quarantined: quarantinedPages(journal), quarantineNow };
     appendJournal(journal, { kind: 'window_start', plan_sha256: opts.planSha256, window, max_usd: opts.maxUsd, window_cap_usd: cap,
       cumulative_before_usd: before, max_minutes: opts.maxMinutes, driver_fingerprint: opts.driver.fingerprint, adoption: plan.adoption.enabled,
       unsettled_reservations: journal.unsettled.length, retry_ambiguous: opts.retryAmbiguous === true });
@@ -307,9 +342,11 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
       if (i > 0 && i % batchSize === 0) { const gate = await dispatchGate(ctx); if (gate) { stopReason = gate; break; } }
       const outcome = await rebuildTarget(ctx, plan.targets[i]);
       if (outcome === 'installed' || outcome === 'already_ready' || outcome === 'superseded' || outcome === 'paid_not_installed'
-        || outcome === 'ambiguous_attempt') counts[outcome]++;
+        || outcome === 'ambiguous_attempt' || outcome === 'quarantined') counts[outcome]++;
       else { stopReason = outcome; break; }
     }
+    // A cancellation during the last target must not read as a finished window.
+    if (stopReason === 'targets_exhausted') stopReason = halted(ctx) ?? stopReason;
     const readiness = await readReadiness(engine, profile, { sources });
     const after = cumulativeUsd(journal);
     const ambiguousOpen = openReservations(journal);
@@ -322,7 +359,8 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
       started_at: new Date(started).toISOString(), stop_reason: stopReason, targets: plan.targets.length, counts,
       spend: { cap_usd: opts.maxUsd, window_cap_usd: cap, window_policy_usd: tracker.totalSpent, cumulative_policy_usd: after,
         settled_policy_usd: journal.settledUsd, unsettled_reserved_usd: journal.unsettledUsd, unsettled_reservations: journal.unsettled.length },
-      ambiguous_attempts: ambiguousOpen, readiness, journal: journalDigest(journal), production_gates_passed: [], unproven: [...UNPROVEN] };
+      ambiguous_attempts: ambiguousOpen, quarantine_requested: opts.quarantine ?? [],
+      quarantined_pages: [...quarantinedPages(journal)].sort((a, b) => a - b), readiness, journal: journalDigest(journal), production_gates_passed: [], unproven: [...UNPROVEN] };
     mkdirSync(join(dir, 'windows'), { recursive: true, mode: 0o700 });
     const receiptPath = join(dir, 'windows', `${String(window).padStart(4, '0')}.json`);
     const receiptSha256 = writeOnce(receiptPath, receipt);
@@ -332,7 +370,7 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
       completion = { path, sha256: writeOnce(path, { format: COMPLETION_FORMAT, plan_sha256: opts.planSha256, generated_at: new Date().toISOString(),
         driver: opts.driver, database: plan.database, profile, price: plan.price, adoption: plan.adoption, targets: plan.targets.length, windows: window,
         totals: { pages_installed: journal.installedPages, adopted_chunks: journal.adoptedChunks, reembedded_chunks: journal.embeddedChunks,
-          paid_not_installed: journal.paidUninstalled },
+          paid_not_installed: journal.paidUninstalled, quarantined_pages: [...quarantinedPages(journal)].sort((a, b) => a - b) },
         spend: { cap_usd: opts.maxUsd, cumulative_policy_usd: after, settled_policy_usd: journal.settledUsd, unsettled_reserved_usd: journal.unsettledUsd },
         last_window_receipt: { path: receiptPath, sha256: receiptSha256 }, retrieval_ready: readiness.ready, readiness,
         journal: journalDigest(journal), production_gates_passed: [], unproven: [...UNPROVEN] }) };

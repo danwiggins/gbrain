@@ -320,6 +320,8 @@ for (const kind of ['pglite', 'postgres'] as const) {
       const { hostname } = await import('node:os');
       writeFileSync(join(p.dir, 'run.lock'), JSON.stringify({ pid: 2_147_483_000, host: hostname() }));
       await expect(run(p)).rejects.toThrow('is NOT running on this host');
+      writeFileSync(join(p.dir, 'run.lock'), JSON.stringify({ pid: 0, host: hostname() }));
+      await expect(run(p)).rejects.toThrow('unreadable');
       writeFileSync(join(p.dir, 'run.lock'), JSON.stringify({ pid: process.pid, host: hostname() }));
       await expect(run(p)).rejects.toThrow('is alive on this host');
       expect(existsSync(join(p.dir, 'journal.jsonl'))).toBe(false);
@@ -502,6 +504,44 @@ for (const kind of ['pglite', 'postgres'] as const) {
       } finally { await (sync as Awaited<ReturnType<typeof tryAcquireDbLock>>)?.release(); }
     });
 
+    test('cancellation after the provider response: no install and no settlement before it; after install the reservation stays open until retired', async () => {
+      const sourceId = await migratedSource(1);
+      const p = await plan(sourceId);
+      const a = new AbortController();
+      const r1 = await run(p, { signal: a.signal, boundary: name => { if (name === 'after_dispatch') a.abort(); } });
+      expect(r1.stopReason).toBe('aborted'); expect(r1.completion).toBeNull(); expect(calls).toBe(1);
+      expect(openReservations(loadJournal(p.dir, p.sha256))).toMatchObject([{ error_class: 'cancelled' }]);
+      expect((await activeVectors(sourceId)).ok).toBe(0);
+      expect((await run(p)).receipt.counts).toMatchObject({ ambiguous_attempt: 1 });
+      expect(calls).toBe(1);
+      const s2 = await migratedSource(1);
+      const p2 = await plan(s2);
+      const b = new AbortController();
+      const r2 = await run(p2, { signal: b.signal, boundary: name => { if (name === 'after_install') b.abort(); } });
+      expect(r2.stopReason).toBe('aborted'); expect(r2.completion).toBeNull();
+      expect(loadJournal(p2.dir, p2.sha256).records.filter(r => r.kind === 'settle')).toHaveLength(0);
+      expect(openReservations(loadJournal(p2.dir, p2.sha256))).toHaveLength(1);
+      const r3 = await run(p2);
+      expect(r3.receipt.counts).toMatchObject({ already_ready: 1, ambiguous_resolved: 1 });
+      expect(r3.completion).not.toBeNull();
+      expect(calls).toBe(2);
+      settlesAtEstimate(p2.dir, p2.sha256);
+    });
+
+    test('a time budget that expires between the gate and the first send settles at the estimate, not open', async () => {
+      const sourceId = await migratedSource(1);
+      const p = await plan(sourceId);
+      const t0 = Date.now();
+      const result = await run(p, { maxMinutes: 1 / 60_000, now: () => t0 });
+      expect(result.stopReason).toBe('time_budget');
+      expect(calls).toBe(0);
+      const journal = loadJournal(p.dir, p.sha256);
+      expect(openReservations(journal)).toHaveLength(0);
+      expect(journal.records.filter(r => r.kind === 'send')).toHaveLength(0);
+      expect(journal.records.filter(r => r.kind === 'settle')).toMatchObject([{ sends: 0, installed: false }]);
+      settlesAtEstimate(p.dir, p.sha256);
+    });
+
     test('a gate refusal before the first send settles at the full estimate (never below the reservation)', async () => {
       const sourceId = await migratedSource(1);
       const p = await plan(sourceId);
@@ -526,7 +566,22 @@ for (const kind of ['pglite', 'postgres'] as const) {
       const result = await run(p);
       expect(result.stopReason).toBe('provider_error');
       expect(calls).toBe(1);
-      expect(openReservations(loadJournal(p.dir, p.sha256))).toHaveLength(1);
+      expect(openReservations(loadJournal(p.dir, p.sha256))).toMatchObject([{ error_class: 'token_limit' }]);
+      // A deterministic rejection is never retried, even with --retry-ambiguous ...
+      transportError = null;
+      const refused = await run(p, { retryAmbiguous: true });
+      expect(calls).toBe(1);
+      expect(refused.receipt.counts).toMatchObject({ ambiguous_attempt: 1, retry_refused_token_limit: 1 });
+      expect(refused.completion).toBeNull();
+      // ... the operator quarantines it (receipted) so the plan can complete.
+      await expect(run(p, { quarantine: ['no-such-page'] })).rejects.toMatchObject({ code: 'invalid_params' });
+      const q = await run(p, { quarantine: ['page-0'] });
+      expect(calls).toBe(1);
+      expect(q.receipt).toMatchObject({ quarantine_requested: ['page-0'], counts: { quarantined: 1, ambiguous_resolved: 1 } });
+      expect(openReservations(loadJournal(p.dir, p.sha256))).toHaveLength(0);
+      expect(JSON.parse(readFileSync(q.completion!.path, 'utf8')).totals.quarantined_pages).toHaveLength(1);
+      settlesAtEstimate(p.dir, p.sha256);
+      transportError = new Error('token limit exceeded for this request');
       resetGateway();
       configureGateway({ embedding_model: MODEL, embedding_dimensions: dims, env: { OPENAI_API_KEY: 'synthetic-no-network' } });
       __setEmbedTransportForTests(fakeTransport);
