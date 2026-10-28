@@ -126,13 +126,21 @@ afterAll(async () => {
   __setChatTransportForTests(null); __setEmbedTransportForTests(null); restorePacks();
   await disposePersistenceConsumer(engine);
   await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
-  // A shared PostgreSQL test database outlives this file: leave no OAuth client
-  // referencing a fixture source (e2e setup truncates sources, not clients).
-  const clients = [...bearers.keys()];
-  await engine.executeRaw('DELETE FROM oauth_tokens WHERE client_id=ANY($1::text[])', [clients]);
-  await engine.executeRaw('DELETE FROM oauth_clients WHERE client_id=ANY($1::text[])', [clients]);
-  await engine.disconnect();
-  rmSync(checkoutDir, { recursive: true, force: true });
+  try {
+    // A shared PostgreSQL test database outlives this file: remove what this suite left in the default
+    // source (later suites run default-source cycles over it; extract_atoms would see these pages)...
+    await engine.executeRaw(`DELETE FROM pages WHERE source_id='default'
+      AND (slug LIKE 'meetings/%' OR (type='atom' AND frontmatter->>'source_slug' LIKE 'meetings/%'))`);
+    await engine.executeRaw("DELETE FROM extract_atoms_transcript_state WHERE source_id='default'");
+    await engine.executeRaw("DELETE FROM config WHERE key IN ('models.dream.extract_atoms','cycle.extract_atoms.budget_usd')");
+    // ...and leave no OAuth client referencing a fixture source (e2e setup truncates sources, not clients).
+    const clients = [...bearers.keys()];
+    await engine.executeRaw('DELETE FROM oauth_tokens WHERE client_id=ANY($1::text[])', [clients]);
+    await engine.executeRaw('DELETE FROM oauth_clients WHERE client_id=ANY($1::text[])', [clients]);
+  } finally {
+    await engine.disconnect();
+    rmSync(checkoutDir, { recursive: true, force: true });
+  }
 }, 60_000);
 beforeEach(async () => {
   await engine.executeRaw('DELETE FROM minion_jobs');

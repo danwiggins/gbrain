@@ -468,32 +468,35 @@ test('doctor: phase readiness lists verified vs unverified phases per protected 
 });
 
 test('interleaving: the live pack changing between the preflight and the permit-checked read parks; a later change voids the proof', async () => {
-  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; const A = await measureCyclePack();
+  // Baseline N declares no lens phase, so extract_atoms is a pack skip with exactly one read whatever pages
+  // the default source holds (order-independent on a shared database); B declares synthesize_concepts.
+  process.env.GBRAIN_SCHEMA_PACK = NO_LENS_PACK; const N = await measureCyclePack();
   process.env.GBRAIN_SCHEMA_PACK = CONCEPTS_PACK; const B = await measureCyclePack();
-  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK;
-  expect(A.declared).toEqual(['extract_atoms']); expect(B.declared).toContain('synthesize_concepts');
+  process.env.GBRAIN_SCHEMA_PACK = NO_LENS_PACK;
+  expect(N.declared).toEqual([]); expect(B.declared).toContain('synthesize_concepts');
   const f = await fixture('default');
-  // Baseline A throughout; the LIVE pack switches to B on the 3rd read: preflight (1), extract_atoms' gate (2),
+  // Baseline N throughout; the LIVE pack switches to B on the 3rd read: preflight (1), extract_atoms' gate (2),
   // then synthesize_concepts' read inside its permit-checked transaction (3).
-  let calls = 0; packHook = async () => { if (++calls === 3) process.env.GBRAIN_SCHEMA_PACK = CONCEPTS_PACK; return A; };
+  let calls = 0; packHook = async () => { if (++calls === 3) process.env.GBRAIN_SCHEMA_PACK = CONCEPTS_PACK; return N; };
   const { job, token, control } = await f.claim({});
   expect(await control.runPhases(job.id, token)).toMatchObject({ state: 'parked', reason: 'synthesize_concepts_pack_changed_restart_required' });
   expect(calls).toBe(3);
   const b = await bindingOf(job.id);
-  expect(await outcomeOf(job.id, 'synthesize_concepts', b.generation)).toBeNull(); // A's skip was never recorded
-  // Recorded under A; then the live pack or the baseline changes: not proven.
-  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; packHook = async () => A;
+  expect(await outcomeOf(job.id, 'synthesize_concepts', b.generation)).toBeNull(); // N's skip was never recorded
+  // Recorded under N; then the live pack or the baseline changes: not proven.
+  process.env.GBRAIN_SCHEMA_PACK = NO_LENS_PACK; packHook = async () => N;
   const second = await f.claim({});
   expect((await second.control.runPhases(second.job.id, second.token)).state).toBe('completed');
   const b2 = await bindingOf(second.job.id);
-  expect((await outcomeOf(second.job.id, 'synthesize_concepts', b2.generation))?.measured).toEqual({ gate: 'pack', pack: A });
+  expect((await outcomeOf(second.job.id, 'synthesize_concepts', b2.generation))?.measured).toEqual({ gate: 'pack', pack: N });
   process.env.GBRAIN_SCHEMA_PACK = CONCEPTS_PACK;
   expect(await verify('synthesize_concepts', b2)).toBe(false);
-  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK;
-  packHook = async () => ({ ...A, manifestSha8: 'ffffffff' });
+  process.env.GBRAIN_SCHEMA_PACK = NO_LENS_PACK;
+  packHook = async () => ({ ...N, manifestSha8: 'ffffffff' });
   expect(await verify('synthesize_concepts', b2)).toBe(false);
-  packHook = async () => A;
+  packHook = async () => N;
   expect(await verify('synthesize_concepts', b2)).toBe(true);
+  expect(chatCalls).toBe(0);
 }, 120_000);
 
 test('production owner source (resolved once, frozen): a mid-runtime pack switch parks new jobs and voids proofs, both directions', async () => {
