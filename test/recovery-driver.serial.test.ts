@@ -17,9 +17,10 @@ import { configDir } from '../src/core/config.ts';
 import { hashFile } from '../src/core/backup/archive.ts';
 import { sha256 } from '../src/core/persistence/digest.ts';
 import { applySequencePolicy, compareNativeRecoveryEvidence, restoreNativePgliteDump, type NativeRecoveryEvidence } from '../src/core/persistence/recovery-restore.ts';
-import { assertFencedTarget, assertLiveFence, assertSingleDestination, canonicalPgUrl, nativeToolEnv, parsePgConnection, parseRecoveryLocator,
-  RecoveryDriverRefusal, routingEnvironment, treeDigest, type LiveIdentity } from '../src/core/persistence/recovery-fence.ts';
-import { driverIdentity, gitCheckoutIdentity, verifyExecutingSourceArchive } from '../src/core/persistence/recovery-driver-identity.ts';
+import { assertFencedTarget, assertLiveFence, assertSingleDestination, canonicalPgUrl, engineUrl, filterExistingRoles, identityGuardSql,
+  nativeToolEnv, parsePgConnection, parseRecoveryLocator, pinnedAddress, RecoveryDriverRefusal, routingEnvironment, treeDigest,
+  type LiveIdentity } from '../src/core/persistence/recovery-fence.ts';
+import { driverFingerprint, driverIdentity, gitCheckoutIdentity, verifyExecutingSourceArchive } from '../src/core/persistence/recovery-driver-identity.ts';
 import { runRecoveryCli } from '../src/commands/recovery.ts';
 import { arrangeSource, currentOverlay, N_POST_CAPTURE, postCaptureWrites, type PostCutover } from '../qualification/recovery/restore-scenario.ts';
 
@@ -98,6 +99,13 @@ describe('fence primitives (pure)', () => {
     expect(env).toMatchObject({ PGHOST: 'db.example', PGPORT: '6432', PGDATABASE: 'brain', PGUSER: 'u', PGPASSWORD: 'p@ss',
       PGSSLMODE: 'require', PGSERVICEFILE: '/dev/null', PGPASSFILE: '/dev/null', PGOPTIONS: '' });
     expect(Object.values(env).some(v => v.includes('postgres://'))).toBe(false);
+    expect(nativeToolEnv(ok, '/e', '192.0.2.7')).toMatchObject({ PGHOST: 'db.example', PGHOSTADDR: '192.0.2.7' });
+    // sslrootcert: an existing absolute file, passed to native tools only, never to the engine.
+    const cert = join(root, 'root.crt'); writeFileSync(cert, 'x');
+    const tls = parsePgConnection(`postgres://u@db.example/brain?sslmode=verify-full&sslrootcert=${cert}`, 'target');
+    expect(nativeToolEnv(tls, '/e').PGSSLROOTCERT).toBe(cert);
+    expect(engineUrl(tls)).not.toContain('sslrootcert');
+    expect(refusalCode(() => parsePgConnection('postgres://u@db.example/brain?sslrootcert=relative.crt', 'target'))).toBe('locator_invalid');
     for (const query of ['options=-csearch_path%3Dshadow', 'host=prod', 'hostaddr=10.0.0.1', 'dbname=brain', 'service=prod',
       'passfile=/tmp/x', 'port=5433', 'target_session_attrs=read-write']) {
       expect(refusalCode(() => parsePgConnection(`postgres://u@fenced:5432/t1?${query}`, 'target'))).toBe('locator_query_parameter_refused');
@@ -108,9 +116,28 @@ describe('fence primitives (pure)', () => {
     }
   });
 
+  test('native tools are pinned to exactly one resolved address', async () => {
+    const c = parsePgConnection('postgres://u@db-fenced:5432/t1', 'target');
+    const code = async (p: Promise<unknown>) => { try { await p; return null; } catch (e) { return (e as RecoveryDriverRefusal).code; } };
+    expect(await pinnedAddress(c, async () => [{ address: '10.1.2.3' }, { address: '10.1.2.3' }])).toBe('10.1.2.3');
+    expect(await code(pinnedAddress(c, async () => [{ address: '10.1.2.3' }, { address: '10.9.9.9' }]))).toBe('ambiguous_host_resolution');
+    expect(await code(pinnedAddress(parsePgConnection('postgres://u@localhost:5432/t1', 'target'), async () => [{ address: '::1' }, { address: '127.0.0.1' }]))).toBe('ambiguous_host_resolution');
+    expect(await code(pinnedAddress(c, async () => { throw new Error('nxdomain'); }))).toBe('host_unresolved');
+    expect(await pinnedAddress(parsePgConnection('postgres://u@192.0.2.5:5432/t1', 'target'), async () => { throw new Error('unused'); })).toBe('192.0.2.5');
+    expect(await pinnedAddress(parsePgConnection('postgres://u@[::1]:5432/t1', 'target'), async () => { throw new Error('unused'); })).toBe('::1');
+  });
+
+  test('roles filter drops only CREATE ROLE for existing roles, quoted or not; ALTER/GRANT kept', () => {
+    const sql = ['CREATE ROLE postgres;', 'ALTER ROLE postgres WITH SUPERUSER;', 'CREATE ROLE "Admin";', 'ALTER ROLE "Admin" WITH NOLOGIN;',
+      'CREATE ROLE "we""ird";', 'CREATE ROLE fresh;', 'GRANT reader TO "Admin";'].join('\n');
+    expect(filterExistingRoles(sql, new Set(['postgres', 'Admin', 'we"ird'])).split('\n')).toEqual(['ALTER ROLE postgres WITH SUPERUSER;',
+      'ALTER ROLE "Admin" WITH NOLOGIN;', 'CREATE ROLE fresh;', 'GRANT reader TO "Admin";']);
+  });
+
   test('live fence is by database identity: address aliases of one database refuse; unknown refuses', () => {
     const live = (patch: Partial<LiveIdentity>): LiveIdentity => ({ system_identifier: '7000000000000000001', database: 'brain', database_oid: '16384',
-      server_addr: '127.0.0.1', server_port: '5432', server_version: '160015', cluster_name: '', postmaster_started: 't0', ...patch });
+      server_addr: '127.0.0.1', server_port: '5432', server_version: '160015', cluster_name: '', postmaster_started: 't0', timeline_id: '1',
+      recovery_fence: '', ...patch });
     const source = live({});
     for (const alias of [live({ server_addr: '::1' }), live({ server_addr: null }), live({ server_port: '6543' }), live({ server_addr: '192.0.2.10' })]) {
       for (const mode of ['fresh-logical', 'pre-restored'] as const) expect(refusalCode(() => assertLiveFence(source, alias, mode))).toBe('target_is_source');
@@ -120,10 +147,22 @@ describe('fence primitives (pure)', () => {
     expect(refusalCode(() => assertLiveFence(source, live({ system_identifier: '7000000000000000002' }), 'fresh-logical'))).toBeNull();
     expect(refusalCode(() => assertLiveFence(source, live({ system_identifier: null }), 'fresh-logical'))).toBe('cluster_identity_unknown');
     expect(refusalCode(() => assertLiveFence(undefined, live({}), 'fresh-logical'))).toBe('cluster_identity_unknown');
-    // Physical/PITR clone: same identity by construction; only a distinct running server (cluster_name) passes.
-    expect(refusalCode(() => assertLiveFence(source, live({ server_addr: '10.0.0.9' }), 'physical-clone'))).toBe('physical_clone_unproven');
-    expect(refusalCode(() => assertLiveFence(live({ cluster_name: 'prod' }), live({ cluster_name: 'prod' }), 'physical-clone'))).toBe('physical_clone_unproven');
-    expect(refusalCode(() => assertLiveFence(source, live({ cluster_name: 'gbrain-fenced-t1' }), 'physical-clone'))).toBeNull();
+    // Physical/PITR clone: same identity by construction. Only LIVE target-only evidence passes:
+    // expected cluster_name (distinct from the source's), the capture-sha fence marker, a later timeline.
+    const marker = 'c'.repeat(64), expect_ = { clusterName: 'gbrain-fenced-t1', fenceMarker: marker };
+    const clone = live({ cluster_name: 'gbrain-fenced-t1', recovery_fence: marker, timeline_id: '2', server_addr: '10.0.0.9' });
+    expect(refusalCode(() => assertLiveFence(source, clone, 'physical-clone', expect_))).toBeNull();
+    expect(refusalCode(() => assertLiveFence(source, clone, 'physical-clone'))).toBe('physical_clone_unproven');  // no expectation
+    // The witness: the SOURCE itself renamed (cluster_name changed after capture) — no fence marker, same timeline.
+    expect(refusalCode(() => assertLiveFence(source, live({ cluster_name: 'gbrain-fenced-t1' }), 'physical-clone', expect_))).toBe('physical_clone_unproven');
+    expect(refusalCode(() => assertLiveFence(source, { ...clone, cluster_name: 'other' }, 'physical-clone', expect_))).toBe('physical_clone_unproven');
+    expect(refusalCode(() => assertLiveFence(source, { ...clone, recovery_fence: 'd'.repeat(64) }, 'physical-clone', expect_))).toBe('physical_clone_unproven');
+    expect(refusalCode(() => assertLiveFence(source, { ...clone, timeline_id: '1' }, 'physical-clone', expect_))).toBe('physical_clone_unproven');
+    expect(refusalCode(() => assertLiveFence(source, { ...clone, timeline_id: null }, 'physical-clone', expect_))).toBe('physical_clone_unproven');
+    expect(refusalCode(() => assertLiveFence(live({ cluster_name: 'gbrain-fenced-t1' }), clone, 'physical-clone', expect_))).toBe('physical_clone_unproven');
+    // In-session identity guard SQL binds the fenced identity and refuses unknown identity.
+    expect(identityGuardSql(source)).toContain("'7000000000000000001'"); expect(identityGuardSql(source)).toContain("'16384'");
+    expect(refusalCode(() => identityGuardSql(live({ system_identifier: null })))).toBe('cluster_identity_unknown');
   });
 
   test('PostgreSQL: routing environment and any configured PostgreSQL brain refuse before connecting', () => {
@@ -156,12 +195,16 @@ describe('fence primitives (pure)', () => {
       expect(dirty.dirt!.porcelain.length).toBe(2);
       expect(dirty.dirt!.untracked).toEqual([{ path: 'new.txt', sha256: sha256('n') }]);
 
-      const tree = join(scratch, 'tree'); mkdirSync(join(tree, 'src'), { recursive: true });
+      const tree = join(scratch, 'tree'); mkdirSync(join(tree, 'src', 'deep'), { recursive: true });
       writeFileSync(join(tree, 'package.json'), '{}'); writeFileSync(join(tree, 'src', 'x.ts'), 'export {}');
+      writeFileSync(join(tree, 'src', 'deep', 'run.sh'), '#!/bin/sh\n'); chmodSync(join(tree, 'src', 'deep', 'run.sh'), 0o755);
+      git(tree, 'init', '-q'); git(tree, 'add', '.'); git(tree, 'commit', '-qm', 'x');
       const archive = join(scratch, 'source.tar');
-      expect(spawnSync('tar', ['-cf', archive, '-C', tree, 'package.json', 'src/x.ts'], { env: { ...process.env, COPYFILE_DISABLE: '1' } }).status).toBe(0);
+      expect(spawnSync('git', ['-C', tree, 'archive', '--format=tar', '-o', archive, 'HEAD']).status).toBe(0);
       const sha = hashFile(archive).sha256;
-      expect(verifyExecutingSourceArchive(archive, sha, tree)).toBe(2);
+      const gitTree = String(spawnSync('git', ['-C', tree, 'rev-parse', 'HEAD^{tree}']).stdout).trim();
+      // The archive's content identity is recomputed in git terms and equals the commit's tree.
+      expect(verifyExecutingSourceArchive(archive, sha, tree)).toEqual({ files: 3, tree: gitTree });
       expect(refusalCode(() => verifyExecutingSourceArchive(archive, '0'.repeat(64), tree))).toBe('driver_source_archive_mismatch');
       writeFileSync(join(tree, 'src', 'extra.ts'), '');
       expect(refusalCode(() => verifyExecutingSourceArchive(archive, sha, tree))).toBe('driver_source_not_archive');
@@ -176,6 +219,17 @@ describe('fence primitives (pure)', () => {
       writeFileSync(manifest, JSON.stringify({ build: { runtime: 'bun-compiled', artifact_sha256: '0'.repeat(64) },
         gbrain: { source_commit: 'a'.repeat(40), source_archive_sha256: sha } }));
       expect(refusalCode(() => driverIdentity({ manifest }))).toBe('driver_artifact_mismatch');
+      // A bun-compiled claim with bun's own hash, from a non-compiled run, is refused (runtime is proven, not read).
+      writeFileSync(manifest, JSON.stringify({ build: { runtime: 'bun-compiled', artifact_sha256: EXE_SHA },
+        gbrain: { source_commit: 'a'.repeat(40), source_archive_sha256: sha } }));
+      expect(refusalCode(() => driverIdentity({ manifest }))).toBe('driver_not_compiled');
+      // Chain binding: any driver change changes the fingerprint.
+      const me = driverIdentity({});
+      expect(driverFingerprint(me)).toBe(driverFingerprint(driverIdentity({})));
+      expect(driverFingerprint({ ...me, executable_sha256: '0'.repeat(64) })).not.toBe(driverFingerprint(me));
+      expect(driverFingerprint({ ...me, source_commit: 'b'.repeat(40) })).not.toBe(driverFingerprint(me));
+      expect(me.dependencies).toMatchObject({ installed_tree: 'unbound' });
+      expect(me.dependencies.bun_lock_sha256).toMatch(/^[a-f0-9]{64}$/);
     } finally { rmSync(scratch, { recursive: true, force: true }); }
   });
 });
@@ -206,6 +260,18 @@ describe('gbrain recovery driver (PGLite)', () => {
     const outInSource = await run(['identify', ...common('r-x').map(a => a === join(ev, 'r-x') ? join(src, 'evidence') : a)]);
     expect(outInSource.code).toBe(2); expect(outInSource.r.refusal.code).toBe('out_overlaps_datastore');
     expect(outInSource.r.receipt_path).toBeNull(); expect(existsSync(join(src, 'evidence'))).toBe(false);
+    // Codex round 2 witness: a duplicate flag stops strict parsing before --source; --out is still never created in the source.
+    const dup = await run(['identify', '--out', join(src, 'evidence2'), '--engine', 'pglite', '--engine', 'pglite', '--source', src,
+      '--fenced-target', join(fenced, 't1'), ACK, '--allow-dirty']);
+    expect(dup.code).toBe(2); expect(dup.r.receipt_path).toBeNull(); expect(existsSync(join(src, 'evidence2'))).toBe(false);
+    expect(dup.r.refusal.code).toBe('duplicate_flag');  // first error reported; the overlap still blocked the directory
+    const twoOuts = await run(['identify', ...common('r-two'), '--out', join(ev, 'r-two-b')]);
+    expect(twoOuts.r.refusal.code).toBe('duplicate_flag'); expect(existsSync(join(ev, 'r-two'))).toBe(false);
+    // A source that cannot be opened leaves no copy behind.
+    const junk = join(root, 'junk.pglite'); mkdirSync(junk); writeFileSync(join(junk, 'PG_VERSION'), '17\n'); writeFileSync(join(junk, 'garbage'), 'x');
+    const broken = await run(['identify', '--engine', 'pglite', '--source', junk, '--fenced-target', join(fenced, 'j'), '--out', join(ev, 'r-junk'), ACK, '--allow-dirty']);
+    expect(broken.code).toBe(2); expect(existsSync(join(ev, 'r-junk', 'source-copy'))).toBe(false);
+    expect(existsSync(join(ev, 'r-junk', 'receipt.json'))).toBe(true);
     const noEngine = await run(['identify', ...common('r-engine').slice(2)]);
     expect(noEngine.r.refusal.code).toBe('engine_required');
     const unknown = await run(['identify', ...common('r-flag'), '--sequences', 'strict']);
@@ -375,5 +441,10 @@ describe('gbrain recovery driver (PGLite)', () => {
       '--out', join(ev, 'r-cli'), '--capture', join(ev, '01-capture'), '--capture-sha256', capSha, '--target-state', 'fresh', ACK, '--allow-dirty']);
     expect(refusal.code).toBe(2);
     expect(JSON.parse(refusal.out).refusal.code).toBe('sequence_policy_required');
+    // Unknown flags reach the driver (exempt from the global validator) and leave a durable receipt.
+    const bogus = await spawn(['identify', '--engine', 'pglite', '--source', src, '--fenced-target', join(fenced, 'cli'),
+      '--out', join(ev, 'r-cli-bogus'), '--bogus', 'x', ACK, '--allow-dirty']);
+    expect(bogus.code).toBe(2); expect(JSON.parse(bogus.out).refusal.code).toBe('unknown_flag');
+    expect(existsSync(join(ev, 'r-cli-bogus', 'receipt.json'))).toBe(true);
   }, 60_000);
 });

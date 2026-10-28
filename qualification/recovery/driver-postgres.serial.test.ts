@@ -11,6 +11,7 @@ import { lookup } from 'node:dns/promises';
 import { createOperatorEngine } from '../../src/core/engine-factory.ts';
 import { sha256 } from '../../src/core/persistence/digest.ts';
 import { runRecoveryCli } from '../../src/commands/recovery.ts';
+import { identityGuardSql } from '../../src/core/persistence/recovery-fence.ts';
 import { arrangeSource, currentOverlay, N_POST_CAPTURE, postCaptureWrites, privateRoot, scenarioRoots } from './restore-scenario.ts';
 
 const env = process.env, sourceCommit = env.GBRAIN_TEST_RECOVERY_SOURCE_COMMIT, archiveSha = env.GBRAIN_TEST_RECOVERY_SOURCE_ARCHIVE_SHA256;
@@ -123,6 +124,14 @@ test('PostgreSQL: recovery driver chain on a separate fenced cluster, with live 
   expect(verify.code).toBe(0); fenced(verify.r);
   expect(verify.r.result.comparison).toMatchObject({ equal: true, rolesEqual: true, membershipsEqual: true });
   expect(verify.r.result.restore.method).toBe('pg_restore-single-transaction');
+  expect(verify.r.result.restore.identity_guard).toBe('in-session, single transaction');
+  expect(verify.r.result.restore.tool_hostaddr).toMatch(/^[0-9.]+$/);
+  // The in-session guard really aborts a tool session that reaches any other database identity.
+  const wrong = identityGuardSql({ ...verify.r.target.live, database_oid: '1' });
+  let guarded = '';
+  try { await psql(target, wrong); } catch (error) { guarded = String((error as Error).message); }
+  expect(guarded).toContain('gbrain recovery fence');
+  await psql(target, identityGuardSql(verify.r.target.live));  // the right identity passes
   expect(verify.r.target.live.system_identifier).not.toBe(cap.r.source.live.system_identifier);
 
   const applied = await run(['overlay-auth', ...common('03-overlay'), '--prior', join(ev, '02-verify'), '--prior-sha256', verify.r.receipt_sha256, '--overlay', overlay]);
@@ -136,6 +145,7 @@ test('PostgreSQL: recovery driver chain on a separate fenced cluster, with live 
   expect(done.r.result.decision.status).toBe('verified_fenced');
   for (const c of done.r.result.consumer.completed) expect(c.after).toBe('committed');
   expect(done.r.result.consumer).toMatchObject({ mode: 'publication-only', hermetic_environment: true });
+  expect(done.r.result.consumer.claim_only.length).toBe(3);
   // The source database was never written by the chain: its pending requests are still pending.
   expect(await psql(SOURCE!, "SELECT count(*) FROM public.persistence_requests WHERE state IN ('queued','running')")).toBe('3\n');
   const tools = verify.r.result.restore.tools;
