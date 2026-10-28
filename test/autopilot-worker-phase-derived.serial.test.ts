@@ -579,6 +579,10 @@ test('resolve_symbol_edges: the protected writer leaves exactly one outcome per 
   expect(await verifyPhase('resolve_symbol_edges', b)).toBe(false);
   await engine.executeRaw("UPDATE code_edges_symbol SET edge_metadata=edge_metadata - 'resolved_chunk_id' WHERE id=$1", [nowAmbiguous]);
   expect(await verifyPhase('resolve_symbol_edges', b)).toBe(true);
+  await engine.executeRaw("UPDATE code_edges_symbol SET edge_metadata=edge_metadata || jsonb_build_object('ambiguous',true) WHERE id=$1", [nowResolved]);
+  expect(await verifyPhase('resolve_symbol_edges', b)).toBe(false);
+  await engine.executeRaw("UPDATE code_edges_symbol SET edge_metadata=edge_metadata - 'ambiguous' WHERE id=$1", [nowResolved]);
+  expect(await verifyPhase('resolve_symbol_edges', b)).toBe(true);
   // A leftover resolution on an edge that now has no candidate is never proof.
   await engine.executeRaw("UPDATE code_edges_symbol SET edge_metadata=edge_metadata || jsonb_build_object('resolved_chunk_id',$2::int) WHERE id=$1", [nowUnmatched, r1]);
   expect(await verifyPhase('resolve_symbol_edges', b)).toBe(false);

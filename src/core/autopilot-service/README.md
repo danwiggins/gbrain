@@ -357,10 +357,12 @@ checkout never suppresses them.
   count is stored, so the artifact is no oracle for guessing slugs; the proof
   is count-level. No other write. The verifier re-measures and requires the
   identical record.
-- Every writer transaction re-checks the bound source (claimed incarnation,
-  not archived) and holds its row FOR SHARE; the permit/lock fence does not
-  read the `sources` table. An archived or re-incarnated source refuses every
-  later batch with `permission_denied`.
+- Source liveness inside every writer transaction: the pump fence's permit
+  assertion already holds the source row FOR SHARE and re-proves the claimed
+  incarnation (`shareWorkerQueueCall` / `lockService`); the adapters also
+  re-check incarnation and `archived` FOR SHARE themselves (defense in depth).
+  An archived or re-incarnated source refuses every later batch with
+  `permission_denied`.
 - Every batch transaction runs the pump's `PhaseFence`; a takeover between
   batches refuses every later batch and records nothing (the job parks
   `cycle_lock_lost`). Pause: `recompute_emotional_weight` is in the source
