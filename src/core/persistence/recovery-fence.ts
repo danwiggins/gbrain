@@ -60,12 +60,19 @@ export function parsePgConnection(raw: unknown, role: string): PgConnection {
   if (applicationName !== null && !SAFE_NAME.test(applicationName)) bad('invalid application_name.');
   return { host, port, database, user, password, sslmode, applicationName };
 }
-/** Canonical URI rebuilt from the parsed fields: the only form an engine sees. */
+/** Canonical URI rebuilt from the parsed fields: the only form an engine sees
+ * (never logged; receipts carry redactPgUrl of it). */
 export function canonicalPgUrl(c: PgConnection): string {
-  const auth = encodeURIComponent(c.user) + (c.password !== null ? ':' + encodeURIComponent(c.password) : '');
-  const query = [c.sslmode !== null ? 'sslmode=' + c.sslmode : '', c.applicationName !== null ? 'application_name=' + c.applicationName : '']
-    .filter(Boolean).join('&');
-  return `postgres://${auth}@${c.host}:${c.port}/${encodeURIComponent(c.database)}${query ? '?' + query : ''}`;
+  const url = new URL('postgres://placeholder');
+  url.hostname = c.host; url.port = c.port; url.pathname = '/' + encodeURIComponent(c.database);
+  url.username = encodeURIComponent(c.user); if (c.password !== null) url.password = encodeURIComponent(c.password);
+  if (c.sslmode !== null) url.searchParams.set('sslmode', c.sslmode);
+  if (c.applicationName !== null) url.searchParams.set('application_name', c.applicationName);
+  const rebuilt = url.toString();
+  // Round-trip: the canonical form must parse back to exactly these fields.
+  const again = parsePgConnection(rebuilt, 'canonical');
+  if (JSON.stringify(again) !== JSON.stringify(c)) refuse('locator_invalid', 'PostgreSQL URI does not round-trip canonically.');
+  return rebuilt;
 }
 /** Discrete libpq environment for native tools; service/password files disabled. */
 export function nativeToolEnv(c: PgConnection, emptyDir: string): Record<string, string> {
