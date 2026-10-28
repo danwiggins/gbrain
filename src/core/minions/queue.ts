@@ -204,8 +204,12 @@ export class MinionQueue {
   private controlCall(): Promise<WorkerQueueCall | undefined> {
     return this.workerScope ? prepareWorkerQueueCall(this.workerScope, this.engine) : Promise.resolve(undefined);
   }
+  /** Row filter for claim, sweeps, parent locks and cancellation discovery.
+   * Without a scope it is the generic domain, never TRUE: a generic worker
+   * started on a private queue name must not claim or sweep private rows. */
   private controlPredicate(offset: number, alias: '' | 'j' | 'c' | 'p' | 'm' = '') {
-    return this.workerScope ? workerQueuePredicate(this.workerScope, offset, alias) : { sql: 'TRUE', params: [] as unknown[] };
+    return this.workerScope ? workerQueuePredicate(this.workerScope, offset, alias)
+      : { sql: genericJobDomainSql(alias || 'minion_jobs'), params: [] as unknown[] };
   }
   /** Original authority for genericAuthorityCasSql. Scoped calls pass NULL (the
    * native fence is the authority). An unscoped call with no original authority
@@ -1746,6 +1750,7 @@ export class MinionQueue {
               AND timeout_at IS NOT NULL
               AND timeout_at < now()
               AND lock_until > now()
+              AND ${this.genericDomainSql()}
             FOR UPDATE SKIP LOCKED
          )
          RETURNING *`,
@@ -1800,7 +1805,7 @@ export class MinionQueue {
          SELECT $1, 'minions', $2::jsonb
          WHERE EXISTS (
            SELECT 1 FROM minion_jobs
-           WHERE id = $1 AND status NOT IN ('completed','failed','dead','cancelled')
+           WHERE id = $1 AND ${this.genericDomainSql()} AND status NOT IN ('completed','failed','dead','cancelled')
          )`,
         [parentJobId, childDone]
       );
@@ -1810,7 +1815,7 @@ export class MinionQueue {
     for (const parentId of [...parentIds].sort((a, b) => a - b)) {
       await tx.executeRaw(
         `UPDATE minion_jobs SET status = 'waiting', started_at = NULL, updated_at = now()
-         WHERE id = $1 AND status = 'waiting-children'
+         WHERE id = $1 AND ${this.genericDomainSql()} AND status = 'waiting-children'
            AND NOT EXISTS (
              SELECT 1 FROM minion_jobs
              WHERE parent_job_id = $1
@@ -1894,6 +1899,7 @@ export class MinionQueue {
                   WHEN timeout_ms IS NOT NULL THEN timeout_ms * 2
                   ELSE COALESCE(lock_duration_ms, $1)::double precision * 2 * GREATEST(max_stalled, 1)
                 END
+              AND ${this.genericDomainSql()}
             FOR UPDATE SKIP LOCKED
          )
          RETURNING *`,
@@ -2386,6 +2392,7 @@ export class MinionQueue {
               AND status = 'active'
               AND lock_until < now() - ($2::double precision * interval '1 millisecond')
               AND stalled_counter + 1 < max_stalled
+              AND ${this.genericDomainSql()}
             FOR UPDATE SKIP LOCKED
          )
          RETURNING *`,
@@ -2403,6 +2410,7 @@ export class MinionQueue {
               AND status = 'active'
               AND lock_until < now() - ($2::double precision * interval '1 millisecond')
               AND stalled_counter + 1 >= max_stalled
+              AND ${this.genericDomainSql()}
             FOR UPDATE SKIP LOCKED
          )
          RETURNING *`,
@@ -2440,7 +2448,7 @@ export class MinionQueue {
         }
         await this.engine.executeRaw(
           `UPDATE minion_jobs SET status = 'waiting', started_at = NULL, updated_at = now()
-            WHERE status = 'waiting-children'
+            WHERE status = 'waiting-children' AND ${genericJobDomainSql()}
               AND NOT EXISTS (
                 SELECT 1 FROM minion_jobs c
                 WHERE c.parent_job_id = minion_jobs.id
@@ -2742,9 +2750,13 @@ export class MinionQueue {
     lockToken: string,
     opts?: { since?: Date }
   ): Promise<ChildDoneMessage[]> {
-    // Verify the caller holds the parent's lock.
+    // Verify the caller holds the parent's lock. The lease token is the read
+    // authority (only the claimer holds it; claim is domain-fenced above). For
+    // generic callers the parent must also be in the generic domain, so a
+    // private parent's inbox is never read through this generic surface even
+    // with a correct token. Scoped queues have no caller in src/ for this.
     const lockCheck = await this.engine.executeRaw<{ id: number }>(
-      `SELECT id FROM minion_jobs WHERE id = $1 AND lock_token = $2 AND status = 'active'`,
+      `SELECT id FROM minion_jobs WHERE id = $1 AND lock_token = $2 AND status = 'active' AND ${this.genericDomainSql()}`,
       [parentId, lockToken]
     );
     if (lockCheck.length === 0) return [];
