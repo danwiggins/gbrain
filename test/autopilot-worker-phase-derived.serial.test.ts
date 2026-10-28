@@ -90,6 +90,9 @@ afterAll(async () => {
   __setChatTransportForTests(null); __setEmbedTransportForTests(null); restorePacks();
   await disposePersistenceConsumer(engine);
   await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
+  // A shared PostgreSQL test database outlives this file: remove the pages this suite put in the default source
+  // (later suites run default-source cycles over it; extract_atoms would see them).
+  await engine.executeRaw("DELETE FROM pages WHERE source_id='default' AND (slug LIKE 'src/derived-%' OR slug LIKE 'notes/d3-%')");
   const clients = [...bearers.keys()];
   await engine.executeRaw('DELETE FROM oauth_tokens WHERE client_id=ANY($1::text[])', [clients]);
   await engine.executeRaw('DELETE FROM oauth_clients WHERE client_id=ANY($1::text[])', [clients]);
@@ -414,17 +417,17 @@ test('resolve_symbol_edges: a cycle-lock takeover mid-walk refuses every later b
 
 test('orphans: diagnostic under the remote read projection, counts only in the record, no write; the verifier requires it to still be true', async () => {
   const f = await fixture('default');
-  await seedPage('default', 'notes/linked-from'); await seedPage('default', 'notes/linked-to');
-  await seedPage('default', 'notes/island');
-  await seedPage('default', 'notes/private-island', { frontmatter: { visibility: 'private' } });
-  await engine.addLink('notes/linked-from', 'notes/linked-to', 'synthetic', 'mentions', undefined, undefined, undefined,
+  await seedPage('default', 'notes/d3-linked-from'); await seedPage('default', 'notes/d3-linked-to');
+  await seedPage('default', 'notes/d3-island');
+  await seedPage('default', 'notes/d3-private-island', { frontmatter: { visibility: 'private' } });
+  await engine.addLink('notes/d3-linked-from', 'notes/d3-linked-to', 'synthetic', 'mentions', undefined, undefined, undefined,
     { fromSourceId: 'default', toSourceId: 'default' });
   const linksBefore = await engine.executeRaw('SELECT * FROM links ORDER BY id');
   const job = await f.schedule();
   expect((await runWorker(f.control, job.id)).status).toBe('completed');
   const expected = await findOrphans(engine, { sourceId: 'default', excludePrivate: true });
-  expect(expected.orphans.map(o => o.slug)).toContain('notes/island');
-  expect(expected.orphans.map(o => o.slug)).not.toContain('notes/private-island');
+  expect(expected.orphans.map(o => o.slug)).toContain('notes/d3-island');
+  expect(expected.orphans.map(o => o.slug)).not.toContain('notes/d3-private-island');
   const outcome = await outcomeOf(job.id, 'orphans');
   // Counts only: no slug, slug digest or policy-exclusion count in the record.
   expect(outcome?.measured).toEqual({ sourceId: 'default', excludePrivate: true,
@@ -437,12 +440,12 @@ test('orphans: diagnostic under the remote read projection, counts only in the r
   const b = await bindingOf(job.id);
   expect(await verifyPhase('orphans', b)).toBe(true);
   // A private page never moves the diagnostic; a new public orphan makes the record untrue.
-  await seedPage('default', 'notes/private-two', { frontmatter: { visibility: 'private' } });
+  await seedPage('default', 'notes/d3-private-two', { frontmatter: { visibility: 'private' } });
   expect(await verifyPhase('orphans', b)).toBe(true);
-  await seedPage('default', 'notes/island-two');
+  await seedPage('default', 'notes/d3-island-two');
   expect(await verifyPhase('orphans', b)).toBe(false);
   // Exposing private pages to remote principals changes the projection: not proven.
-  await coordinated('default', tx => tx.executeRaw("UPDATE pages SET deleted_at=now() WHERE source_id='default' AND slug='notes/island-two'"));
+  await coordinated('default', tx => tx.executeRaw("UPDATE pages SET deleted_at=now() WHERE source_id='default' AND slug='notes/d3-island-two'"));
   expect(await verifyPhase('orphans', b)).toBe(true);
   await engine.setConfig('search.remote_private_pages', 'visible');
   try { expect(await verifyPhase('orphans', b)).toBe(false); }
