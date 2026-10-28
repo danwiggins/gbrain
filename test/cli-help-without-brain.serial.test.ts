@@ -38,6 +38,8 @@ const HELP_WITHOUT_BRAIN = [
   // ZE interim cleanup: the retired ze-switch shim answers --help engine-free
   // (truthful sunset copy + the canonical migration command).
   'ze-switch',
+  // G5 fenced recovery driver: engine-free dispatch; help never opens a datastore.
+  'recovery',
 ];
 
 /**
