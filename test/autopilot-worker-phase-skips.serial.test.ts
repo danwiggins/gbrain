@@ -119,6 +119,7 @@ afterAll(async () => {
   __setChatTransportForTests(null); __setEmbedTransportForTests(null); restorePacks();
   await disposePersistenceConsumer(engine);
   await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
+  await engine.executeRaw("DELETE FROM config WHERE key='cycle.propose_takes.enabled'"); // D4 switch set by beforeEach
   const clients = [...bearers.keys()];
   await engine.executeRaw('DELETE FROM oauth_tokens WHERE client_id=ANY($1::text[])', [clients]);
   await engine.executeRaw('DELETE FROM oauth_clients WHERE client_id=ANY($1::text[])', [clients]);

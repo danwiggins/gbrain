@@ -133,6 +133,7 @@ afterAll(async () => {
       AND (slug LIKE 'meetings/%' OR (type='atom' AND frontmatter->>'source_slug' LIKE 'meetings/%'))`);
     await engine.executeRaw("DELETE FROM extract_atoms_transcript_state WHERE source_id='default'");
     await engine.executeRaw("DELETE FROM config WHERE key IN ('models.dream.extract_atoms','cycle.extract_atoms.budget_usd')");
+    await engine.executeRaw("DELETE FROM config WHERE key='cycle.propose_takes.enabled'"); // D4 switch set by beforeEach
     // ...and leave no OAuth client referencing a fixture source (e2e setup truncates sources, not clients).
     const clients = [...bearers.keys()];
     await engine.executeRaw('DELETE FROM oauth_tokens WHERE client_id=ANY($1::text[])', [clients]);

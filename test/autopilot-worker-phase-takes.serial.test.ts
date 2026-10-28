@@ -113,14 +113,18 @@ beforeAll(async () => {
 afterAll(async () => {
   for (const [key, value] of Object.entries(priorEnv)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   __setChatTransportForTests(null); __setEmbedTransportForTests(null); restorePacks();
-  await disposePersistenceConsumer(engine);
-  await resetDefault();
-  await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
-  const clients = [...bearers.keys()];
-  await engine.executeRaw('DELETE FROM oauth_tokens WHERE client_id=ANY($1::text[])', [clients]);
-  await engine.executeRaw('DELETE FROM oauth_clients WHERE client_id=ANY($1::text[])', [clients]);
-  await engine.disconnect();
-}, 60_000);
+  const step = (name: string) => console.error(`[d4-afterAll] ${new Date().toISOString()} ${name}`);
+  step('dispose consumer'); await disposePersistenceConsumer(engine);
+  try {
+    step('reset default source'); await resetDefault();
+    await engine.executeRaw("DELETE FROM config WHERE key IN ('cycle.propose_takes.enabled','models.chat')");
+    step('disable writer guard'); await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
+    const clients = [...bearers.keys()];
+    step('delete oauth fixtures');
+    await engine.executeRaw('DELETE FROM oauth_tokens WHERE client_id=ANY($1::text[])', [clients]);
+    await engine.executeRaw('DELETE FROM oauth_clients WHERE client_id=ANY($1::text[])', [clients]);
+  } finally { step('disconnect'); await engine.disconnect(); step('done'); }
+}, 120_000);
 
 const coordinated = <T>(sourceId: string, fn: (tx: BrainEngine) => Promise<T>) =>
   engine.transaction(tx => withCoordinatedWrite(tx, [sourceId], () => fn(tx)));

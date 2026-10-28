@@ -93,6 +93,7 @@ afterAll(async () => {
   // A shared PostgreSQL test database outlives this file: remove the pages this suite put in the default source
   // (later suites run default-source cycles over it; extract_atoms would see them).
   await engine.executeRaw("DELETE FROM pages WHERE source_id='default' AND (slug LIKE 'src/derived-%' OR slug LIKE 'notes/d3-%')");
+  await engine.executeRaw("DELETE FROM config WHERE key='cycle.propose_takes.enabled'"); // D4 switch set by beforeEach
   const clients = [...bearers.keys()];
   await engine.executeRaw('DELETE FROM oauth_tokens WHERE client_id=ANY($1::text[])', [clients]);
   await engine.executeRaw('DELETE FROM oauth_clients WHERE client_id=ANY($1::text[])', [clients]);
