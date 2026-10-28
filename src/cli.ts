@@ -109,7 +109,7 @@ export const CLI_ONLY = new Set(['mcp', 'init', 'reinit-pglite', 'pglite-repair'
 // before the connectEngine terminator, like pglite-repair.
 'engine', 'db-repair',
 // Monthly backup-coverage check (engine via thunk — pre-engine branch, lock-safe).
-'backup']);
+'backup', 'recovery']);
 // CLI-only commands whose handlers print their own --help text. These are
 // excluded from the generic short-circuit so detailed per-command and
 // per-subcommand usage stays reachable.
@@ -205,7 +205,7 @@ const CLI_ONLY_SELF_HELP = new Set([
   'bootstrap', 'hook', 'sweep',
   // backup ships its own HELP (runBackupCli guard, engine-free — the command
   // dispatches in the pre-engine lane, so help never touches the PGLite lock).
-  'backup',
+  'backup', 'recovery',
   // cathedral-4: transcripts ships its own HELP (the ingest import lane +
   // the v0.29 recent reader). Without this the generic stub hides both.
   'transcripts',
@@ -2171,6 +2171,8 @@ async function handleCliOnly(command: string, args: string[]) {
     setCliExitVerdict(await runEngineStatus(args));
     return;
   }
+  // G5 fenced recovery driver: engine-free; opens only its explicit --source/--fenced-target.
+  if (command === 'recovery') { const { runRecoveryCli } = await import('./commands/recovery.ts'); setCliExitVerdict(await runRecoveryCli(args)); return; }
   if (command === 'db-repair') {
     const { runDbRepair } = await import('./commands/db-repair.ts');
     setCliExitVerdict(await runDbRepair(args));
