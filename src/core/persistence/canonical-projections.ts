@@ -38,7 +38,7 @@ export function compileCanonicalFactRows(page: CanonicalBodies, slug: string, so
  * passes no options and keeps its exact statements.
  */
 export async function applyCanonicalFactRows(tx: BrainEngine, factRows: readonly CanonicalFactRow[], slug: string, sourceId: string,
-  opts: { preserveSourcePrefixes?: readonly string[]; preserveIndexedExpiry?: boolean } = {}): Promise<void> {
+  opts: { preserveSourcePrefixes?: readonly string[] } = {}): Promise<void> {
   const incoming=JSON.stringify(factRows.map(f=>({row_num:f.row_num,fact:f.fact,visibility:f.visibility})));
   const preserve=(opts.preserveSourcePrefixes ?? []).map(prefix=>`${prefix.replace(/[\\%_]/g,'\\$&')}%`);
   await tx.executeRaw(`UPDATE facts f SET expired_at=COALESCE(expired_at,now()),row_num=NULL
@@ -48,13 +48,8 @@ export async function applyCanonicalFactRows(tx: BrainEngine, factRows: readonly
     AND NOT (COALESCE(f.source,'') LIKE ANY($4::text[]))` : ''}`,preserve.length ? [sourceId,slug,incoming,preserve] : [sourceId,slug,incoming]);
   if (!factRows.length) return;
   await tx.insertFacts([...factRows],{source_id:sourceId}); // gbrain-allow-direct-insert: canonical fence projection shares the coordinated write transaction
-  // preserveIndexedExpiry (adapter only): a fence row the Markdown leaves open
-  // never re-opens an expiry or validity bound the index already records at
-  // this revision (cross-page supersession, consolidation, DB-side forget).
-  const until = opts.preserveIndexedExpiry ? 'COALESCE($8::timestamptz,valid_until)' : '$8::timestamptz';
-  const expired = opts.preserveIndexedExpiry ? 'COALESCE($9::timestamptz,expired_at)' : '$9::timestamptz';
   for (const fact of factRows) await tx.executeRaw(`UPDATE facts SET kind=$4,notability=$5,context=$6,
-    valid_from=COALESCE($7::timestamptz,valid_from),valid_until=${until},expired_at=${expired},
+    valid_from=COALESCE($7::timestamptz,valid_from),valid_until=$8::timestamptz,expired_at=$9::timestamptz,
     source=$10,confidence=$11,claim_metric=$12,claim_value=$13,claim_unit=$14,claim_period=$15
     WHERE source_id=$1 AND source_markdown_slug=$2 AND row_num=$3`,
   [sourceId,slug,fact.row_num,fact.kind,fact.notability,fact.context,fact.valid_from?.toISOString()??null,

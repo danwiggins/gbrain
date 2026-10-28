@@ -170,22 +170,37 @@ completion never stamps source-cycle or global freshness.
   per-source cycle-lock acquisition and the claimed job row FOR SHARE; a lock
   refresh precedes every provider call and publication. A takeover parks the job.
 - `extract_facts` repairs fence/index drift with publication's own canonical
-  projection (expire-and-detach, never delete; `cli:` rows preserved; an
-  index-side expiry or validity bound is never re-opened) under the coordinated
-  write capability, page lock and revision CAS. An unprojectable or refused page
-  makes the walk `complete_with_exceptions`, which never verifies. Checkout-backed
+  projection (expire-and-detach, never delete; `cli:` rows preserved) under the
+  coordinated write capability, page lock and revision CAS. Index validity and
+  expiry bounds: never moved later than the indexed bound; an index-only bound
+  is kept only when set after the page's last canonical write (otherwise it is
+  stale and cleared). A walk with exceptions is `complete_with_exceptions`: it
+  verifies only if every exception is a page still provably unprojectable at its
+  recorded revision; refused or deferred repairs never verify.
+  Follow-up (D1 known gap): a source larger than `FACTS_PAGE_LIMIT` never
+  verifies, because a whole walk must fit one claim (no cross-job cursor-chain
+  proof yet). Checkout-backed
   sources are `unmigrated_checkout`: the phantom-redirect pass needs filesystem
   publication that is not migrated. Checkoutless sources (production) have no
   phantom pass by construction.
 - `extract_atoms` freezes its plan and reserved request IDs before any paid
-  call. A per-item attempt marker (with its cost estimate) commits in the same
-  transaction as the disclosure check, immediately before the call; an attempt
-  with no frozen result is never repeated in that job (charged at its estimate,
-  counted toward the malformed bound). The provider sees only the body with all
-  takes fences removed and world facts rows kept (fail-closed on variant or
-  multiple fences); quotes verify against that text. Publication re-checks the
-  source revision and page privacy. Spend settles per item inside its record
-  transaction and the cap is per job. It freezes provider output before publication, publishes atom pages only
+  call. A per-item attempt marker commits in the same transaction as the
+  disclosure check, a cross-job unresolved-attempt counter (keyed by source page
+  and content hash) and the SETTLED cost estimate (upper bound: one token per
+  UTF-8 input byte plus the full output allowance), immediately before the call;
+  the record reconciles it to the actual cost. An attempt with no frozen result
+  is never repeated in that job; after `MAX_UNRESOLVED_ATTEMPTS` unresolved
+  attempts on identical content (any jobs, including dead-lettered ones) no new
+  call is made until the page changes (crashes never tombstone content). The cap
+  is per job and counts every attempt estimate. Unpriced models are refused. The
+  provider text is REBUILT, not stripped: prose outside fences, no takes fence,
+  each facts fence re-rendered from its parsed world rows; any unreadable fence
+  line, comment, variant marker, crossing or unclosed fence withholds the page.
+  Quotes verify against that text. Immediately before each `put_page`, in a
+  fenced step with the lock proof, the source must still be at the disclosed
+  revision and not private (residual window: the put_page admission itself runs
+  later, in the coordinator's transaction). The pack gate is a strict read: an
+  unreadable pack is `pack_unavailable`, never a skip. It freezes provider output before publication, publishes atom pages only
   as native `put_page` requests under the worker's principal, and keeps its
   zero-yield/malformed checkpoint in `extract_atoms_transcript_state` (no
   source-page edit). `visibility: private` pages are skipped: the adapter has

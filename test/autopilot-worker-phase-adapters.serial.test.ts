@@ -46,7 +46,9 @@ import { withCoordinatedWrite } from '../src/core/persistence/context.ts';
 import { registerLocalWriter } from '../src/core/persistence/identity.ts';
 import { applyCanonicalFactRows, compileCanonicalFactRows } from '../src/core/persistence/canonical-projections.ts';
 import { runExtractFacts } from '../src/core/cycle/extract-facts.ts';
-import { protectedPageCheckpointKey } from '../src/core/cycle/extract-atoms.ts';
+import { EXTRACT_PROMPT, protectedPageCheckpointKey } from '../src/core/cycle/extract-atoms.ts';
+import { providerSafeText } from '../src/core/autopilot-service/worker-phase-atoms.ts';
+import { costForUsage } from '../src/core/budget/budget-tracker.ts';
 import { FACTS_PAGE_LIMIT } from '../src/core/autopilot-service/worker-phase-facts.ts';
 import { assertSafeE2eDatabaseUrl } from './helpers/db-guard.ts';
 import { __setChatTransportForTests, __setEmbedTransportForTests, type ChatOpts, type ChatResult } from '../src/core/ai/gateway.ts';
@@ -252,8 +254,8 @@ test('the writer guard refuses the legacy destructive reconcile; the protected a
   expect(await factsOf(f.sourceId, 'people/db-bounded')).toEqual([
     { row_num: 1, fact: 'Bounded in the index', source: 's', expired: true }, { row_num: 2, fact: 'Missing beside it', source: 's', expired: false }]);
   const b = await bindingOf(job.id);
-  // Known exceptions (an unprojectable fence) are never proven complete.
-  expect(await verifyPhase('extract_facts', b)).toBe(false);
+  // The only exception is a fence proven still unprojectable at its recorded revision.
+  expect(await verifyPhase('extract_facts', b)).toBe(true);
   expect(await verifyPhase('extract_atoms', b)).toBe(true); // excluded by the original plan
   // Repair the malformed fence through publication's projection; the next cycle is complete.
   await seedPage(f.sourceId, 'people/malformed', FENCE('| 3 | Untouched legacy index row | fact | 1.0 | world | high | 2020-01-01 |  | s |  |'), { project: true });
@@ -454,6 +456,17 @@ test('extract_atoms: pack-gated skip and budget stop make no provider call and p
   process.env.GBRAIN_SCHEMA_PACK = 'gbrain-everything';
   // The genuine skip is re-checked against the CURRENT pack, not trusted from the record.
   expect(await verifyPhase('extract_atoms', await bindingOf(gatedJob.id))).toBe(false);
+  // An unreadable pack is never "not declared": strict read, no skip proof.
+  process.env.GBRAIN_SCHEMA_PACK = 'no-such-pack-d1';
+  expect(await verifyPhase('extract_atoms', await bindingOf(gatedJob.id))).toBe(false);
+  const unreadable = await runWorker(f.control, (await f.schedule({})).id);
+  expect(unreadable.result?.phases.phases).toContainEqual({ phase: 'extract_atoms', state: 'ran', disposition: 'pack_unavailable' });
+  process.env.GBRAIN_SCHEMA_PACK = 'gbrain-everything';
+  // An unpriced model gets no ambiguity budget: never called.
+  await engine.setConfig('models.dream.extract_atoms', 'litellm:d1-unpriced-model');
+  const unpriced = await runWorker(f.control, (await f.schedule({})).id);
+  expect(unpriced.result?.phases.phases).toContainEqual({ phase: 'extract_atoms', state: 'ran', disposition: 'provider_unpriced' });
+  await engine.setConfig('models.dream.extract_atoms', MODEL);
   await engine.setConfig('cycle.extract_atoms.budget_usd', '0.000001');
   const capped = await runWorker(f.control, (await f.schedule({})).id);
   expect(capped.result?.phases.phases).toContainEqual({ phase: 'extract_atoms', state: 'ran', disposition: 'backlog' });
@@ -660,10 +673,154 @@ test('extract_atoms: an interrupted provider attempt (lock lost before its recor
   expect(await f.control.runPhases(job.id, 'crash')).toMatchObject({ state: 'completed' });
   expect(chatInputs.filter(c => c.includes('crash-source'))).toHaveLength(1); // ambiguous: never re-asked
   const record = await readPhaseArtifact<Record<string, any>>(engine, job.id, `${PHASE_ARTIFACT_PREFIX}extract_atoms.item-${crashOrdinal}.json`);
-  expect(record).toMatchObject({ state: 'ambiguous_attempt', failCount: 1, pages: [] });
+  // Ambiguous attempts are NOT deterministic failures: no content strike; a separate cross-job counter instead.
+  expect(record).toMatchObject({ state: 'ambiguous_attempt', failCount: 0, pages: [] });
   expect(record!.spendUsd).toBeGreaterThan(0);
   const [spend] = await engine.executeRaw<{ cents: string | null }>("SELECT sum(spend_cents)::text AS cents FROM mcp_spend_log WHERE client_id=$1 AND operation='extract_atoms'", [f.client.clientId]);
   expect(Number(spend.cents)).toBeGreaterThan(0);
+  expect(await engine.executeRaw('SELECT 1 FROM extract_atoms_transcript_state WHERE file_path=$1', [protectedPageCheckpointKey('meetings/crash')])).toHaveLength(0);
   expect((await engine.executeRaw<{ fail_count: number }>('SELECT fail_count FROM extract_atoms_transcript_state WHERE file_path=$1',
-    [protectedPageCheckpointKey('meetings/crash')]))[0].fail_count).toBe(1);
+    ['gbrain-protected-attempt:meetings/crash']))[0].fail_count).toBe(1);
 }, 180_000);
+
+// ── Fix round 2 regressions ──────────────────────────────────────────────
+
+const markDead = (jobId: number) => engine.executeRaw("UPDATE minion_jobs SET status='dead',lock_token=NULL WHERE id=$1", [jobId]);
+
+test('extract_atoms: crossing fences, unreadable private rows and variant visibility cells withhold the page; nothing reaches the provider', async () => {
+  process.env.GBRAIN_SCHEMA_PACK = 'gbrain-everything';
+  const f = await fixture('default');
+  const header = '| # | claim | kind | confidence | visibility | notability | valid_from | valid_until | source | context |\n|---|-------|------|------------|------------|------------|------------|-------------|--------|---------|';
+  const shapes: Record<string, string> = {
+    crossing: `<!--- gbrain:takes:begin -->\n<!--- gbrain:facts:begin -->\n<!--- gbrain:takes:end -->\n${header}\n| 2 | SECRET-CROSSING private | fact | 1.0 | private | high | 2020-01-01 |  | s |  |\n<!--- gbrain:facts:end -->`,
+    unreadable: `<!--- gbrain:facts:begin -->\n${header}\n| 2 | SECRET-UNREADABLE row | fact | not-a-number | private | high | 2020-01-01 |  | s |  |\n<!--- gbrain:facts:end -->`,
+    variant: `<!--- gbrain:facts:begin -->\n${header}\n| 2 | SECRET-VARIANT row | fact | 1.0 | privte | high | 2020-01-01 |  | s |  |\n<!--- gbrain:facts:end -->`,
+    short: `<!--- gbrain:facts:begin -->\n${header}\n| 2 | SECRET-SHORT row | fact | 1.0 | private |\n<!--- gbrain:facts:end -->`,
+    comment: `<!--- gbrain:facts:begin -->\n${header}\n<!-- SECRET-COMMENT note -->\n<!--- gbrain:facts:end -->`,
+  };
+  for (const [name, fence] of Object.entries(shapes)) {
+    expect(providerSafeText(`Prose ATOMS-TWO.\n\n${fence}\n`)).toBeNull();
+    await seedPage('default', `meetings/shape-${name}`, `${prose(`ATOMS-TWO shape-${name}`)}\n\n${fence}\n`, { type: 'meeting' });
+  }
+  // A well-formed fence keeps world rows (re-rendered canonically); private rows, even spelled ' PRIVATE ', are dropped.
+  const ok = providerSafeText(`Prose.\n\n<!--- gbrain:facts:begin -->\n${header}\n| 1 | WORLD-KEPT | fact | 1.0 | world | high | 2020-01-01 |  | s |  |\n| 2 | SECRET-SPELLED | fact | 1.0 |  PRIVATE  | high | 2020-01-01 |  | s |  |\n<!--- gbrain:facts:end -->\n`);
+  expect(ok).toContain('WORLD-KEPT'); expect(ok).not.toContain('SECRET');
+  const job = await f.schedule({});
+  expect((await runWorker(f.control, job.id)).status).toBe('completed');
+  const seen = chatInputs.join('\n');
+  expect(seen).not.toContain('SECRET-');
+  for (const name of Object.keys(shapes)) {
+    expect(seen).not.toContain(`shape-${name}`);
+    expect((await engine.executeRaw<{ tombstoned: boolean }>('SELECT tombstoned FROM extract_atoms_transcript_state WHERE file_path=$1',
+      [protectedPageCheckpointKey(`meetings/shape-${name}`)]))[0]?.tombstoned).toBe(true);
+  }
+}, 180_000);
+
+test('extract_atoms: interrupted attempts are counted across jobs (dead jobs too) and bound new calls; estimates settle with the marker', async () => {
+  process.env.GBRAIN_SCHEMA_PACK = 'gbrain-everything';
+  const f = await fixture('default');
+  await seedPage('default', 'meetings/xjob', prose('ATOMS-TWO xjob-source'), { type: 'meeting' });
+  onChat = async content => { if (content.includes('xjob-source')) await steal('default'); };
+  const spent = async () => Number((await engine.executeRaw<{ cents: string | null }>(
+    "SELECT sum(spend_cents)::text AS cents FROM mcp_spend_log WHERE client_id=$1 AND operation='extract_atoms'", [f.client.clientId]))[0].cents ?? 0);
+  for (let n = 1; n <= 3; n++) {
+    const job = await directClaim(f, `xjob-${n}`);
+    expect(await f.control.runPhases(job.id, `xjob-${n}`)).toMatchObject({ state: 'parked', reason: 'cycle_lock_lost' });
+    await engine.executeRaw('DELETE FROM gbrain_cycle_locks WHERE id=$1', [cycleLockIdFor('default')]);
+    await markDead(job.id); // e.g. a wall-clock timeout dead-letters it: no resume ever settles it
+    expect(await spent()).toBeGreaterThan(0); // the estimate settled with the marker, before the call
+  }
+  expect(chatInputs.filter(c => c.includes('xjob-source'))).toHaveLength(3);
+  onChat = null;
+  const fourth = await directClaim(f, 'xjob-4');
+  expect(await f.control.runPhases(fourth.id, 'xjob-4')).toMatchObject({ state: 'completed' });
+  expect(chatInputs.filter(c => c.includes('xjob-source'))).toHaveLength(3); // bound reached: no fourth paid call
+  const plan = (await readPhaseArtifact<{ items: Array<{ ordinal: number; slug: string }> }>(engine, fourth.id,
+    `${PHASE_ARTIFACT_PREFIX}extract_atoms.plan.json`))!;
+  const ordinal = plan.items.find(i => i.slug === 'meetings/xjob')!.ordinal;
+  expect(await readPhaseArtifact(engine, fourth.id, `${PHASE_ARTIFACT_PREFIX}extract_atoms.item-${ordinal}.json`)).toMatchObject({ state: 'attempt_bound' });
+  // Crashes alone never tombstone content.
+  expect(await engine.executeRaw('SELECT 1 FROM extract_atoms_transcript_state WHERE file_path=$1 AND tombstoned', [protectedPageCheckpointKey('meetings/xjob')])).toHaveLength(0);
+}, 240_000);
+
+test('extract_atoms: the per-job cap counts an earlier claim\'s unrecorded attempt before admitting the next call', async () => {
+  process.env.GBRAIN_SCHEMA_PACK = 'gbrain-everything';
+  const f = await fixture('default');
+  await seedPage('default', 'meetings/cap-second', prose('ATOMS-TWO cap-second-source'), { type: 'meeting' });
+  await seedPage('default', 'meetings/cap-first', prose('ATOMS-TWO cap-first-source'), { type: 'meeting' }); // newest: first
+  const estimate = (slug: string, body: string) => costForUsage(MODEL, Buffer.byteLength(EXTRACT_PROMPT)
+    + Buffer.byteLength(`Source: ${slug}\n\n---\n\n${providerSafeText(body)!}`), 4096, 'chat')!;
+  const first = estimate('meetings/cap-first', prose('ATOMS-TWO cap-first-source'));
+  await engine.setConfig('cycle.extract_atoms.budget_usd', String(first * 1.5));
+  onChat = async content => { if (content.includes('cap-first-source')) await steal('default'); };
+  const job = await directClaim(f, 'cap');
+  expect(await f.control.runPhases(job.id, 'cap')).toMatchObject({ state: 'parked', reason: 'cycle_lock_lost' });
+  onChat = null;
+  await engine.executeRaw('DELETE FROM gbrain_cycle_locks WHERE id=$1', [cycleLockIdFor('default')]);
+  expect(await f.control.runPhases(job.id, 'cap')).toMatchObject({ state: 'completed' });
+  expect(chatInputs.some(c => c.includes('cap-second-source'))).toBe(false); // first's estimate + second's > cap
+  const outcome = await outcomeOf(job.id, 'extract_atoms');
+  expect(outcome).toMatchObject({ budgetExhausted: true, disposition: 'backlog' });
+  expect(outcome!.spendUsd).toBeCloseTo(first, 10); // prior-claim estimate included
+}, 180_000);
+
+test('extract_atoms: a source flipped private between two atom publications stops the second', async () => {
+  process.env.GBRAIN_SCHEMA_PACK = 'gbrain-everything';
+  const f = await fixture('default');
+  await seedPage('default', 'meetings/pubflip', prose('ATOMS-TWO pubflip-source'), { type: 'meeting' });
+  await engine.executeRaw(`CREATE OR REPLACE FUNCTION d1_test_pubflip() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN
+    IF NEW.type='atom' AND NEW.frontmatter->>'source_slug'='meetings/pubflip' THEN
+      UPDATE pages SET frontmatter=frontmatter||'{"visibility":"private"}'::jsonb WHERE source_id=NEW.source_id AND slug='meetings/pubflip';
+    END IF; RETURN NEW; END $fn$`);
+  await engine.executeRaw('CREATE TRIGGER d1_test_pubflip AFTER INSERT ON pages FOR EACH ROW EXECUTE FUNCTION d1_test_pubflip()');
+  try {
+    const job = await directClaim(f, 'pubflip');
+    expect(await f.control.runPhases(job.id, 'pubflip')).toMatchObject({ state: 'completed' });
+    const published = await engine.executeRaw("SELECT 1 FROM pages WHERE source_id='default' AND type='atom' AND frontmatter->>'source_slug'='meetings/pubflip'");
+    expect(published).toHaveLength(1);
+    expect((await outcomeOf(job.id, 'extract_atoms'))!.withheldPublications).toBe(1);
+  } finally {
+    await engine.executeRaw('DROP TRIGGER IF EXISTS d1_test_pubflip ON pages');
+    await engine.executeRaw('DROP FUNCTION IF EXISTS d1_test_pubflip()');
+  }
+}, 180_000);
+
+test('extract_facts: index bounds — never moved later, stale ones (older than the page) cleared, newer ones kept', async () => {
+  const f = await fixture();
+  await seedPage(f.sourceId, 'people/bounds', FENCE(`| 1 | Fence ends early | fact | 1.0 | world | high | 2020-01-01 | 2025-01-01 | s |  |
+| 2 | Fence ends late | fact | 1.0 | world | high | 2020-01-01 | 2030-01-01 | s |  |
+| 3 | Stale index expiry | fact | 1.0 | world | high | 2020-01-01 |  | s |  |`), { project: true });
+  await coordinated(f.sourceId, async tx => {
+    await tx.executeRaw("UPDATE facts SET valid_until='2030-01-01' WHERE source_id=$1 AND source_markdown_slug='people/bounds' AND row_num=1", [f.sourceId]);
+    await tx.executeRaw("UPDATE facts SET valid_until='2025-06-01' WHERE source_id=$1 AND source_markdown_slug='people/bounds' AND row_num=2", [f.sourceId]);
+    // Older than the page's last canonical write: residue, not a later DB-side change.
+    await tx.executeRaw("UPDATE facts SET expired_at='2001-01-01' WHERE source_id=$1 AND source_markdown_slug='people/bounds' AND row_num=3", [f.sourceId]);
+  });
+  const job = await directClaim(f, 'bounds');
+  expect(await f.control.runPhases(job.id, 'bounds')).toMatchObject({ state: 'completed' });
+  const rows = await engine.executeRaw<{ row_num: number; until: string | null; expired: boolean }>(`SELECT row_num,to_char(valid_until,'YYYY-MM-DD') AS until,
+    expired_at IS NOT NULL AS expired FROM facts WHERE source_id=$1 AND source_markdown_slug='people/bounds' ORDER BY row_num`, [f.sourceId]);
+  expect(rows).toEqual([
+    { row_num: 1, until: '2025-01-01', expired: false }, // index 2030 later than fence 2025: drift, moved earlier
+    { row_num: 2, until: '2025-06-01', expired: false }, // index earlier than fence 2030: kept (never later)
+    { row_num: 3, until: null, expired: false },         // stale index-only expiry cleared
+  ]);
+  expect(await verifyPhase('extract_facts', await bindingOf(job.id))).toBe(true);
+}, 120_000);
+
+test('extract_facts: a non_authoritative page verifies only while it is still provably unprojectable at its revision', async () => {
+  const f = await fixture();
+  await seedPage(f.sourceId, 'people/blocked', FENCE('| 1 | Fence claim at row one | fact | 1.0 | world | high | 2020-01-01 |  | s |  |'));
+  await coordinated(f.sourceId, tx => tx.insertFacts([{ fact: 'Conversation row holding position one', source: 'cli:conversation',
+    visibility: 'private', row_num: 1, source_markdown_slug: 'people/blocked', entity_slug: 'people/blocked' }], { source_id: f.sourceId }));
+  const job = await directClaim(f, 'blocked');
+  expect(await f.control.runPhases(job.id, 'blocked')).toMatchObject({ state: 'completed' });
+  const outcome = await outcomeOf(job.id, 'extract_facts');
+  expect(outcome).toMatchObject({ disposition: 'complete_with_exceptions' });
+  expect(outcome!.pages).toEqual([expect.objectContaining({ slug: 'people/blocked', d: 'non_authoritative' })]);
+  const b = await bindingOf(job.id);
+  expect(await verifyPhase('extract_facts', b)).toBe(true);
+  // The blocking row goes away at the SAME revision: the page is now projectable, so the record no longer proves it.
+  await coordinated(f.sourceId, tx => tx.executeRaw("DELETE FROM facts WHERE source_id=$1 AND source_markdown_slug='people/blocked'", [f.sourceId]));
+  expect(await verifyPhase('extract_facts', b)).toBe(false);
+}, 120_000);

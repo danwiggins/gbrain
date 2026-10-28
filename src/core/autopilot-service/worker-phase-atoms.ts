@@ -48,8 +48,8 @@ import { prepareWorkerExecutionPhase, readWorkerExecutionBinding,
 import { WorkerTaskParkedError } from './worker-task-parked.ts';
 import { artifactFile, assertHeader, jobHeader, outcomeFile, phaseHeader, PhaseIntegrityError, readPhaseArtifact,
   writePhaseArtifact, type PhaseFence, type PhaseHeader } from './worker-phase-contract.ts';
-import { FACTS_FENCE_BEGIN, FACTS_FENCE_END, parseFactsFence, stripFactsFence } from '../facts-fence.ts';
-import { TAKES_FENCE_BEGIN, TAKES_FENCE_END, stripTakesFence } from '../takes-fence.ts';
+import { FACTS_FENCE_BEGIN, FACTS_FENCE_END, parseFactsFence, renderFactsTable } from '../facts-fence.ts';
+import { TAKES_FENCE_BEGIN, TAKES_FENCE_END } from '../takes-fence.ts';
 import type { PhaseRunResult } from './worker-phase-facts.ts';
 
 /** Reserved publications per item; the prompt asks for 1-3 atoms. Extra atoms are counted, not published. */
@@ -65,25 +65,32 @@ interface AtomsPlan extends Omit<PhaseHeader, 'generation'> {
 }
 interface PreparedPage { requestId: string; slug: string; expectedRevision: string | null; content: string; }
 type ItemState = 'prepared' | 'zero_yield' | 'malformed' | 'tombstoned' | 'superseded' | 'binding_conflict'
-  | 'ambiguous_attempt' | 'provider_failed' | 'budget_deferred' | 'withheld' | 'withheld_fence';
+  | 'ambiguous_attempt' | 'attempt_bound' | 'provider_failed' | 'budget_deferred' | 'withheld' | 'withheld_fence';
 interface ItemRecord extends Omit<PhaseHeader, 'generation'> {
   ordinal: number; slug: string; contentHash: string; state: ItemState; failCount: number; dropped: number; pages: PreparedPage[];
   /** Source revision the provider input was read at; publication requires it unchanged. */
   sourceRevision: string | null;
-  /** Provider spend of this item, settled to the principal in the record's own transaction. */
+  /** Provider spend of this item: the estimate settled with the attempt marker, reconciled to actual here. */
   spendUsd: number;
 }
 /** Insert-once, committed BEFORE the provider call; an attempt without a record is ambiguous. */
 interface AttemptRecord extends Omit<PhaseHeader, 'generation'> {
   ordinal: number; slug: string; contentHash: string; sourceRevision: string; promptDigest: string; estimateUsd: number | null;
 }
-/** Counted toward MAX_DETERMINISTIC_FAILURES on identical content, then tombstoned. */
-const COUNTED: ReadonlySet<ItemState> = new Set(['malformed', 'binding_conflict', 'ambiguous_attempt']);
+/** Content-deterministic failures: counted toward MAX_DETERMINISTIC_FAILURES on identical content, then tombstoned. */
+const COUNTED: ReadonlySet<ItemState> = new Set(['malformed', 'binding_conflict']);
 /** Content stays discoverable (retryable) or its result is unpublished: never `complete`. */
 const UNSETTLED: ReadonlySet<ItemState> = new Set(['malformed', 'superseded', 'binding_conflict', 'ambiguous_attempt',
-  'provider_failed', 'budget_deferred']);
+  'attempt_bound', 'provider_failed', 'budget_deferred']);
+/**
+ * Interrupted provider attempts on identical content, across ALL jobs, before
+ * any new call is refused. A separate counter from deterministic failures: a
+ * crash never tombstones content; it only stops paying for it until an edit.
+ */
+export const MAX_UNRESOLVED_ATTEMPTS = 3;
 export interface AtomsOutcome extends PhaseHeader {
-  disposition: 'complete' | 'backlog' | 'not_in_active_pack' | 'unmigrated_checkout' | 'provider_unavailable';
+  disposition: 'complete' | 'backlog' | 'not_in_active_pack' | 'pack_unavailable' | 'unmigrated_checkout'
+    | 'provider_unavailable' | 'provider_unpriced';
   planned: number; recorded: number; published: number; failedPublications: number; withheldPublications: number;
   budgetExhausted: boolean; providerFailures: number; spendUsd: number;
 }
@@ -131,9 +138,16 @@ async function liveSource(db: Pick<BrainEngine, 'executeRaw'>, b: Readonly<Worke
   }
   return source;
 }
-async function packDeclares(engine: BrainEngine): Promise<boolean> {
-  const { packDeclaresPhase } = await import('../cycle.ts');
-  return packDeclaresPhase(engine, 'extract_atoms');
+/**
+ * Strict pack read (same resolution as cycle.ts packDeclaresPhase). Unlike the
+ * legacy gate it THROWS when the pack cannot be resolved: an unreadable pack is
+ * never evidence that the phase is not declared.
+ */
+async function packDeclaresStrict(): Promise<boolean> {
+  const { loadActivePack } = await import('../schema-pack/load-active.ts');
+  const { loadConfig } = await import('../config.ts');
+  const resolved = await loadActivePack({ cfg: loadConfig(), remote: false });
+  return (resolved.manifest.phases ?? []).map(String).includes('extract_atoms');
 }
 const discover = (db: BrainEngine, sourceId: string, limit: number) =>
   discoverExtractablePages(db, sourceId, undefined, limit, { strict: true, protectedCheckpoints: true, excludePrivate: true });
@@ -158,6 +172,28 @@ async function checkpointed(db: Pick<BrainEngine, 'executeRaw'>, sourceId: strin
     [sourceId, protectedPageCheckpointKey(slug), contentHash.slice(0, 16)]);
   return rows.length > 0;
 }
+
+/** Cross-job registry of unresolved provider attempts, keyed by source page + content hash (not job). */
+const attemptKey = (slug: string) => `gbrain-protected-attempt:${slug}`;
+async function unresolvedAttempts(tx: Pick<BrainEngine, 'executeRaw'>, sourceId: string, slug: string, contentHash: string): Promise<number> {
+  const [row] = await tx.executeRaw<{ fail_count: number | string }>(`SELECT fail_count FROM extract_atoms_transcript_state
+    WHERE source_id=$1 AND file_path=$2 AND content_hash=$3`, [sourceId, attemptKey(slug), contentHash.slice(0, 16)]);
+  return Number(row?.fail_count ?? 0);
+}
+async function adjustAttempts(tx: BrainEngine, sourceId: string, slug: string, contentHash: string, delta: 1 | -1): Promise<void> {
+  const key = [sourceId, attemptKey(slug), contentHash.slice(0, 16)];
+  if (delta === 1) {
+    await tx.executeRaw(`INSERT INTO extract_atoms_transcript_state(source_id,file_path,content_hash,fail_count,tombstoned,updated_at)
+      VALUES($1,$2,$3,1,FALSE,now()) ON CONFLICT(source_id,file_path,content_hash) DO UPDATE SET
+        fail_count=extract_atoms_transcript_state.fail_count+1,updated_at=now()`, key);
+    return;
+  }
+  // Resolved: the attempt's result is frozen. No row remains once nothing is unresolved.
+  await tx.executeRaw('UPDATE extract_atoms_transcript_state SET fail_count=fail_count-1,updated_at=now() WHERE source_id=$1 AND file_path=$2 AND content_hash=$3', key);
+  await tx.executeRaw('DELETE FROM extract_atoms_transcript_state WHERE source_id=$1 AND file_path=$2 AND content_hash=$3 AND fail_count<=0', key);
+}
+const settleSpend = (tx: BrainEngine, b: Readonly<WorkerExecutionBinding>, usd: number, model: string) => usd === 0 ? Promise.resolve()
+  : recordSpend(tx, { clientId: b.clientId, tokenName: null, operation: 'extract_atoms', spendCents: Math.round(usd * 1_000_000) / 10_000, model });
 
 async function workerAuth(raw: BrainEngine, deps: AtomsDeps, b: Readonly<WorkerExecutionBinding>): Promise<AuthInfo> {
   await deps.credential.prepare(b.clientId); // outside every transaction
@@ -185,22 +221,42 @@ export function isPrivatePage(frontmatter: unknown): boolean {
   const v = (frontmatter as Record<string, unknown> | null | undefined)?.visibility;
   return typeof v === 'string' && v.trim().toLowerCase() === 'private';
 }
-const count = (body: string, needle: string) => body.split(needle).length - 1;
+const MARKERS: ReadonlyMap<string, string> = new Map([[FACTS_FENCE_BEGIN, 'facts:begin'], [FACTS_FENCE_END, 'facts:end'],
+  [TAKES_FENCE_BEGIN, 'takes:begin'], [TAKES_FENCE_END, 'takes:end']]);
 /**
- * The only text a provider may see: the body with every takes fence removed and
- * only world facts-fence rows kept. Fail-closed (null = withhold the page) when
- * the fences are not exactly one well-formed begin/end pair each, or when any
- * non-world row would survive the strip.
+ * The only text a provider may see, REBUILT rather than stripped: prose outside
+ * fences verbatim, every takes fence dropped, and each facts fence re-rendered
+ * canonically from its parsed WORLD rows only. Fail-closed (null = withhold) when
+ * any line mentions a fence marker that is not exactly a marker line, when
+ * markers are not well-nested begin/end pairs (no crossing, nesting or open
+ * fence), or when any line inside a facts fence is not a table line the parser
+ * read: a header, a separator, or a valid row (comments, prose, malformed or
+ * unreadable rows all withhold the page).
  */
 export function providerSafeText(body: string): string | null {
-  for (const [kind, begin, end] of [['facts', FACTS_FENCE_BEGIN, FACTS_FENCE_END], ['takes', TAKES_FENCE_BEGIN, TAKES_FENCE_END]] as const) {
-    const b = count(body, begin), e = count(body, end);
-    if (b !== e || b > 1 || count(body, `gbrain:${kind}:begin`) !== b || count(body, `gbrain:${kind}:end`) !== e) return null;
-    if (b === 1 && body.indexOf(end) < body.indexOf(begin)) return null;
+  const out: string[] = []; let region: string[] | null = null; let open: 'facts' | 'takes' | null = null;
+  for (const line of body.split(/\r\n|\r|\n/)) {
+    const marker = MARKERS.get(line.trim());
+    if (!marker && /gbrain\s*:\s*(facts|takes)/i.test(line)) return null;
+    if (!marker) { if (open === null) out.push(line); else if (open === 'facts') region!.push(line); continue; }
+    const [kind, edge] = marker.split(':') as ['facts' | 'takes', 'begin' | 'end'];
+    if (edge === 'begin') { if (open !== null) return null; open = kind; region = []; continue; }
+    if (open !== kind) return null;
+    if (kind === 'facts') {
+      const lines = region!.filter(l => l.trim());
+      if (lines.some(l => !l.trim().startsWith('|'))) return null;
+      const parsed = parseFactsFence(`${FACTS_FENCE_BEGIN}\n${region!.join('\n')}\n${FACTS_FENCE_END}`);
+      if (parsed.warnings.length || lines.length !== parsed.facts.length + 2) return null;
+      const world = parsed.facts.filter(f => f.visibility === 'world');
+      if (world.length) out.push(renderFactsTable(world));
+    }
+    open = null; region = null;
   }
-  const stripped = stripFactsFence(stripTakesFence(body), { keepVisibility: ['world'] });
-  if (stripped.includes('gbrain:takes:') || parseFactsFence(stripped).facts.some(f => f.visibility !== 'world')) return null;
-  return stripped;
+  if (open !== null) return null;
+  const text = out.join('\n');
+  const check = parseFactsFence(text);
+  if (/gbrain\s*:\s*takes/i.test(text) || check.warnings.length || check.facts.some(f => f.visibility !== 'world')) return null;
+  return text;
 }
 
 async function refreshGateway(raw: BrainEngine): Promise<void> {
@@ -225,7 +281,9 @@ export async function runProtectedExtractAtoms(raw: BrainEngine, permit: WorkerE
     return { state: 'ran', disposition };
   };
   if (b.sourceId === 'default' && source.local_path) return finish('unmigrated_checkout');
-  if (!await packDeclares(raw)) return finish('not_in_active_pack');
+  let declared: boolean;
+  try { declared = await packDeclaresStrict(); } catch { return finish('pack_unavailable'); }
+  if (!declared) return finish('not_in_active_pack');
 
   let plan = await readPhaseArtifact<AtomsPlan>(raw, b.jobId, artifactFile('extract_atoms', PLAN));
   if (plan) assertHeader(plan, jobHeader('extract_atoms', b));
@@ -237,6 +295,8 @@ export async function runProtectedExtractAtoms(raw: BrainEngine, permit: WorkerE
     if (!pages.length) return finish('complete');
     await refreshGateway(raw);
     if (!isAvailable('chat', settings.model)) return finish('provider_unavailable');
+    // No ambiguity budget without a price: an unpriced model is never called here.
+    if (costForUsage(settings.model, 1, 1, 'chat', await loadPricingOverrides(raw)) === null) return finish('provider_unpriced');
     const [{ now }] = await raw.executeRaw<{ now: Date | string }>('SELECT clock_timestamp() AS now');
     const frozen: AtomsPlan = { ...jobHeader('extract_atoms', b), extractedAt: new Date(now).toISOString(), settings, limit,
       discovered: pages.length, items: pages.map((p, ordinal) => ({ ordinal, slug: p.slug, contentHash: p.contentHash,
@@ -249,19 +309,23 @@ export async function runProtectedExtractAtoms(raw: BrainEngine, permit: WorkerE
   }
   counts.planned = plan.items.length;
   const settings = plan.settings;
-  // The budget is per JOB: spend already settled by earlier claims counts against the frozen cap.
-  let settled = 0;
-  for (const item of plan.items) settled += (await readPhaseArtifact<ItemRecord>(raw, b.jobId, itemFile(item.ordinal)))?.spendUsd ?? 0;
-  const remaining = settings.budgetCap - settled;
+  const overrides = await loadPricingOverrides(raw);
+  // The budget is per JOB and counts every attempt this job ever started: a
+  // frozen record's settled spend, or an unrecorded attempt's estimate.
+  let committed = 0;
+  for (const item of plan.items) {
+    const done = await readPhaseArtifact<ItemRecord>(raw, b.jobId, itemFile(item.ordinal));
+    committed += done ? done.spendUsd : (await readPhaseArtifact<AttemptRecord>(raw, b.jobId, attemptFile(item.ordinal)))?.estimateUsd ?? 0;
+  }
+  const remaining = settings.budgetCap - committed;
   const tracker = remaining > 0 ? await createExtractAtomsBudgetTracker(raw, { ...settings, budgetCap: remaining }) : null;
   if (!tracker) counts.budgetExhausted = true;
-  const overrides = await loadPricingOverrides(raw);
   const halt = createGlobalLlmHaltTracker();
   const stopAt = b.deadlineAtMs === null ? Infinity : b.deadlineAtMs - DEADLINE_MARGIN_MS;
   let auth: AuthInfo | undefined; let pending = false; let providerReady = false; let halted = false;
   let unsettled = 0; // items whose state leaves the content discoverable (retryable) or unpublished
-  /** Item record + its checkpoint + its provider spend, in one fenced transaction. */
-  const record = (item: PlanItem, value: ItemRecord) => raw.transaction(async tx => {
+  /** Item record + checkpoint + spend reconciliation (actual minus the settled estimate), in one fenced transaction. */
+  const record = (item: PlanItem, value: ItemRecord, attempt: { estimateUsd: number; resolved: boolean } | null) => raw.transaction(async tx => {
     await guard.fence(tx, phase);
     let state = value.state; let failCount = 0;
     if (state === 'zero_yield' || state === 'withheld_fence') await checkpoint(tx, b.sourceId, item.slug, item.contentHash, 'zero_yield');
@@ -271,8 +335,10 @@ export async function runProtectedExtractAtoms(raw: BrainEngine, permit: WorkerE
     }
     const frozen: ItemRecord = { ...value, state, failCount };
     await writePhaseArtifact(tx, b.jobId, itemFile(item.ordinal), frozen);
-    if (frozen.spendUsd > 0) await recordSpend(tx, { clientId: b.clientId, tokenName: null, operation: 'extract_atoms',
-      spendCents: Math.ceil(frozen.spendUsd * 100), model: settings.model });
+    if (attempt) {
+      await settleSpend(tx, b, frozen.spendUsd - attempt.estimateUsd, settings.model);
+      if (attempt.resolved) await adjustAttempts(tx, b.sourceId, item.slug, item.contentHash, -1);
+    }
     return frozen;
   });
   for (const item of plan.items) {
@@ -286,19 +352,20 @@ export async function runProtectedExtractAtoms(raw: BrainEngine, permit: WorkerE
       const attempt = await readPhaseArtifact<AttemptRecord>(raw, b.jobId, attemptFile(item.ordinal));
       if (attempt) {
         // A provider call began in an earlier claim and its result was never
-        // frozen: ambiguous. It is never repeated within this job; its reserved
-        // estimate is charged to the principal and counts toward the bound.
+        // frozen: ambiguous. Never repeated within this job; its estimate was
+        // settled with the marker and it stays counted as unresolved across jobs.
         assertHeader(attempt, header);
         phase = await prepareWorkerExecutionPhase(raw, permit);
-        done = await record(item, { ...base, state: 'ambiguous_attempt', sourceRevision: attempt.sourceRevision, spendUsd: attempt.estimateUsd ?? 0 });
+        done = await record(item, { ...base, state: 'ambiguous_attempt', sourceRevision: attempt.sourceRevision, spendUsd: attempt.estimateUsd ?? 0 },
+          { estimateUsd: attempt.estimateUsd ?? 0, resolved: false });
       } else {
         if (halted || counts.budgetExhausted || !tracker || Date.now() >= stopAt) continue;
         if (!providerReady) { await refreshGateway(raw); providerReady = true; }
         // Fresh permit + lock proof before every NEW paid attempt.
         phase = await prepareWorkerExecutionPhase(raw, permit);
         await guard.heartbeat();
-        // Disclosure gate and the insert-once attempt marker commit together,
-        // immediately before the call: re-read source, page privacy, content hash.
+        // Disclosure gate, cross-job attempt bound, insert-once attempt marker and
+        // the settled estimate commit together, immediately before the call.
         const gate = await raw.transaction(async tx => {
           await guard.fence(tx, phase);
           const snapshot = await tx.readPageSnapshot(item.slug, { sourceId: b.sourceId });
@@ -306,19 +373,28 @@ export async function runProtectedExtractAtoms(raw: BrainEngine, permit: WorkerE
           if (isPrivatePage(snapshot.page.frontmatter)) return { kind: 'withheld' as const };
           const safe = providerSafeText(snapshot.page.compiled_truth);
           if (safe === null) return { kind: 'withheld_fence' as const, revision: snapshot.revision };
+          if (await unresolvedAttempts(tx, b.sourceId, item.slug, item.contentHash) >= MAX_UNRESOLVED_ATTEMPTS) {
+            return { kind: 'attempt_bound' as const, revision: snapshot.revision };
+          }
           const prompt = truncateUtf8(safe, settings.maxInputChars);
           const user = `Source: ${item.slug}\n\n---\n\n${prompt}`;
-          const estimateUsd = costForUsage(settings.model, Math.ceil((EXTRACT_PROMPT.length + user.length) / 4),
+          // Upper bound: one token per UTF-8 byte of input, plus the full output allowance.
+          const estimateUsd = costForUsage(settings.model, Buffer.byteLength(EXTRACT_PROMPT) + Buffer.byteLength(user),
             settings.maxOutputTokens, 'chat', overrides);
-          if (tracker.cap !== undefined && estimateUsd !== null && tracker.totalSpent + estimateUsd > tracker.cap) return { kind: 'budget' as const };
+          if (estimateUsd === null) return { kind: 'unpriced' as const };
+          if (committed + estimateUsd > settings.budgetCap) return { kind: 'budget' as const };
           const marker: AttemptRecord = { ...header, sourceRevision: snapshot.revision, promptDigest: digest(user), estimateUsd };
           await writePhaseArtifact(tx, b.jobId, attemptFile(item.ordinal), marker);
-          return { kind: 'disclose' as const, revision: snapshot.revision, prompt, user };
+          await adjustAttempts(tx, b.sourceId, item.slug, item.contentHash, 1);
+          await settleSpend(tx, b, estimateUsd, settings.model);
+          return { kind: 'disclose' as const, revision: snapshot.revision, prompt, user, estimateUsd };
         });
-        if (gate.kind === 'budget') { counts.budgetExhausted = true; continue; }
-        if (gate.kind === 'superseded' || gate.kind === 'withheld') done = await record(item, { ...base, state: gate.kind });
-        else if (gate.kind === 'withheld_fence') done = await record(item, { ...base, state: 'withheld_fence', sourceRevision: gate.revision });
-        else {
+        if (gate.kind === 'budget' || gate.kind === 'unpriced') { counts.budgetExhausted = true; continue; }
+        if (gate.kind === 'superseded' || gate.kind === 'withheld') done = await record(item, { ...base, state: gate.kind }, null);
+        else if (gate.kind === 'withheld_fence' || gate.kind === 'attempt_bound') {
+          done = await record(item, { ...base, state: gate.kind, sourceRevision: gate.revision }, null);
+        } else {
+          committed += gate.estimateUsd;
           const before = tracker.totalSpent;
           let next: ItemRecord;
           try {
@@ -342,7 +418,7 @@ export async function runProtectedExtractAtoms(raw: BrainEngine, permit: WorkerE
               next = conflict ? { ...base, state: 'binding_conflict' } : { ...base, state: 'prepared', dropped, pages };
             }
           } catch (error) {
-            if ((error as { name?: string })?.name === 'AbortError') throw error; // attempt marker stays: ambiguous on resume
+            if ((error as { name?: string })?.name === 'AbortError') throw error; // marker stays: ambiguous on resume
             if (error instanceof BudgetExhausted) { counts.budgetExhausted = true; next = { ...base, state: 'budget_deferred' }; }
             else {
               counts.providerFailures++;
@@ -350,7 +426,9 @@ export async function runProtectedExtractAtoms(raw: BrainEngine, permit: WorkerE
               next = { ...base, state: 'provider_failed' }; // retryable; never counted against the content
             }
           }
-          done = await record(item, { ...next, sourceRevision: gate.revision, spendUsd: Math.max(0, tracker.totalSpent - before) });
+          const actual = Math.max(0, tracker.totalSpent - before);
+          done = await record(item, { ...next, sourceRevision: gate.revision, spendUsd: actual }, { estimateUsd: gate.estimateUsd, resolved: true });
+          committed += actual - gate.estimateUsd;
           if (settings.pacingMs > 0) await Bun.sleep(settings.pacingMs);
         }
       }
@@ -359,23 +437,30 @@ export async function runProtectedExtractAtoms(raw: BrainEngine, permit: WorkerE
     counts.recorded++;
     if (UNSETTLED.has(done.state)) unsettled++;
     if (!done.pages.length) continue;
-    // Revalidate the source immediately before publication: same revision, not private.
-    const source = await raw.readPageSnapshot(item.slug, { sourceId: b.sourceId });
-    if (!source || isPrivatePage(source.page.frontmatter) || source.revision !== done.sourceRevision) {
-      counts.withheldPublications++; unsettled++; continue;
-    }
+    phase = await prepareWorkerExecutionPhase(raw, permit);
+    let withheld = false;
     for (const page of done.pages) {
+      // Immediately before EACH put_page, in one fenced step with the lock proof:
+      // the source is still at the disclosed revision and not private. (Residual:
+      // put_page admission itself runs later, in the coordinator's own transaction.)
       await guard.heartbeat();
+      const current = await raw.transaction(async tx => {
+        await guard.fence(tx, phase);
+        const source = await tx.readPageSnapshot(item.slug, { sourceId: b.sourceId });
+        return !!source && !isPrivatePage(source.page.frontmatter) && source.revision === done!.sourceRevision;
+      });
+      if (!current) { withheld = true; break; }
       auth ??= await workerAuth(raw, deps, b);
       const state = await publish(raw, auth, b, page);
       if (state === 'committed') counts.published++;
       else if (state === 'failed') counts.failedPublications++;
       else pending = true;
     }
+    if (withheld) { counts.withheldPublications++; unsettled++; }
   }
-  counts.spendUsd = tracker ? tracker.totalSpent : 0;
+  counts.spendUsd = committed;
   if (pending) return { state: 'parked', reason: 'native_receipts_pending' };
-  await upsertExtractRollup(raw, { kind: 'atoms', source_id: b.sourceId, cost_delta: counts.spendUsd,
+  await upsertExtractRollup(raw, { kind: 'atoms', source_id: b.sourceId, cost_delta: tracker ? tracker.totalSpent : 0,
     round_completed_delta: counts.providerFailures === 0 ? 1 : 0, halt_delta: counts.providerFailures > 0 ? 1 : 0 });
   const complete = counts.recorded === counts.planned && unsettled === 0 && counts.failedPublications === 0 && !counts.budgetExhausted
     && counts.providerFailures === 0 && plan.discovered < plan.limit;
@@ -406,7 +491,9 @@ export async function verifyProtectedExtractAtoms(tx: BrainEngine, b: Readonly<W
   const outcome = await readPhaseArtifact<AtomsOutcome>(tx, b.jobId, outcomeFile('extract_atoms', b.generation));
   if (!outcome) return false;
   assertHeader(outcome, phaseHeader('extract_atoms', b));
-  if (outcome.disposition === 'not_in_active_pack') return !await packDeclares(tx);
+  if (outcome.disposition === 'not_in_active_pack') {
+    try { return !await packDeclaresStrict(); } catch { return false; } // an unreadable pack proves nothing
+  }
   if (outcome.disposition !== 'complete') return false;
   if (plan && records.length !== plan.items.length) return false;
   if (states.some(state => state !== 'committed')) return false;
