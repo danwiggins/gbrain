@@ -151,9 +151,10 @@ count. A PR that moves a phase onto its own job must update
 
 `worker-phase-pump.ts` runs the protected adapters of an `autopilot-cycle`
 job's original whole-phase plan through the controlled job context
-(`runProtectedPhases`). Adapters exist for `extract_facts`, `extract_atoms`
-the genuine-skip phases below (D2) and the derived-metadata phases below
-(D3: `resolve_symbol_edges`, `recompute_emotional_weight`, `orphans`); every
+(`runProtectedPhases`). Adapters exist for `extract_facts`, `extract_atoms`,
+the genuine-skip phases below (D2), the derived-metadata phases below
+(D3: `resolve_symbol_edges`, `recompute_emotional_weight`, `orphans`) and the
+takes phases below (D4: `consolidate`, `propose_takes`); every
 other census phase still has no verifier, so completion never stamps
 source-cycle or global freshness (doctor `autopilot_pause` lists verified vs
 unverified phases per protected task in `details.phase_verifiers`, and in its
@@ -494,3 +495,43 @@ stamps.
   still present with its exact cache tuple, and a re-measured window with no
   page needing a provider call. No `extract_receipt` page is written
   (not migrated, as in D1).
+
+### D4 owner decisions (recorded, built conservatively)
+
+- Consolidate holder: an OAuth principal may only write `holder='world'`
+  takes (authorizeTakeHolder), so protected consolidate takes are
+  `kind='fact', holder='world'` instead of legacy `self`; a legacy `self` take
+  with the same claim is reused, never duplicated. Alternative: a
+  takes-holder grant for the worker principal.
+- Consolidate scope: the bound source only and `world` facts only (legacy is
+  brain-wide over every visibility). Non-default sources never plan
+  consolidate, so their facts are not consolidated by protected cycles.
+- Thresholds unchanged from legacy: 3 facts / 24h / cosine 0.85 / 100 facts
+  per bucket; propose window 100 pages; propose budget $5 per job.
+- Propose withholding: private pages and pages whose fences cannot be rebuilt
+  are never sent (legacy sent them); they count as settled, re-checked by the
+  verifier at their current content.
+- grade_takes confidence policy for the next part: the native cycle never
+  auto-resolves (nothing reads `cycle.grade_takes.auto_resolve.*`), so the
+  protected adapter should write verdict-cache rows only, unless the owner
+  sets an explicit policy.
+- calibration_profile for the next part: legacy inserts a new profile row on
+  every run; a finite adapter needs a cache rule (for example, at most one row
+  per scorecard digest).
+
+### D4 follow-ups (known, not fixed)
+
+- More than `CONSOLIDATE_BUCKET_LIMIT` (500) qualifying entity buckets never
+  verifies (no cross-job cursor), like D1's FACTS_PAGE_LIMIT gap.
+- A reused take's `source` is not refreshed (legacy raw UPDATE); a refresh
+  would need a native `takes_update`.
+- `publication_failed` / `unpublishable` clusters and propose `malformed`
+  answers keep the phase in backlog until the content changes; propose retries
+  malformed answers each job (legacy), bounded only by the per-job cap.
+- The `takes.proposed` extract_receipt page is not written.
+- Propose attempt counters reuse `extract_atoms_transcript_state` under the
+  `gbrain-protected-propose-attempt:` prefix (no cleanup after an edit, as D1).
+- worker-phase-atoms.ts keeps its own copy of the native publish helpers; fold
+  it onto worker-phase-native.ts.
+- A checkout-backed `default` source is not exercised for consolidate
+  (publication goes through the native coordinator's write-through).
