@@ -142,6 +142,35 @@ export function compareNativeRecoveryEvidence(source: NativeRecoveryEvidence, ta
     rows: rows.toString(), sequences: sa.size, rolesEqual, membershipsEqual };
 }
 
+/** Owner-selected sequence policy. There is deliberately no default: the
+ * operator must choose. `strict` requires sequence equality (logical dump
+ * path). `ahead-only` accepts a restored sequence whose NEXT value is at or
+ * beyond the captured one (physical/PITR restores replay WAL-logged values,
+ * up to SEQ_LOG_VALS ahead) and records every delta. A sequence behind the
+ * capture, or missing/extra, is refused under both policies. */
+export type SequencePolicy = 'strict' | 'ahead-only';
+export const SEQUENCE_POLICIES: readonly SequencePolicy[] = Object.freeze(['strict', 'ahead-only']);
+export interface SequenceDelta { sequence: string; captured: string; restored: string; delta: string }
+export function applySequencePolicy(source: NativeRecoveryEvidence, target: NativeRecoveryEvidence,
+  comparison: NativeRecoveryComparison, policy: unknown): { comparison: NativeRecoveryComparison; sequenceDeltas: SequenceDelta[] } {
+  if (policy !== 'strict' && policy !== 'ahead-only') refuse('An explicit sequence policy (strict or ahead-only) is required.');
+  if (policy === 'strict') return { comparison, sequenceDeltas: [] };
+  const next = (s: RecoverySequenceImage) => recoveryPosition(s.lastValue) + (s.isCalled ? 1n : 0n);
+  const restored = new Map(target.sequences.map(s => [`${s.schema}.${s.name}`, s]));
+  const accepted = new Set<string>(), sequenceDeltas: SequenceDelta[] = [];
+  for (const captured of source.sequences) {
+    const key = `${captured.schema}.${captured.name}`, other = restored.get(key);
+    if (!other) continue;
+    const a = `${captured.lastValue}/${captured.isCalled}`, b = `${other.lastValue}/${other.isCalled}`;
+    if (a === b || next(other) < next(captured)) continue;
+    accepted.add(`sequence_changed:${key}:${a}->${b}`);
+    sequenceDeltas.push({ sequence: key, captured: a, restored: b, delta: (next(other) - next(captured)).toString() });
+  }
+  const mismatches = comparison.mismatches.filter(m => !accepted.has(m));
+  sequenceDeltas.sort((x, y) => x.sequence < y.sequence ? -1 : x.sequence > y.sequence ? 1 : 0);
+  return { comparison: { ...comparison, equal: mismatches.length === 0, mismatches }, sequenceDeltas };
+}
+
 /** Capture the restored target with the same native capture and prove exact
  * row/catalog/sequence/role/journal equality with the source capture. */
 export async function verifyRestoredNativeTarget(target: BrainEngine, source: NativeRecoveryEvidence, options: {
