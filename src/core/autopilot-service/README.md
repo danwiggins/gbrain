@@ -228,8 +228,6 @@ verified yet.
   future per-principal reader that clamps rows at 0 would over-count.
 - Attempt markers written by the round-1 format (no settled estimate) resume as
   `ambiguous_attempt` and settle to 0.
-- The strict pack read uses loadConfig() only; share one resolver with D2
-  (readActivePackPhases in D2's phase-gates.ts has the same finding).
 - A non_authoritative page that becomes harmlessly in_sync at the same revision
   fails verification closed (false) until the next walk.
 - Sources larger than FACTS_PAGE_LIMIT never verify (no cross-job cursor-chain proof).
@@ -248,6 +246,9 @@ insert-once as the generation's outcome.
 | synthesize_concepts | `not_in_active_pack` | The owner's pack measurement (identity, manifest digests, declared phases) exists and does not declare the phase. It is resolved by the cycle pack gate's own resolver (`resolveCyclePack`: file-plane config and env; the DB-plane `schema_pack` key is not a tier of that gate). It is bound once per raw engine and frozen for the runtime's life. An unresolvable pack is not proof; the legacy gate maps it to "not declared". |
 | enrich_thin, skillopt, drift | `disabled` | The enable key, read with `getConfig` exactly as the wrapper reads it, is OFF under the phase's own predicate (`cycle/phase-gates.ts`). `getConfig` reads only the DB config table; there is no env, file or source layer. |
 
+- `extract_atoms`' pack gate reads the same owner measurement
+  (`ownerPackMeasurement`), so the two pack-gated adapters can never see
+  different packs within one runtime.
 - Every measurement that is recorded is taken inside the permit-checked
   transaction. The verifier accepts only a record whose measurement proves the
   skip, and measures again in the completion transaction. A pack record must

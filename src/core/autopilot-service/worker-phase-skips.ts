@@ -66,6 +66,15 @@ export function ownerPackSource(): PackSource {
   return () => (once ??= measureCyclePack().then(m => Object.freeze({ ...m, declared: Object.freeze([...m.declared]) as string[] }),
     (error: unknown) => { once = undefined; throw error; }));
 }
+/**
+ * The ONE strict protected pack read (extract_atoms' gate and synthesize_concepts' proof): the owner's bound
+ * measurement. Throws when no source is bound or the pack cannot be resolved; never "not declared" by default.
+ */
+export async function ownerPackMeasurement(owner: BrainEngine | undefined): Promise<PackMeasurement> {
+  const source = owner && packSources.get(owner);
+  if (!source) throw new OperationError('pack_unavailable', 'No owner-bound schema pack measurement is installed.');
+  return source();
+}
 async function measurePack(owner: BrainEngine | undefined): Promise<SkipMeasurement> {
   const source = owner && packSources.get(owner);
   if (!source) return { gate: 'pack', pack: null };

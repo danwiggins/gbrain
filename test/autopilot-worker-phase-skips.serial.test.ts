@@ -464,7 +464,7 @@ test('interleaving: a pack switch between the preflight and the permit-checked m
   let calls = 0; packHook = async () => (calls++ === 0 ? A : B);
   const { job, token, control } = await f.claim({});
   expect(await control.runPhases(job.id, token)).toMatchObject({ state: 'parked', reason: 'synthesize_concepts_declared_by_pack' });
-  expect(calls).toBe(2);
+  expect(calls).toBe(3); // preflight (A), extract_atoms' gate (B), synthesize_concepts in-transaction (B)
   const b = await bindingOf(job.id);
   expect(await outcomeOf(job.id, 'synthesize_concepts', b.generation)).toBeNull(); // A's skip was never recorded
   // Recorded under A, then the owner's measurement changes (B, or A at another manifest version): not proven.

@@ -50,6 +50,7 @@ import { artifactFile, assertHeader, jobHeader, outcomeFile, phaseHeader, PhaseI
   writePhaseArtifact, type PhaseFence, type PhaseHeader } from './worker-phase-contract.ts';
 import { FACTS_FENCE_BEGIN, FACTS_FENCE_END, parseFactsFence, renderFactsTable } from '../facts-fence.ts';
 import { TAKES_FENCE_BEGIN, TAKES_FENCE_END } from '../takes-fence.ts';
+import { ownerPackMeasurement } from './worker-phase-skips.ts';
 import type { PhaseRunResult } from './worker-phase-facts.ts';
 
 /** Reserved publications per item; the prompt asks for 1-3 atoms. Extra atoms are counted, not published. */
@@ -139,15 +140,13 @@ async function liveSource(db: Pick<BrainEngine, 'executeRaw'>, b: Readonly<Worke
   return source;
 }
 /**
- * Strict pack read (same resolution as cycle.ts packDeclaresPhase). Unlike the
- * legacy gate it THROWS when the pack cannot be resolved: an unreadable pack is
- * never evidence that the phase is not declared.
+ * Strict pack read: the owner-bound pack measurement shared with the D2 skip
+ * proofs (cycle.ts packDeclaresPhase's resolver, resolved once per runtime).
+ * Unlike the legacy gate it THROWS when the pack cannot be resolved: an
+ * unreadable pack is never evidence that the phase is not declared.
  */
-async function packDeclaresStrict(): Promise<boolean> {
-  const { loadActivePack } = await import('../schema-pack/load-active.ts');
-  const { loadConfig } = await import('../config.ts');
-  const resolved = await loadActivePack({ cfg: loadConfig(), remote: false });
-  return (resolved.manifest.phases ?? []).map(String).includes('extract_atoms');
+async function packDeclaresStrict(owner: BrainEngine | undefined): Promise<boolean> {
+  return (await ownerPackMeasurement(owner)).declared.includes('extract_atoms');
 }
 const discover = (db: BrainEngine, sourceId: string, limit: number) =>
   discoverExtractablePages(db, sourceId, undefined, limit, { strict: true, protectedCheckpoints: true, excludePrivate: true });
@@ -282,7 +281,7 @@ export async function runProtectedExtractAtoms(raw: BrainEngine, permit: WorkerE
   };
   if (b.sourceId === 'default' && source.local_path) return finish('unmigrated_checkout');
   let declared: boolean;
-  try { declared = await packDeclaresStrict(); } catch { return finish('pack_unavailable'); }
+  try { declared = await packDeclaresStrict(raw); } catch { return finish('pack_unavailable'); }
   if (!declared) return finish('not_in_active_pack');
 
   let plan = await readPhaseArtifact<AtomsPlan>(raw, b.jobId, artifactFile('extract_atoms', PLAN));
@@ -474,7 +473,8 @@ export async function runProtectedExtractAtoms(raw: BrainEngine, permit: WorkerE
  * tombstoned item to hold its checkpoint, and discovery to find no remaining
  * work now. A pack skip is re-checked against the current pack.
  */
-export async function verifyProtectedExtractAtoms(tx: BrainEngine, b: Readonly<WorkerExecutionBinding>): Promise<boolean> {
+export async function verifyProtectedExtractAtoms(tx: BrainEngine, b: Readonly<WorkerExecutionBinding>,
+  owner?: BrainEngine): Promise<boolean> {
   const plan = await readPhaseArtifact<AtomsPlan>(tx, b.jobId, artifactFile('extract_atoms', PLAN));
   if (plan) assertHeader(plan, jobHeader('extract_atoms', b));
   const records: ItemRecord[] = [];
@@ -492,7 +492,7 @@ export async function verifyProtectedExtractAtoms(tx: BrainEngine, b: Readonly<W
   if (!outcome) return false;
   assertHeader(outcome, phaseHeader('extract_atoms', b));
   if (outcome.disposition === 'not_in_active_pack') {
-    try { return !await packDeclaresStrict(); } catch { return false; } // an unreadable pack proves nothing
+    try { return !await packDeclaresStrict(owner); } catch { return false; } // an unreadable pack proves nothing
   }
   if (outcome.disposition !== 'complete') return false;
   if (plan && records.length !== plan.items.length) return false;

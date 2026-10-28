@@ -39,7 +39,7 @@ const ADAPTERS: Readonly<Record<ProtectedPhase, { run: Run; verify: Verify }>> =
   ...SKIP_ADAPTERS,
   extract_facts: { run: (raw, permit, _deps, guard, signal, shutdown) => runProtectedExtractFacts(raw, permit, guard, signal, shutdown),
     verify: verifyProtectedExtractFacts },
-  extract_atoms: { run: runProtectedExtractAtoms, verify: verifyProtectedExtractAtoms },
+  extract_atoms: { run: runProtectedExtractAtoms, verify: (tx, b, owner) => verifyProtectedExtractAtoms(tx, b, owner) },
 });
 
 async function plan(db: BrainEngine, b: Readonly<WorkerExecutionBinding>): Promise<readonly string[]> {

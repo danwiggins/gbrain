@@ -208,7 +208,7 @@ async function bindingOf(jobId: number): Promise<WorkerExecutionBinding> {
   return { jobId: Number(row.id), requestId: a.requestId, task: row.name, queue: row.queue, clientId: a.clientId, sourceId: a.sourceId,
     sourceIncarnation: a.sourceIncarnation, inputDigest: a.inputDigest, policyDigest: digest(a.policy), generation: String(row.claim_generation), deadlineAtMs: null };
 }
-const verifyPhase = (phase: 'extract_facts' | 'extract_atoms', b: WorkerExecutionBinding) => engine.transaction(tx => verifyProtectedPhase(phase, tx, b));
+const verifyPhase = (phase: 'extract_facts' | 'extract_atoms', b: WorkerExecutionBinding) => engine.transaction(tx => verifyProtectedPhase(phase, tx, b, engine));
 /** Every plan now also carries the D2 skip adapters (test/autopilot-worker-phase-skips.serial.test.ts); these assertions cover D1's. */
 const D1_PHASES = ['extract_facts', 'extract_atoms'];
 const d1 = <T extends { phases: { phase: string }[] }>(r: T | undefined | null) => r && { ...r, phases: r.phases.filter(p => D1_PHASES.includes(p.phase)) };
@@ -473,9 +473,14 @@ test('extract_atoms: pack-gated skip and budget stop make no provider call and p
   // An unreadable pack is never "not declared": strict read, no skip proof.
   process.env.GBRAIN_SCHEMA_PACK = 'no-such-pack-d1';
   expect(await verifyPhase('extract_atoms', await bindingOf(gatedJob.id))).toBe(false);
-  const unreadable = await runWorker(f.control, (await f.schedule({})).id);
-  expect(unreadable.result?.phases.phases).toContainEqual({ phase: 'extract_atoms', state: 'ran', disposition: 'pack_unavailable' });
-  process.env.GBRAIN_SCHEMA_PACK = 'gbrain-everything';
+  // A full default plan also plans synthesize_concepts, whose D2 preflight refuses an unresolved pack before
+  // ANY adapter runs (extract_atoms' own pack_unavailable disposition is then never reached).
+  const unreadableJob = await f.schedule({});
+  const unreadable = await runWorker(f.control, unreadableJob.id);
+  expect(unreadable).toMatchObject({ status: 'delayed', attempts_made: 0, result: null });
+  expect(unreadable.error_text).toContain('synthesize_concepts_pack_unresolved');
+  expect(await artifacts(unreadableJob.id)).toEqual([]);
+  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; // declares extract_atoms only (D2: synthesize_concepts would park)
   // An unpriced model gets no ambiguity budget: never called.
   await engine.setConfig('models.dream.extract_atoms', 'litellm:d1-unpriced-model');
   const unpriced = await runWorker(f.control, (await f.schedule({})).id);
@@ -551,12 +556,12 @@ test('extract_facts: a cycle-lock takeover mid-walk refuses every later write an
   await engine.executeRaw('CREATE TRIGGER d1_test_steal AFTER INSERT ON facts FOR EACH ROW EXECUTE FUNCTION d1_test_steal()');
   try {
     const job = await directClaim(f, 'takeover');
-    expect(await f.control.runPhases(job.id, 'takeover')).toEqual({ state: 'parked', reason: 'cycle_lock_lost',
+    expect(d1(await f.control.runPhases(job.id, 'takeover'))).toEqual({ state: 'parked', reason: 'cycle_lock_lost',
       phases: [{ phase: 'extract_atoms', state: 'excluded' }] });
     expect(await factsOf(f.sourceId, 'people/a-drift')).toHaveLength(1);
     expect(await factsOf(f.sourceId, 'people/b-drift')).toHaveLength(1); // committed under the lock it held
     expect(await factsOf(f.sourceId, 'people/c-drift')).toEqual([]); // refused after the takeover
-    expect(await artifacts(job.id)).toEqual([]);
+    expect(d1Artifacts(await artifacts(job.id))).toEqual([]);
   } finally {
     await engine.executeRaw('DROP TRIGGER IF EXISTS d1_test_steal ON facts');
     await engine.executeRaw('DROP FUNCTION IF EXISTS d1_test_steal()');
@@ -605,7 +610,7 @@ test('extract_facts: revision CAS supersedes a page republished between observat
 }, 120_000);
 
 test('extract_atoms: non-world fence rows and takes never reach the provider or an atom; private/variant pages are not disclosed', async () => {
-  process.env.GBRAIN_SCHEMA_PACK = 'gbrain-everything';
+  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; // declares extract_atoms only (D2: synthesize_concepts would park)
   const f = await fixture('default');
   const fenced = `${prose('ATOMS-TWO fenced-source')}\n\n## Facts\n\n<!--- gbrain:facts:begin -->
 | # | claim | kind | confidence | visibility | notability | valid_from | valid_until | source | context |
@@ -641,7 +646,7 @@ test('extract_atoms: non-world fence rows and takes never reach the provider or 
 }, 180_000);
 
 test('extract_atoms: source made private after disclosure, or republished before publication, is never published', async () => {
-  process.env.GBRAIN_SCHEMA_PACK = 'gbrain-everything';
+  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; // declares extract_atoms only (D2: synthesize_concepts would park)
   const f = await fixture('default');
   await seedPage('default', 'meetings/flip-next', prose('ATOMS-TWO flip-next-source'), { type: 'meeting' });
   await seedPage('default', 'meetings/flip', prose('ATOMS-TWO flip-source'), { type: 'meeting' }); // newest: processed first
@@ -670,7 +675,7 @@ test('extract_atoms: source made private after disclosure, or republished before
 }, 180_000);
 
 test('extract_atoms: an interrupted provider attempt (lock lost before its record) is never repeated; its estimate is charged', async () => {
-  process.env.GBRAIN_SCHEMA_PACK = 'gbrain-everything';
+  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; // declares extract_atoms only (D2: synthesize_concepts would park)
   const f = await fixture('default');
   await seedPage('default', 'meetings/crash', prose('ATOMS-TWO crash-source'), { type: 'meeting' });
   onChat = async content => { if (content.includes('crash-source')) await steal('default'); };
@@ -702,7 +707,7 @@ test('extract_atoms: an interrupted provider attempt (lock lost before its recor
 const markDead = (jobId: number) => engine.executeRaw("UPDATE minion_jobs SET status='dead',lock_token=NULL WHERE id=$1", [jobId]);
 
 test('extract_atoms: crossing fences, unreadable private rows and variant visibility cells withhold the page; nothing reaches the provider', async () => {
-  process.env.GBRAIN_SCHEMA_PACK = 'gbrain-everything';
+  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; // declares extract_atoms only (D2: synthesize_concepts would park)
   const f = await fixture('default');
   const header = '| # | claim | kind | confidence | visibility | notability | valid_from | valid_until | source | context |\n|---|-------|------|------------|------------|------------|------------|-------------|--------|---------|';
   const shapes: Record<string, string> = {
@@ -731,7 +736,7 @@ test('extract_atoms: crossing fences, unreadable private rows and variant visibi
 }, 180_000);
 
 test('extract_atoms: interrupted attempts are counted across jobs (dead jobs too) and bound new calls; estimates settle with the marker', async () => {
-  process.env.GBRAIN_SCHEMA_PACK = 'gbrain-everything';
+  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; // declares extract_atoms only (D2: synthesize_concepts would park)
   const f = await fixture('default');
   await seedPage('default', 'meetings/xjob', prose('ATOMS-TWO xjob-source'), { type: 'meeting' });
   onChat = async content => { if (content.includes('xjob-source')) await steal('default'); };
@@ -758,7 +763,7 @@ test('extract_atoms: interrupted attempts are counted across jobs (dead jobs too
 }, 240_000);
 
 test('extract_atoms: the per-job cap counts an earlier claim\'s unrecorded attempt before admitting the next call', async () => {
-  process.env.GBRAIN_SCHEMA_PACK = 'gbrain-everything';
+  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; // declares extract_atoms only (D2: synthesize_concepts would park)
   const f = await fixture('default');
   await seedPage('default', 'meetings/cap-second', prose('ATOMS-TWO cap-second-source'), { type: 'meeting' });
   await seedPage('default', 'meetings/cap-first', prose('ATOMS-TWO cap-first-source'), { type: 'meeting' }); // newest: first
@@ -779,7 +784,7 @@ test('extract_atoms: the per-job cap counts an earlier claim\'s unrecorded attem
 }, 180_000);
 
 test('extract_atoms: a source flipped private between two atom publications stops the second', async () => {
-  process.env.GBRAIN_SCHEMA_PACK = 'gbrain-everything';
+  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; // declares extract_atoms only (D2: synthesize_concepts would park)
   const f = await fixture('default');
   await seedPage('default', 'meetings/pubflip', prose('ATOMS-TWO pubflip-source'), { type: 'meeting' });
   await engine.executeRaw(`CREATE OR REPLACE FUNCTION d1_test_pubflip() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN
