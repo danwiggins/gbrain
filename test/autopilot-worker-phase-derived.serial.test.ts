@@ -100,6 +100,8 @@ afterAll(async () => {
 }, 60_000);
 beforeEach(async () => {
   await engine.executeRaw('DELETE FROM minion_jobs');
+  // D4: the default source's plan also runs propose_takes (a provider phase); these derived cases expect no provider call.
+  await engine.setConfig('cycle.propose_takes.enabled', 'false');
   providerCalls = 0;
 });
 

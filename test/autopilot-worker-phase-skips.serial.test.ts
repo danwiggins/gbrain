@@ -453,7 +453,7 @@ test('doctor: phase readiness lists verified vs unverified phases per protected 
   const cycle = coverage.find(c => c.task === 'autopilot-cycle')!;
   expect(cycle.verified).toEqual([...PROTECTED_PHASES]);
   expect(cycle.unverified).toEqual(ALL_PHASES.filter(p => !(PROTECTED_PHASES as readonly string[]).includes(p)));
-  expect(cycle.unverified).toContain('consolidate');
+  expect(cycle.unverified).toContain('grade_takes'); // D4 verifies consolidate/propose_takes; grade/calibration are the next part
   // D3: every source-freshness phase now has a verifier; the required set is still the full superset, so freshness never stamps.
   expect(SOURCE_FRESHNESS_PHASES.filter(p => cycle.unverified.includes(p))).toEqual([]);
   expect(coverage.find(c => c.task === 'autopilot-global-maintenance')).toEqual(
