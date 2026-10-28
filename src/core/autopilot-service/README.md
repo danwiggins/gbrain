@@ -176,6 +176,7 @@ completion never stamps source-cycle or global freshness.
   call, freezes provider output before publication, publishes atom pages only
   as native `put_page` requests under the worker's principal, and keeps its
   zero-yield/malformed checkpoint in `extract_atoms_transcript_state` (no
-  source-page edit). A checkout-backed default source is `unmigrated_checkout`
+  source-page edit). `visibility: private` pages are skipped: the adapter has
+  no private-input permit. A checkout-backed default source is `unmigrated_checkout`
   (its transcript corpus is filesystem discovery). Provenance edges and the
   extract receipt page are not migrated yet.
