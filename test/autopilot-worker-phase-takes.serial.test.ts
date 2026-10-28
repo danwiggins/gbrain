@@ -32,7 +32,7 @@ import { digest } from '../src/core/persistence/digest.ts';
 import { cycleLockIdFor } from '../src/core/cycle.ts';
 import { resolveAutopilotPause, type AutopilotPauseState } from '../src/core/autopilot-service/autopilot-pause.ts';
 import { deploymentRuntime } from '../src/core/persistence/deployment-runtime.ts';
-import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
+import { disposePersistenceConsumer, persistenceConsumerStatus } from '../src/core/persistence/service.ts';
 import { withCoordinatedWrite } from '../src/core/persistence/context.ts';
 import { registerLocalWriter } from '../src/core/persistence/identity.ts';
 import { MinionWorker } from '../src/core/minions/worker.ts';
@@ -114,7 +114,13 @@ afterAll(async () => {
   for (const [key, value] of Object.entries(priorEnv)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   __setChatTransportForTests(null); __setEmbedTransportForTests(null); restorePacks();
   const step = (name: string) => console.error(`[d4-afterAll] ${new Date().toISOString()} ${name}`);
-  step('dispose consumer'); await disposePersistenceConsumer(engine);
+  // Diagnostics for a shared PostgreSQL database (other suites' rows are visible to this process's consumer).
+  step(`requests ${JSON.stringify(await engine.executeRaw("SELECT state,operation,count(*)::int AS n FROM persistence_requests GROUP BY 1,2 ORDER BY 1,2"))}`);
+  step(`effects ${JSON.stringify(await engine.executeRaw("SELECT kind,state,count(*)::int AS n FROM persistence_effects GROUP BY 1,2 ORDER BY 1,2"))}`);
+  step(`consumer ${JSON.stringify(persistenceConsumerStatus(engine))}`);
+  step('dispose consumer');
+  const slow = setInterval(() => step(`still disposing: consumer ${JSON.stringify(persistenceConsumerStatus(engine))}`), 15_000);
+  try { await disposePersistenceConsumer(engine); } finally { clearInterval(slow); }
   try {
     step('reset default source'); await resetDefault();
     await engine.executeRaw("DELETE FROM config WHERE key IN ('cycle.propose_takes.enabled','models.chat')");
