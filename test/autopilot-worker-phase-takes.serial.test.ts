@@ -40,6 +40,10 @@ import { registerBuiltinHandlers } from '../src/commands/jobs.ts';
 import { runPhaseConsolidate } from '../src/core/cycle/phases/consolidate.ts';
 import { contentHash, PROPOSE_TAKES_PROMPT_VERSION } from '../src/core/cycle/propose-takes.ts';
 import { assertSafeE2eDatabaseUrl } from './helpers/db-guard.ts';
+import { hasAIInvocationGuard } from '../src/core/ai/invocation-guard.ts';
+import { proposeAttemptGuard } from '../src/core/autopilot-service/worker-phase-propose.ts';
+import { costForUsage } from '../src/core/budget/budget-tracker.ts';
+import { prepareCanonicalProjections } from '../src/core/persistence/canonical-projections.ts';
 import { __setChatTransportForTests, __setEmbedTransportForTests, type ChatOpts, type ChatResult } from '../src/core/ai/gateway.ts';
 
 const BACKEND = process.env.GBRAIN_TEST_PHASE_BACKEND === 'postgres' ? 'postgres' : 'pglite';
@@ -51,7 +55,8 @@ const pauseOf = (allow_phases: string[]) => resolveAutopilotPause({ engine: BACK
 let engine: BrainEngine; let provider: GBrainOAuthProvider; let brainId: string; let vecType = 'vector'; let dims = 0;
 const bearers = new Map<string, string>();
 const config = { engine: BACKEND } as unknown as GBrainConfig & Record<string, unknown>;
-let chatCalls = 0; let embedCalls = 0; let lastDaemonError: unknown;
+let chatCalls = 0; let embedCalls = 0; let lastDaemonError: unknown; 
+const guardSeen: boolean[] = []; let truncate = false;
 const chatInputs: string[] = []; let onChat: ((content: string) => Promise<void>) | null = null;
 const priorEnv = { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY, GBRAIN_SCHEMA_PACK: process.env.GBRAIN_SCHEMA_PACK };
 
@@ -80,9 +85,10 @@ beforeAll(async () => {
     chatCalls++;
     const content = String(opts.messages[0]?.content ?? '');
     chatInputs.push(content);
+    guardSeen.push(hasAIInvocationGuard());
     if (onChat) await onChat(content);
     const text = reply(content);
-    return { text, blocks: [{ type: 'text', text }], stopReason: 'end', model: MODEL, providerId: 'anthropic',
+    return { text, blocks: [{ type: 'text', text }], stopReason: truncate ? 'length' : 'end', model: MODEL, providerId: 'anthropic',
       usage: { input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, cache_creation_tokens: 0 } } as ChatResult;
   });
   __setEmbedTransportForTests(async () => { embedCalls++; throw new Error('no embedding call is expected in these adapters'); });
@@ -124,7 +130,7 @@ async function resetDefault() {
 }
 beforeEach(async () => {
   await resetDefault();
-  chatCalls = 0; embedCalls = 0; onChat = null; chatInputs.length = 0; delete process.env.GBRAIN_SCHEMA_PACK;
+  chatCalls = 0; embedCalls = 0; onChat = null; truncate = false; guardSeen.length = 0; chatInputs.length = 0; delete process.env.GBRAIN_SCHEMA_PACK;
   delete config['cycle.propose_takes.budget_usd'];
   await engine.executeRaw("DELETE FROM config WHERE key='cycle.propose_takes.enabled'");
 });
@@ -361,6 +367,8 @@ test('propose_takes: provider sees only rebuilt world text, proposals land pendi
   expect(row.status).toBe('completed');
   expect(row.result?.phases.phases).toContainEqual({ phase: 'propose_takes', state: 'ran', disposition: 'complete' });
   expect(chatCalls).toBe(2); // two + none; private and unsafe are withheld
+  // Every provider attempt ran under the per-attempt invocation guard (which also forces SDK maxRetries: 0).
+  expect(guardSeen).toEqual([true, true]);
   const sent = chatInputs.join('\n');
   for (const secret of ['SECRET-PRIVATE-FACT', 'SECRET-HOLDER', 'SECRET-PRIVATE-PAGE', 'SECRET-UNSAFE']) expect(sent).not.toContain(secret);
   expect(sent).toContain('Public synthetic fact'); expect(sent).toContain('World view take');
@@ -413,17 +421,18 @@ test('propose_takes: disabled switch is a measured skip; budget, unpriced, attem
   expect(await verifyPhase('propose_takes', await bindingOf(capped.id))).toBe(false);
   delete config['cycle.propose_takes.budget_usd'];
   // Unpriced model: never called.
-  await engine.setConfig('models.chat', 'litellm:d4-unpriced-model');
+  // An AVAILABLE model with no price: refused, never called.
+  await engine.setConfig('models.chat', 'anthropic:claude-synthetic-unpriced-9');
   const unpriced = await f.schedule();
   await runWorker(f.control, unpriced.id);
-  expect(['provider_unpriced', 'provider_unavailable']).toContain((await outcomeOf(unpriced.id, 'propose_takes'))!.disposition);
+  expect((await outcomeOf(unpriced.id, 'propose_takes'))!.disposition).toBe('provider_unpriced');
   expect(await verifyPhase('propose_takes', await bindingOf(unpriced.id))).toBe(false);
   await engine.setConfig('models.chat', MODEL);
-  // Cross-job unresolved-attempt bound on identical content.
+  // Cross-job: ONE unresolved attempt on identical content (another job crashed after its marker) blocks the call.
   const [page] = await engine.executeRaw<{ compiled_truth: string }>("SELECT compiled_truth FROM pages WHERE source_id='default' AND slug='notes/two'");
   const hash = contentHash(page.compiled_truth);
   await engine.executeRaw(`INSERT INTO extract_atoms_transcript_state(source_id,file_path,content_hash,fail_count,tombstoned,updated_at)
-    VALUES('default','gbrain-protected-propose-attempt:notes/two',$1,3,false,now())`, [hash.slice(0, 16)]);
+    VALUES('default','gbrain-protected-propose-attempt:notes/two',$1,1,false,now())`, [hash.slice(0, 16)]);
   const bounded = await f.schedule();
   await runWorker(f.control, bounded.id);
   expect(await outcomeOf(bounded.id, 'propose_takes')).toMatchObject({ disposition: 'backlog' });
@@ -548,4 +557,157 @@ test('fencing: a takeover right after the pre-call heartbeat is refused by the f
     await engine.executeRaw('DROP FUNCTION IF EXISTS d4_test_steal_after_refresh()');
     await engine.executeRaw('DROP TABLE IF EXISTS d4_test_once');
   }
+}, 120_000);
+
+const ALICE_CLAIM = 'Alice runs the synthetic platform group';
+const takesFenceBody = (rows: string) => `# Alice\n\nSynthetic person page.\n\n## Takes\n\n<!--- gbrain:takes:begin -->
+| # | claim | kind | who | weight | since | source |
+|---|-------|------|-----|--------|-------|--------|
+${rows}
+<!--- gbrain:takes:end -->
+`;
+/** A trusted canonical publication of the entity page (body + its takes projection), as publication applies it. */
+async function publishAlice(body: string) {
+  await coordinated('default', async tx => {
+    await tx.putPage('people/alice-example', { type: 'person', title: 'Alice', compiled_truth: body, timeline: '', frontmatter: {} }, { sourceId: 'default' });
+    await prepareCanonicalProjections({ compiled_truth: body, timeline: '' } as never, 'people/alice-example', 'default')(tx);
+  });
+}
+
+test('consolidate never reuses an index-only legacy take; it publishes a canonical world take instead', async () => {
+  await engine.setConfig('cycle.propose_takes.enabled', 'false');
+  const { cluster } = await seedConsolidation();
+  // A legacy direct INSERT: in the takes index, absent from the page's Markdown fence.
+  await coordinated('default', async tx => {
+    const [p] = await tx.executeRaw<{ id: number }>("SELECT id FROM pages WHERE source_id='default' AND slug='people/alice-example'");
+    await tx.addTakesBatch([{ page_id: p.id, row_num: 7, claim: ALICE_CLAIM, kind: 'fact', holder: 'self', weight: 0.9, since_date: '2026-01', source: 'legacy', active: true }]);
+  });
+  const f = await fixture();
+  const job = await f.claim('index-only');
+  expect(await f.control.runPhases(job.id, 'index-only')).toMatchObject({ state: 'completed' });
+  expect(await outcomeOf(job.id, 'consolidate')).toMatchObject({ disposition: 'complete', consolidated: 1, reused: 0, published: 1 });
+  const world = (await takesOf('people/alice-example')).find(t => t.holder === 'world')!;
+  expect(world).toMatchObject({ claim: ALICE_CLAIM, kind: 'fact' });
+  expect((await factRows(cluster)).map(r => Number(r.consolidated_into))).toEqual([world.id, world.id, world.id].map(Number));
+  const b = await bindingOf(job.id);
+  expect(await verifyPhase('consolidate', b)).toBe(true);
+  // The next publication of the page drops the index-only row and keeps the canonical take: still proven.
+  const [page] = await engine.executeRaw<{ compiled_truth: string }>("SELECT compiled_truth FROM pages WHERE source_id='default' AND slug='people/alice-example'");
+  await publishAlice(page.compiled_truth);
+  expect((await takesOf('people/alice-example')).map(t => t.holder)).toEqual(['world']);
+  expect(await verifyPhase('consolidate', b)).toBe(true);
+  // A publication that drops the take from the fence: no longer proven (by the fence, not the row id).
+  await publishAlice(takesFenceBody('| 1 | Unrelated world take | take | world | 0.5 | 2026-01 | s |'));
+  expect(await verifyPhase('consolidate', b)).toBe(false);
+}, 120_000);
+
+test('consolidate: a fence edit between the native commit and the resume falls back to the canonical world take', async () => {
+  await engine.setConfig('cycle.propose_takes.enabled', 'false');
+  const { cluster } = await seedConsolidation();
+  const f = await fixture();
+  const job = await f.claim('renumber');
+  await withStealTrigger('persistence_requests', "NEW.state='committed' AND NEW.operation='takes_add'", async () => {
+    expect(await f.control.runPhases(job.id, 'renumber')).toMatchObject({ state: 'parked', reason: 'cycle_lock_lost' });
+  });
+  // A benign user edit: the take moves to row 2 behind a new row 1 (same claim, still world/fact).
+  await publishAlice(takesFenceBody(`| 1 | Unrelated world take | take | world | 0.5 | 2026-01 | s |
+| 2 | ${ALICE_CLAIM} | fact | world | 0.8 | 2026-01 | s |`));
+  await engine.executeRaw('DELETE FROM gbrain_cycle_locks WHERE id=$1', [cycleLockIdFor('default')]);
+  expect(await f.control.runPhases(job.id, 'renumber')).toMatchObject({ state: 'completed' });
+  expect(await outcomeOf(job.id, 'consolidate')).toMatchObject({ disposition: 'complete', consolidated: 1, published: 1 });
+  const moved = (await takesOf('people/alice-example')).find(t => t.row_num === 2)!;
+  expect((await factRows(cluster)).map(r => Number(r.consolidated_into))).toEqual([moved.id, moved.id, moved.id].map(Number));
+  expect(await verifyPhase('consolidate', await bindingOf(job.id))).toBe(true);
+  expect(await receiptsOf(f.client.clientId)).toHaveLength(1);
+}, 120_000);
+
+test('fencing: a re-claim of the job after permit preparation is refused at the consolidate gate (no publication)', async () => {
+  await engine.setConfig('cycle.propose_takes.enabled', 'false');
+  const { cluster } = await seedConsolidation();
+  const f = await fixture();
+  const job = await f.claim('reclaimed');
+  // Re-claim lands exactly when the adapter opens its first transaction after the plan exists (the per-cluster gate).
+  const own = Object.prototype.hasOwnProperty.call(engine, 'transaction');
+  const prior = (engine as any).transaction; const original = prior.bind(engine); let fired = false;
+  (engine as any).transaction = async (fn: any) => {
+    const caller = (new Error().stack ?? '').split('\n')[2] ?? '';
+    if (!fired && caller.includes('runProtectedConsolidate')
+      && (await engine.executeRaw("SELECT 1 FROM minion_attachments WHERE job_id=$1 AND filename LIKE '%consolidate.plan.json'", [job.id])).length) {
+      fired = true;
+      await engine.executeRaw("UPDATE minion_jobs SET lock_token='reclaimed-elsewhere',claim_generation=claim_generation+1 WHERE id=$1", [job.id]);
+    }
+    return original(fn);
+  };
+  try {
+    const result = await f.control.runPhases(job.id, 'reclaimed').catch(error => error);
+    expect(fired).toBe(true);
+    expect(result).toMatchObject({ code: 'permission_denied' });
+  } finally { if (own) (engine as any).transaction = prior; else delete (engine as any).transaction; }
+  expect(await receiptsOf(f.client.clientId)).toEqual([]);
+  expect((await factRows(cluster)).every(r => r.consolidated_into === null)).toBe(true);
+}, 120_000);
+
+test('propose_takes: per-attempt guard admits only the settled two attempts; truncation retries once; the switch is re-read per page', async () => {
+  // Unit: the guard refuses a third attempt, an unpriced/fallback model and an attempt past the settled estimate.
+  const bytes = 1000;
+  const est = costForUsage(MODEL, bytes, 2048, 'chat')! + costForUsage(MODEL, bytes, 4096, 'chat')!;
+  const g = proposeAttemptGuard(bytes, est, undefined);
+  await g({ operation: 'gateway.chat', kind: 'chat', model: MODEL, maxOutputTokens: 2048 });
+  await g({ operation: 'gateway.chat', kind: 'chat', model: MODEL, maxOutputTokens: 4096 });
+  await expect(g({ operation: 'gateway.chat', kind: 'chat', model: MODEL, maxOutputTokens: 1 })).rejects.toMatchObject({ code: 'budget_exhausted' });
+  await expect(proposeAttemptGuard(bytes, est, undefined)({ operation: 'x', kind: 'chat', model: 'anthropic:claude-synthetic-unpriced-9', maxOutputTokens: 1 }))
+    .rejects.toMatchObject({ code: 'budget_exhausted' });
+  await expect(proposeAttemptGuard(bytes, costForUsage(MODEL, bytes, 2048, 'chat')!, undefined)({ operation: 'x', kind: 'chat', model: MODEL, maxOutputTokens: 4096 }))
+    .rejects.toMatchObject({ code: 'budget_exhausted' });
+  // Integration: a truncated answer is retried exactly once (two guarded attempts), then recorded malformed (never tombstoned).
+  await seedPage('notes/a', '# A\n\nPROPOSE-TWO first page.');
+  const f = await fixture();
+  truncate = true;
+  const t = await f.schedule();
+  await runWorker(f.control, t.id);
+  expect(chatCalls).toBe(2); expect(guardSeen).toEqual([true, true]);
+  expect(await outcomeOf(t.id, 'propose_takes')).toMatchObject({ disposition: 'backlog' });
+  expect(await engine.executeRaw("SELECT 1 FROM take_proposals WHERE source_id='default'")).toEqual([]);
+  truncate = false; chatCalls = 0;
+  // The switch flips off during the first call: the next page's gate re-reads it and stops before its call.
+  await seedPage('notes/b', '# B\n\nPROPOSE-NONE second page.');
+  onChat = async () => { await engine.setConfig('cycle.propose_takes.enabled', 'false'); };
+  const job = await f.schedule();
+  await runWorker(f.control, job.id);
+  expect(chatCalls).toBe(1);
+  expect(await outcomeOf(job.id, 'propose_takes')).toMatchObject({ disposition: 'disabled', measured: { value: 'false' } });
+  expect(await verifyPhase('propose_takes', await bindingOf(job.id))).toBe(true);
+}, 180_000);
+
+test('consolidate: the marking transaction re-validates the target take under the page lock (removed take: nothing marked)', async () => {
+  await engine.setConfig('cycle.propose_takes.enabled', 'false');
+  const { cluster } = await seedConsolidation();
+  await publishAlice(takesFenceBody(`| 1 | ${ALICE_CLAIM} | fact | world | 0.8 | 2026-01 | s |`));
+  const f = await fixture();
+  const job = await f.claim('vanish');
+  // Between the reuse gate and the marking transaction, an authorized publication removes the take from the fence.
+  const own = Object.prototype.hasOwnProperty.call(engine, 'transaction');
+  const prior = (engine as any).transaction; const original = prior.bind(engine); let direct = 0; let fired = false;
+  (engine as any).transaction = async (fn: any) => {
+    const caller = (new Error().stack ?? '').split('\n')[2] ?? '';
+    if (!fired && caller.includes('runProtectedConsolidate')
+      && (await engine.executeRaw("SELECT 1 FROM minion_attachments WHERE job_id=$1 AND filename LIKE '%consolidate.plan.json'", [job.id])).length
+      && ++direct === 2) {
+      fired = true;
+      // What publication's projection does for a fence without the take (body + takes rows), in one canonical write.
+      await original(async (tx: BrainEngine) => {
+        await tx.executeRaw(`SELECT set_config('gbrain.write_sources','["default"]',true)`);
+        await tx.executeRaw("UPDATE pages SET compiled_truth=$1 WHERE source_id='default' AND slug='people/alice-example'",
+          [takesFenceBody('| 1 | Unrelated world take | take | world | 0.5 | 2026-01 | s |')]);
+        await tx.executeRaw("DELETE FROM takes WHERE claim=$1 AND page_id=(SELECT id FROM pages WHERE source_id='default' AND slug='people/alice-example')", [ALICE_CLAIM]);
+      });
+    }
+    return original(fn);
+  };
+  try { expect(await f.control.runPhases(job.id, 'vanish')).toMatchObject({ state: 'completed' }); }
+  finally { if (own) (engine as any).transaction = prior; else delete (engine as any).transaction; }
+  expect(fired).toBe(true);
+  expect(await outcomeOf(job.id, 'consolidate')).toMatchObject({ disposition: 'backlog', exceptions: 1, factsMarked: 0 });
+  expect((await factRows(cluster)).every(r => r.consolidated_into === null)).toBe(true);
+  expect(await verifyPhase('consolidate', await bindingOf(job.id))).toBe(false);
 }, 120_000);

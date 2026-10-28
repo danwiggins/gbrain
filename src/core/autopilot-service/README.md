@@ -471,12 +471,22 @@ stamps.
   match. OAuth principals may only write `holder='world'` takes, so the
   protected take is `kind='fact', holder='world'` (OWNER DECISION, below); an
   existing same-claim `kind='fact'` take held by `world` or legacy `self` is
-  reused instead. After the committed receipt, one fenced coordinated-write
-  transaction re-checks every member fact, sets `consolidated_at` /
+  reused instead, but ONLY when it is canonical: its index row and a row of the
+  page's Markdown takes fence agree on (row_num, claim, kind, holder). An
+  index-only legacy row is never reused (the next publication deletes it).
+  After a committed receipt the take is found at its receipt row, else (a
+  benign fence edit since) as the page's canonical world take with that claim,
+  else the cluster is `publication_failed`. One fenced coordinated-write
+  transaction then locks the page key (publication takes the same lock),
+  re-validates the target take against the fence, re-checks every member
+  fact, sets `consolidated_at` /
   `consolidated_into`, and FILLS chronological `valid_until` only where it is
   NULL (an existing bound is never cleared or moved; kept bounds are recorded).
-  No take `source` refresh (a reused take is not edited). The verifier
-  re-proves each receipt, take row, marker and filled bound, and re-measures
+  No take `source` refresh (a reused take is not edited). Takes ids are stable
+  while the fence row keeps its row_num (publication upserts on (page_id,
+  row_num)), so each record keeps (page, row_num, claim) and the verifier
+  re-proves the take through the fence, not by row id; it also re-proves each
+  receipt, marker and filled bound, and re-measures
   eligibility in the completion transaction: any eligible cluster left (new
   facts, an aged bucket) is unfinished work. `no_eligible` verifies only when
   the re-measurement is still empty.
@@ -486,15 +496,23 @@ stamps.
   is frozen in an insert-once plan. Per page, in one fenced transaction
   immediately before the call: content hash unchanged, cache miss, not private,
   provider text REBUILT by providerSafeText (D1) with only active
-  `world`-holder fence takes sent for dedup, the cross-job unresolved-attempt
-  bound, the insert-once attempt marker and the SETTLED estimate (UTF-8-byte
-  upper bound for both the call and its one truncation retry). Proposals land
+  `world`-holder fence takes sent for dedup, the off switch re-read, the
+  cross-job unresolved-attempt bound (ONE: an attempt whose result was never
+  frozen blocks identical content in every later job until the page changes or
+  the operator removes its `gbrain-protected-propose-attempt:` counter row),
+  the insert-once attempt marker and the SETTLED estimate (UTF-8-byte upper
+  bound for both the call and its one truncation retry). The call runs under a
+  per-attempt invocation guard, which makes the gateway send every SDK request
+  with `maxRetries: 0` and admits at most those two attempts, each priced for
+  its own model and output cap within the settled estimate (a third attempt, a
+  fallback or unpriced model is refused before it is made). Proposals land
   `pending` (never accepted), a well-formed empty answer writes the legacy
   tombstone, spend is reconciled in the same fenced record transaction. The
   verifier requires every planned page settled, every recorded proposal row
   still present with its exact cache tuple, and a re-measured window with no
-  page needing a provider call. No `extract_receipt` page is written
-  (not migrated, as in D1).
+  page needing a provider call. The extract rollup is written in the fenced
+  outcome transaction. No `extract_receipt` page is written (not migrated, as
+  in D1).
 
 ### D4 owner decisions (recorded, built conservatively)
 

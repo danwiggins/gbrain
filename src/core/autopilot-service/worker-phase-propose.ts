@@ -27,6 +27,7 @@ import { OperationError } from '../ops/contract.ts';
 import { digest } from '../persistence/digest.ts';
 import { isConfigTruthy } from '../config.ts';
 import { getChatModel, probeChatModel, withBudgetTracker } from '../ai/gateway.ts';
+import { isAIInvocationPolicyError, withAIInvocationGuard, type AIInvocationGuard } from '../ai/invocation-guard.ts';
 import { createGlobalLlmHaltTracker } from '../ai/errors.ts';
 import { normalizeModelId } from '../model-id.ts';
 import { BudgetExhausted, BudgetTracker, costForUsage, loadPricingOverrides } from '../budget/budget-tracker.ts';
@@ -46,8 +47,16 @@ export const PROPOSE_PAGE_LIMIT = 100; // legacy pageLimit default
 export const PROPOSE_ENABLED_KEY = 'cycle.propose_takes.enabled';
 const BUDGET_KEY = 'cycle.propose_takes.budget_usd';
 const BUDGET_DEFAULT = 5.0;
-/** Interrupted provider attempts on identical content, across ALL jobs, before new calls stop until the page changes. */
-export const MAX_PROPOSE_UNRESOLVED_ATTEMPTS = 3;
+/**
+ * Unresolved provider attempts on identical content, across ALL jobs, before new
+ * calls stop. ONE: an attempt whose result was never frozen (a crash after the
+ * marker) blocks every later job on that content until the page changes or the
+ * operator removes the `gbrain-protected-propose-attempt:<slug>` counter row.
+ * Identical content is never re-asked with an unsettled attempt outstanding.
+ */
+export const MAX_PROPOSE_UNRESOLVED_ATTEMPTS = 1;
+/** The call and its one legacy truncation retry: the settled estimate covers exactly these. */
+export const PROPOSE_ATTEMPTS_PER_PAGE = 2;
 const DEADLINE_MARGIN_MS = 60_000;
 
 export interface ProposeSettings { model: string; budgetCap: number; maxTokens: number; retryMaxTokens: number; promptVersion: string; }
@@ -153,6 +162,29 @@ async function adjustAttempts(tx: BrainEngine, sourceId: string, slug: string, h
 const settleSpend = (tx: BrainEngine, b: Readonly<WorkerExecutionBinding>, usd: number, model: string) => usd === 0 ? Promise.resolve()
   : recordSpend(tx, { clientId: b.clientId, tokenName: null, operation: 'propose_takes', spendCents: Math.round(usd * 1_000_000) / 10_000, model });
 
+/**
+ * Per-attempt admission for one page's provider call. Running under an
+ * invocation guard also makes the gateway send every SDK call with
+ * `maxRetries: 0` (guarded-generation.ts), so each admitted attempt is exactly
+ * one billable request. At most PROPOSE_ATTEMPTS_PER_PAGE chat attempts are
+ * admitted and their summed upper-bound cost (UTF-8 input bytes as tokens, the
+ * attempt's full output cap, the attempt's own model) must fit the estimate
+ * settled with the attempt marker; anything else (a third attempt, a fallback
+ * or unpriced model, a larger cap) is refused before it is made.
+ */
+export function proposeAttemptGuard(promptBytes: number, estimateUsd: number,
+  overrides: Parameters<typeof costForUsage>[4]): AIInvocationGuard {
+  let attempts = 0; let admitted = 0;
+  return async call => {
+    const cost = call.kind === 'chat' ? costForUsage(call.model, promptBytes, call.maxOutputTokens ?? Number.POSITIVE_INFINITY, 'chat', overrides) : null;
+    if (cost === null || !Number.isFinite(cost) || attempts >= PROPOSE_ATTEMPTS_PER_PAGE || admitted + cost > estimateUsd + 1e-12) {
+      throw new OperationError('budget_exhausted', 'This provider attempt exceeds the attempt budget settled before the call.');
+    }
+    attempts++; admitted += cost;
+    return { async settle() { /* spend is reconciled from the BudgetTracker in the fenced record transaction */ } };
+  };
+}
+
 /** Insert one proposal row (status default 'pending'); a conflicting identical tuple resolves to its existing id. */
 async function insertProposal(tx: BrainEngine, b: Readonly<WorkerExecutionBinding>, item: PlanItem, s: ProposeSettings,
   p: Pick<ProposedTake, 'claim_text' | 'kind' | 'holder' | 'weight' | 'domain'>, model: string, dedup: unknown, status: 'pending' | 'rejected'): Promise<number> {
@@ -179,9 +211,10 @@ export async function runProtectedProposeTakes(raw: BrainEngine, permit: WorkerE
   let measured = { key: PROPOSE_ENABLED_KEY, value: null as string | null };
   const outcomeOf = (disposition: ProposeOutcome['disposition']): ProposeOutcome =>
     ({ ...phaseHeader('propose_takes', b), disposition, measured, ...counts });
-  const finish = async (disposition: ProposeOutcome['disposition']): Promise<PhaseRunResult> => {
+  const finish = async (disposition: ProposeOutcome['disposition'], rollup?: Parameters<typeof upsertExtractRollup>[1]): Promise<PhaseRunResult> => {
     await raw.transaction(async tx => {
       await guard.fence(tx, phase);
+      if (rollup) await upsertExtractRollup(tx, rollup); // fenced with the outcome, never a write after a takeover
       await writePhaseArtifact(tx, b.jobId, outcomeFile('propose_takes', b.generation), outcomeOf(disposition));
     });
     return { state: 'ran', disposition };
@@ -226,7 +259,7 @@ export async function runProtectedProposeTakes(raw: BrainEngine, permit: WorkerE
   if (!tracker) counts.budgetExhausted = true;
   const halt = createGlobalLlmHaltTracker();
   const stopAt = b.deadlineAtMs === null ? Infinity : b.deadlineAtMs - DEADLINE_MARGIN_MS;
-  let providerReady = false; let halted = false; let unsettled = 0;
+  let providerReady = false; let halted = false; let unsettled = 0; let switchedOff = false;
   const record = (item: PlanItem, value: ItemRecord, attempt: { estimateUsd: number; resolved: boolean } | null,
     write?: (tx: BrainEngine) => Promise<number[]>) => raw.transaction(async tx => {
     await guard.fence(tx, phase);
@@ -258,6 +291,9 @@ export async function runProtectedProposeTakes(raw: BrainEngine, permit: WorkerE
         await guard.heartbeat();
         const gate = await raw.transaction(async tx => {
           await guard.fence(tx, phase);
+          // The off switch is re-read at every paid-call admission point, not once per claim.
+          const switchValue = (await tx.getConfig(PROPOSE_ENABLED_KEY)) ?? null;
+          if (proposeDisabled(switchValue)) return { kind: 'disabled' as const, value: switchValue };
           const c = await classify(tx, b.sourceId, item.slug, item.contentHash, s.promptVersion);
           if (c.kind !== 'call') return c;
           if (counts.budgetExhausted || !tracker) return { kind: 'budget' as const };
@@ -272,8 +308,9 @@ export async function runProtectedProposeTakes(raw: BrainEngine, permit: WorkerE
           await writePhaseArtifact(tx, b.jobId, attemptFile(item.ordinal), { ...itemHeader, promptDigest: digest(prompt), estimateUsd } satisfies AttemptRecord);
           await adjustAttempts(tx, b.sourceId, item.slug, item.contentHash, 1);
           await settleSpend(tx, b, estimateUsd, s.model);
-          return { kind: 'disclose' as const, input: c.input, estimateUsd };
+          return { kind: 'disclose' as const, input: c.input, estimateUsd, bytes };
         });
+        if (gate.kind === 'disabled') { measured = { key: PROPOSE_ENABLED_KEY, value: gate.value }; switchedOff = true; break; }
         if (gate.kind === 'budget') { counts.budgetExhausted = true; unsettled++; continue; }
         if (gate.kind !== 'disclose') done = await record(item, { ...base, state: gate.kind }, null);
         else {
@@ -282,13 +319,15 @@ export async function runProtectedProposeTakes(raw: BrainEngine, permit: WorkerE
           const before = tracker!.totalSpent;
           let state: ItemState; let proposals: ProposedTake[] = [];
           try {
-            proposals = await withBudgetTracker(tracker!, () => defaultExtractor({ pagePath: item.slug, pageBody: gate.input.pageBody,
-              existingTakes: gate.input.existingTakes, modelHint: s.model, maxTokens: s.maxTokens, retryMaxTokens: s.retryMaxTokens }));
+            proposals = await withAIInvocationGuard(proposeAttemptGuard(gate.bytes, gate.estimateUsd, overrides),
+              () => withBudgetTracker(tracker!, () => defaultExtractor({ pagePath: item.slug, pageBody: gate.input.pageBody,
+              existingTakes: gate.input.existingTakes, modelHint: s.model, maxTokens: s.maxTokens, retryMaxTokens: s.retryMaxTokens })));
             halt.reset();
             state = proposals.length ? 'proposed' : 'empty_extraction';
           } catch (error) {
             if ((error as { name?: string })?.name === 'AbortError' && signal?.aborted) throw error; // marker stays: ambiguous on resume
             if (error instanceof BudgetExhausted) { counts.budgetExhausted = true; state = 'budget_deferred'; }
+            else if (isAIInvocationPolicyError(error)) state = 'budget_deferred'; // an attempt the settled estimate does not cover: never made
             else if (error instanceof Error && error.message.startsWith('propose_takes extractor:')) state = 'malformed'; // legacy: retried, never tombstoned
             else { counts.providerFailures++; if (halt.observe(error) !== 'continue') halted = true; state = 'provider_failed'; }
           }
@@ -313,9 +352,9 @@ export async function runProtectedProposeTakes(raw: BrainEngine, permit: WorkerE
     if (!SETTLED.has(done.state)) unsettled++;
   }
   counts.spendUsd = committed;
-  await upsertExtractRollup(raw, { kind: 'takes.proposed', source_id: b.sourceId, ...classifyRunStop({
-    budget_exhausted: counts.budgetExhausted, deadline_hit: false, error: halted || counts.providerFailures > 0 }) });
-  return finish(counts.recorded === counts.planned && unsettled === 0 ? 'complete' : 'backlog');
+  if (switchedOff) return finish('disabled');
+  return finish(counts.recorded === counts.planned && unsettled === 0 ? 'complete' : 'backlog', { kind: 'takes.proposed', source_id: b.sourceId,
+    ...classifyRunStop({ budget_exhausted: counts.budgetExhausted, deadline_hit: false, error: halted || counts.providerFailures > 0 }) });
 }
 
 /**

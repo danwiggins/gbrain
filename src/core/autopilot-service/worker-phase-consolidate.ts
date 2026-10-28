@@ -28,6 +28,7 @@ import { digest } from '../persistence/digest.ts';
 import { withCoordinatedWrite } from '../persistence/context.ts';
 import { AUDIT_ROW_SOURCES } from '../facts/audit-sources.ts';
 import { isSafeFenceCellText } from '../takes-write.ts';
+import { parseTakesFence } from '../takes-fence.ts';
 import { clamp01, clusterFacts } from '../cycle/phases/consolidate.ts';
 import { prepareWorkerExecutionPhase, readWorkerExecutionBinding,
   type WorkerExecutionBinding, type WorkerExecutionPermit, type WorkerExecutionPhasePermit } from './worker-extraction-permit.ts';
@@ -65,7 +66,7 @@ interface ConsolidatePlan extends Omit<PhaseHeader, 'generation'> {
 }
 type ClusterState = 'consolidated' | 'reused' | 'superseded' | 'unpublishable' | 'publication_failed';
 interface ClusterRecord extends Omit<PhaseHeader, 'generation'> {
-  ordinal: number; requestId: string; state: ClusterState; published: boolean; takeId: number | null;
+  ordinal: number; requestId: string; state: ClusterState; published: boolean; takeId: number | null; rowNum: number | null;
   marked: number[]; filled: Array<{ id: number; validUntil: string }>; kept: number[];
 }
 export interface ConsolidateOutcome extends PhaseHeader {
@@ -153,10 +154,35 @@ function stillEligible(live: LiveFact | undefined, planned: PlannedFact, entity:
   return !!live && live.fact === planned.fact && iso(live.valid_from) === planned.validFrom && live.consolidated_at === null
     && live.active === true && live.visibility === 'world' && live.entity_slug === entity;
 }
-async function reusableTake(db: Pick<BrainEngine, 'executeRaw'>, c: ClusterPlan): Promise<number | null> {
-  const [row] = await db.executeRaw<{ id: number | string }>(`SELECT id FROM takes WHERE page_id=$1 AND claim=$2 AND kind='fact'
-    AND holder=ANY($3::text[]) ORDER BY id LIMIT 1`, [c.pageId, c.claim, REUSABLE_HOLDERS]);
-  return row ? Number(row.id) : null;
+/** The page's canonical takes fence rows (both body sections), or null when the page is gone or a fence is unreadable. */
+async function fenceRows(db: Pick<BrainEngine, 'executeRaw'>, pageId: number) {
+  const [page] = await db.executeRaw<{ compiled_truth: string | null; timeline: string | null }>(
+    'SELECT compiled_truth,timeline FROM pages WHERE id=$1 AND deleted_at IS NULL', [pageId]);
+  if (!page) return null;
+  const sets = [page.compiled_truth ?? '', page.timeline ?? ''].map(parseTakesFence);
+  return sets.some(set => set.warnings.length) ? null : sets.flatMap(set => set.takes);
+}
+/**
+ * A take that is CANONICAL on the cluster's page: its index row and a row of
+ * the page's Markdown takes fence agree on (row_num, claim, kind, holder). An
+ * index-only row (legacy direct INSERT) is not one: the next publication of the
+ * page deletes it. Takes ids are stable while the fence row keeps its row_num
+ * (publication upserts on (page_id, row_num)).
+ */
+async function canonicalTake(db: Pick<BrainEngine, 'executeRaw'>, c: ClusterPlan, opts: { rowNum?: number; holders?: string[] } = {}):
+  Promise<{ id: number; rowNum: number } | null> {
+  const fence = await fenceRows(db, c.pageId);
+  if (!fence) return null;
+  const rows = await db.executeRaw<{ id: number | string; row_num: number; claim: string; kind: string; holder: string }>(
+    `SELECT id,row_num,claim,kind,holder FROM takes WHERE page_id=$1 AND claim=$2 AND kind='fact' AND holder=ANY($3::text[])
+      ${opts.rowNum !== undefined ? 'AND row_num=$4' : ''} ORDER BY id`,
+    opts.rowNum !== undefined ? [c.pageId, c.claim, opts.holders ?? REUSABLE_HOLDERS, opts.rowNum] : [c.pageId, c.claim, opts.holders ?? REUSABLE_HOLDERS]);
+  for (const r of rows) {
+    if (fence.some(t => t.rowNum === Number(r.row_num) && t.claim === r.claim && t.kind === r.kind && t.holder === r.holder)) {
+      return { id: Number(r.id), rowNum: Number(r.row_num) };
+    }
+  }
+  return null;
 }
 
 export async function runProtectedConsolidate(raw: BrainEngine, permit: WorkerExecutionPermit, deps: AtomsDeps,
@@ -191,7 +217,7 @@ export async function runProtectedConsolidate(raw: BrainEngine, permit: WorkerEx
     signal?.throwIfAborted();
     if (shutdownSignal?.aborted) return { state: 'parked', reason: 'worker_shutdown' };
     const base: ClusterRecord = { ...header, ordinal: c.ordinal, requestId: c.requestId, state: 'superseded', published: false, takeId: null,
-      marked: [], filled: [], kept: [] };
+      rowNum: null, marked: [], filled: [], kept: [] };
     let done = await readPhaseArtifact<ClusterRecord>(raw, b.jobId, recordFile(c.ordinal));
     if (done) assertHeader(done, { ...header, ordinal: c.ordinal, requestId: c.requestId });
     else {
@@ -199,21 +225,21 @@ export async function runProtectedConsolidate(raw: BrainEngine, permit: WorkerEx
       const intent = takeIntent(b.sourceId, c);
       // An earlier claim may already have published this cluster's take.
       const prior = nativeReceiptState(await nativeReceipt(raw, b, c.requestId), b, intent);
-      let takeId: number | null = null; let published = prior !== 'absent';
+      let take: { id: number; rowNum: number } | null = null; let published = prior !== 'absent';
       if (prior === 'absent') {
         phase = await prepareWorkerExecutionPhase(raw, permit);
         const gate = await raw.transaction(async tx => {
           await guard.fence(tx, phase);
           const live = new Map((await liveFacts(tx, b.sourceId, c.facts.map(f => f.id))).map(f => [Number(f.id), f]));
           if (c.facts.filter(f => stillEligible(live.get(f.id), f, c.entity)).length < 2) return { kind: 'superseded' as const };
-          const reuse = await reusableTake(tx, c);
-          return reuse === null ? { kind: 'publish' as const } : { kind: 'reuse' as const, takeId: reuse };
+          const reuse = await canonicalTake(tx, c);
+          return reuse === null ? { kind: 'publish' as const } : { kind: 'reuse' as const, take: reuse };
         });
         if (gate.kind === 'superseded') { done = await record(base); }
-        else if (gate.kind === 'reuse') takeId = gate.takeId;
+        else if (gate.kind === 'reuse') take = gate.take;
         else if (!isSafeFenceCellText(c.claim) || c.claim.length > 500) done = await record({ ...base, state: 'unpublishable' });
       }
-      if (!done && takeId === null) {
+      if (!done && take === null) {
         // Publish (or resolve an earlier claim's receipt) under the worker's own principal.
         await guard.heartbeat();
         auth ??= await nativeWorkerAuth(raw, deps, b);
@@ -222,22 +248,28 @@ export async function runProtectedConsolidate(raw: BrainEngine, permit: WorkerEx
         if (result.state === 'pending') return { state: 'parked', reason: 'native_receipts_pending' };
         if (result.state === 'failed') done = await record({ ...base, state: 'publication_failed', published });
         else {
+          // The committed take at its receipt row, or (a benign fence edit since) the page's canonical world take
+          // with this claim; neither means the take is no longer canonical: an exception, never a guess.
           const rowNum = Number(result.receipt?.outcome?.row_num);
-          const [take] = Number.isSafeInteger(rowNum) && rowNum > 0 ? await raw.executeRaw<{ id: number | string; claim: string }>(
-            'SELECT id,claim FROM takes WHERE page_id=$1 AND row_num=$2', [c.pageId, rowNum]) : [];
-          if (!take || take.claim !== c.claim) throw new PhaseIntegrityError();
-          takeId = Number(take.id);
+          take = (Number.isSafeInteger(rowNum) && rowNum > 0 ? await canonicalTake(raw, c, { rowNum, holders: [CONSOLIDATE_HOLDER] }) : null)
+            ?? await canonicalTake(raw, c, { holders: [CONSOLIDATE_HOLDER] });
+          if (!take) done = await record({ ...base, state: 'publication_failed', published });
         }
       }
       if (!done) {
         phase = await prepareWorkerExecutionPhase(raw, permit);
-        const id = takeId!;
+        const target = take!;
         done = await raw.transaction(async tx => {
           await guard.fence(tx, phase);
+          // Publication locks the same page key: the target take cannot be removed while its facts are marked.
+          await tx.lockPageKeys([{ sourceId: b.sourceId, slug: c.entity }]);
+          const still = await canonicalTake(tx, c, { rowNum: target.rowNum });
+          if (!still || still.id !== target.id) return writeRecord(tx, { ...base, published, takeId: target.id, rowNum: target.rowNum });
+          const id = target.id;
           return withCoordinatedWrite(tx, [b.sourceId], async () => {
             const live = new Map((await liveFacts(tx, b.sourceId, c.facts.map(f => f.id))).map(f => [Number(f.id), f]));
             const marked = c.facts.filter(f => stillEligible(live.get(f.id), f, c.entity));
-            if (marked.length < 2) return writeRecord(tx, { ...base, published, takeId: id });
+            if (marked.length < 2) return writeRecord(tx, { ...base, published, takeId: id, rowNum: target.rowNum });
             await tx.executeRaw(`UPDATE facts SET consolidated_at=now(),consolidated_into=$1
               WHERE source_id=$2 AND id=ANY($3::bigint[]) AND consolidated_at IS NULL`, [id, b.sourceId, marked.map(f => f.id)]);
             const chronological = [...marked].sort((x, y) => x.validFrom.localeCompare(y.validFrom) || x.id - y.id);
@@ -248,7 +280,7 @@ export async function runProtectedConsolidate(raw: BrainEngine, permit: WorkerEx
                 RETURNING id`, [until, b.sourceId, older.id]);
               if (hit.length) filled.push({ id: older.id, validUntil: until }); else kept.push(older.id);
             }
-            return writeRecord(tx, { ...base, state: published ? 'consolidated' : 'reused', published, takeId: id,
+            return writeRecord(tx, { ...base, state: published ? 'consolidated' : 'reused', published, takeId: id, rowNum: target.rowNum,
               marked: marked.map(f => f.id), filled, kept });
           });
         });
@@ -307,10 +339,11 @@ export async function verifyProtectedConsolidate(tx: BrainEngine, b: Readonly<Wo
       if (state === 'pending') throw new WorkerTaskParkedError('native_receipts_pending');
       if (state !== 'committed') throw new PhaseIntegrityError();
     }
-    const [take] = await tx.executeRaw<{ claim: string; kind: string; holder: string }>(
-      'SELECT claim,kind,holder FROM takes WHERE id=$1 AND page_id=$2', [rec.takeId, c.pageId]);
-    if (!take) return false; // the page's fence no longer carries it (republished): not proven
-    if (take.claim !== c.claim || take.kind !== 'fact' || !REUSABLE_HOLDERS.includes(take.holder)) throw new PhaseIntegrityError();
+    // Re-proven against the page's canonical fence, never by row id alone: a take the fence no longer carries
+    // at its recorded row (republished, edited, index-only) is not proven.
+    if (rec.rowNum === null || rec.takeId === null) throw new PhaseIntegrityError();
+    const take = await canonicalTake(tx, c, { rowNum: rec.rowNum });
+    if (!take || take.id !== rec.takeId) return false;
     if (!rec.marked.every(id => c.facts.some(f => f.id === id))) throw new PhaseIntegrityError();
     const live = new Map((await liveFacts(tx, b.sourceId, rec.marked)).map(f => [Number(f.id), f]));
     for (const id of rec.marked) {
