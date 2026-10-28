@@ -34,3 +34,23 @@ export function genericJobDomainSql(alias = 'minion_jobs'): string {
     AND ${alias}.queue NOT IN (${PRIVATE_QUEUES.map(queue => `'${queue}'`).join(', ')})
     AND COALESCE(${alias}.submission_authority->>'kind', '') NOT IN (${PRIVATE_KINDS.map(kind => `'${kind}'`).join(', ')})`;
 }
+
+/** Original-authority CAS fragment for one guarded leaf UPDATE (complete, fail,
+ * lease release, progress, renewal, tokens). The mode is fixed by how the queue
+ * was constructed (protected worker scope or not) and is NEVER inferred from a
+ * parameter value, so a NULL original authority cannot mean "CAS off":
+ * - scoped: the native fence (controlTarget) has already locked and asserted
+ *   the row in this transaction; the CAS parameters must be SQL NULL and any
+ *   non-NULL value fails closed.
+ * - generic: compares the ORIGINAL stored bytes (and queue). A NULL parameter
+ *   compares as NULL and matches no row: legacy SQL-NULL authority is refused
+ *   here, never matched as "any row" (owner review: jobs authorize-legacy). */
+export function genericAuthorityCasSql(scoped: boolean, authorityParam: number, queueParam?: number): string {
+  for (const param of [authorityParam, queueParam]) {
+    if (param !== undefined && (!Number.isSafeInteger(param) || param < 1)) throw new Error('Invalid internal generic CAS parameter');
+  }
+  const queueSql = queueParam === undefined ? '' : scoped ? ` AND $${queueParam}::text IS NULL` : ` AND queue = $${queueParam}::text`;
+  return scoped
+    ? `($${authorityParam}::jsonb IS NULL${queueSql})`
+    : `(submission_authority = $${authorityParam}::jsonb${queueSql})`;
+}

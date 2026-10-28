@@ -6,7 +6,7 @@ import { assertWorkerQueueRow, lockWorkerQueueCall, prepareWorkerQueueCall, read
 import { normalizeServiceControlJson } from '../autopilot-service/queue-control.ts';
 import { issueWorkerExecutionPermit, type WorkerExecutionPermit } from '../autopilot-service/worker-extraction-permit.ts';
 import { verifyWorkerTaskCompletion } from '../autopilot-service/worker-completion.ts';
-import { assertGenericJobDomain, assertGenericJobKey, genericJobDomainSql } from './generic-domain.ts';
+import { assertGenericJobDomain, assertGenericJobKey, genericAuthorityCasSql, genericJobDomainSql } from './generic-domain.ts';
 import { originalGenericAuthority, type GenericAuthorityRow } from './generic-authority.ts';
 import { lockGenericJobGraph } from './generic-graph.ts';
 import { recheckGenericCancelSeeds, selectGenericCancelSeeds } from './generic-cancel.ts';
@@ -206,6 +206,16 @@ export class MinionQueue {
   }
   private controlPredicate(offset: number, alias: '' | 'j' | 'c' | 'p' | 'm' = '') {
     return this.workerScope ? workerQueuePredicate(this.workerScope, offset, alias) : { sql: 'TRUE', params: [] as unknown[] };
+  }
+  /** Original authority for genericAuthorityCasSql. Scoped calls pass NULL (the
+   * native fence is the authority). An unscoped call with no original authority
+   * is REFUSED (legacy_authority_missing), never turned into an open CAS. */
+  private genericCasAuthority(authority: Record<string, unknown> | null): Record<string, unknown> | null {
+    if (this.workerScope) return null;
+    if (authority === null || typeof authority !== 'object' || Array.isArray(authority)) {
+      throw new OperationError('permission_denied', 'legacy_authority_missing: generic job authority is missing; review it with jobs authorize-legacy.');
+    }
+    return authority;
   }
   private validateControlTarget(id: number, token?: string): void {
     if (!this.workerScope) return;
@@ -1941,13 +1951,14 @@ export class MinionQueue {
         );
       }
 
+      // cas-null: unscoped missing original authority REFUSES (legacy_authority_missing), never "any row".
       const rows = await tx.executeRaw<Record<string, unknown>>(
         `UPDATE minion_jobs SET status = 'completed', result = $1::jsonb,
           finished_at = now(), lock_token = NULL, lock_until = NULL, updated_at = now()
          WHERE id = $2 AND ${this.genericDomainSql()} AND status = 'active' AND lock_token = $3
-           AND ($4::jsonb IS NULL OR submission_authority = $4::jsonb)
+           AND ${genericAuthorityCasSql(!!this.workerScope, 4)}
          RETURNING *`,
-        [result ?? null, id, lockToken, originalAuthority]
+        [result ?? null, id, lockToken, this.genericCasAuthority(originalAuthority)]
       );
       if (rows.length === 0) return null;
 
@@ -2061,6 +2072,7 @@ export class MinionQueue {
         );
       }
 
+      // cas-null: unscoped missing original authority REFUSES (legacy_authority_missing), never "any row".
       const rows = await tx.executeRaw<Record<string, unknown>>(
         `UPDATE minion_jobs SET
           status = $1, error_text = $2, attempts_made = attempts_made + 1,
@@ -2070,9 +2082,9 @@ export class MinionQueue {
           started_at = CASE WHEN $1 = 'delayed' THEN NULL ELSE started_at END,
           lock_token = NULL, lock_until = NULL, updated_at = now()
          WHERE id = $5 AND ${this.genericDomainSql()} AND status = 'active' AND lock_token = $6
-           AND ($7::jsonb IS NULL OR submission_authority = $7::jsonb)
+           AND ${genericAuthorityCasSql(!!this.workerScope, 7)}
          RETURNING *`,
-        [newStatus, errorText, errorText, backoffMs ?? 0, id, lockToken, originalAuthority]
+        [newStatus, errorText, errorText, backoffMs ?? 0, id, lockToken, this.genericCasAuthority(originalAuthority)]
       );
       if (rows.length === 0) return null;
 
@@ -2192,6 +2204,7 @@ export class MinionQueue {
     return this.controlSingle(id, lockToken, async tx => {
     const original = this.workerScope ? { queue: null, authority: null } : await this.genericMutationSnapshot(id, false, undefined, tx);
     if (!original) return null;
+    // cas-null: unscoped missing original authority REFUSES (legacy_authority_missing), never "any row".
     const rows = await tx.executeRaw<Record<string, unknown>>(
       `UPDATE minion_jobs SET
         status = 'delayed',
@@ -2202,9 +2215,9 @@ export class MinionQueue {
         lock_token = NULL, lock_until = NULL, updated_at = now()
        WHERE id = $3 AND status = 'active' AND lock_token = $4
          AND ${this.genericDomainSql()}
-         AND ($5::jsonb IS NULL OR (submission_authority = $5::jsonb AND queue = $6))
+         AND ${genericAuthorityCasSql(!!this.workerScope, 5, 6)}
        RETURNING *`,
-      [errorText, backoffMs, id, lockToken, original.authority, original.queue],
+      [errorText, backoffMs, id, lockToken, this.genericCasAuthority(original.authority), original.queue],
     );
     if (rows.length === 0) return null;
     return rowToMinionJob(rows[0]);
@@ -2217,13 +2230,14 @@ export class MinionQueue {
     return this.controlSingle(id, lockToken, async tx => {
     const original = this.workerScope ? { queue: null, authority: null } : await this.genericMutationSnapshot(id, false, undefined, tx);
     if (!original) return false;
+    // cas-null: unscoped missing original authority REFUSES (legacy_authority_missing), never "any row".
     const rows = await tx.executeRaw<Record<string, unknown>>(
       `UPDATE minion_jobs SET progress = $1::jsonb, updated_at = now()
        WHERE id = $2 AND status = 'active' AND lock_token = $3
          AND ${this.genericDomainSql()}
-         AND ($4::jsonb IS NULL OR (submission_authority = $4::jsonb AND queue = $5))
+         AND ${genericAuthorityCasSql(!!this.workerScope, 4, 5)}
        RETURNING id`,
-      [progress, id, lockToken, original.authority, original.queue]
+      [progress, id, lockToken, this.genericCasAuthority(original.authority), original.queue]
     );
     return rows.length > 0;
     });
@@ -2256,13 +2270,14 @@ export class MinionQueue {
     // CONNECTION_ENDED drops that look like lock-expiry and orphan the job.
     const original = this.workerScope ? { queue: null, authority: null } : await this.genericMutationSnapshot(id, true, opts, tx);
     if (!original) return false;
+    // cas-null: unscoped missing original authority REFUSES (legacy_authority_missing), never "any row".
     const rows = await tx.executeRawDirect<Record<string, unknown>>(
       `UPDATE minion_jobs SET lock_until = ${clock} + ($1::double precision * interval '1 millisecond'), updated_at = ${clock}
        WHERE id = $2 AND lock_token = $3 AND status = 'active'
          AND ${this.genericDomainSql()}
-         AND ($4::jsonb IS NULL OR (submission_authority = $4::jsonb AND queue = $5))
+         AND ${genericAuthorityCasSql(!!this.workerScope, 4, 5)}
        RETURNING id`,
-      [lockDurationMs, id, lockToken, original.authority, original.queue],
+      [lockDurationMs, id, lockToken, this.genericCasAuthority(original.authority), original.queue],
       opts
     );
     return rows.length > 0;
@@ -2575,6 +2590,7 @@ export class MinionQueue {
     return this.controlSingle(id, lockToken, async tx => {
     const original = this.workerScope ? { queue: null, authority: null } : await this.genericMutationSnapshot(id, false, undefined, tx);
     if (!original) return false;
+    // cas-null: unscoped missing original authority REFUSES (legacy_authority_missing), never "any row".
     const rows = await tx.executeRaw<Record<string, unknown>>(
       `UPDATE minion_jobs SET
         tokens_input = tokens_input + $1,
@@ -2583,9 +2599,9 @@ export class MinionQueue {
         updated_at = now()
        WHERE id = $4 AND status = 'active' AND lock_token = $5
          AND ${this.genericDomainSql()}
-         AND ($6::jsonb IS NULL OR (submission_authority = $6::jsonb AND queue = $7))
+         AND ${genericAuthorityCasSql(!!this.workerScope, 6, 7)}
        RETURNING id`,
-      [tokens.input ?? 0, tokens.output ?? 0, tokens.cache_read ?? 0, id, lockToken, original.authority, original.queue]
+      [tokens.input ?? 0, tokens.output ?? 0, tokens.cache_read ?? 0, id, lockToken, this.genericCasAuthority(original.authority), original.queue]
     );
     return rows.length > 0;
     });
