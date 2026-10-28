@@ -51,6 +51,7 @@ import { providerSafeText } from '../src/core/autopilot-service/worker-phase-ato
 import { costForUsage } from '../src/core/budget/budget-tracker.ts';
 import { FACTS_PAGE_LIMIT } from '../src/core/autopilot-service/worker-phase-facts.ts';
 import { assertSafeE2eDatabaseUrl } from './helpers/db-guard.ts';
+import { ATOMS_ONLY_PACK, installSyntheticPacks } from './helpers/synthetic-schema-pack.ts';
 import { __setChatTransportForTests, __setEmbedTransportForTests, type ChatOpts, type ChatResult } from '../src/core/ai/gateway.ts';
 
 const BACKEND = process.env.GBRAIN_TEST_PHASE_BACKEND === 'postgres' ? 'postgres' : 'pglite';
@@ -69,6 +70,7 @@ let checkoutDir: string;
 const priorEnv = { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY, GBRAIN_SCHEMA_PACK: process.env.GBRAIN_SCHEMA_PACK };
 const pool = Array.from({ length: 16 }, () => `phase-${randomUUID().replaceAll('-', '').slice(0, 16)}`);
 let checkoutSource: string;
+let restorePacks: () => void;
 
 function reply(content: string): string {
   if (content.includes('ATOMS-TWO')) return JSON.stringify([
@@ -99,6 +101,7 @@ beforeAll(async () => {
       usage: { input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, cache_creation_tokens: 0 } } as ChatResult;
   });
   __setEmbedTransportForTests(async () => { embedCalls++; throw new Error('no embedding call is expected in these adapters'); });
+  restorePacks = installSyntheticPacks();
   checkoutDir = mkdtempSync(join(tmpdir(), 'gbrain-d1-checkout-'));
   checkoutSource = `phase-co-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   // Sources are topology; create them before the writer guard is enabled.
@@ -117,7 +120,7 @@ beforeAll(async () => {
 }, 120_000);
 afterAll(async () => {
   for (const [key, value] of Object.entries(priorEnv)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
-  __setChatTransportForTests(null); __setEmbedTransportForTests(null);
+  __setChatTransportForTests(null); __setEmbedTransportForTests(null); restorePacks();
   await disposePersistenceConsumer(engine);
   await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
   // A shared PostgreSQL test database outlives this file: leave no OAuth client
@@ -203,6 +206,10 @@ async function bindingOf(jobId: number): Promise<WorkerExecutionBinding> {
     sourceIncarnation: a.sourceIncarnation, inputDigest: a.inputDigest, policyDigest: digest(a.policy), generation: String(row.claim_generation), deadlineAtMs: null };
 }
 const verifyPhase = (phase: 'extract_facts' | 'extract_atoms', b: WorkerExecutionBinding) => engine.transaction(tx => verifyProtectedPhase(phase, tx, b));
+/** Every plan now also carries the D2 skip adapters (test/autopilot-worker-phase-skips.serial.test.ts); these assertions cover D1's. */
+const D1_PHASES = ['extract_facts', 'extract_atoms'];
+const d1 = <T extends { phases: { phase: string }[] }>(r: T | undefined | null) => r && { ...r, phases: r.phases.filter(p => D1_PHASES.includes(p.phase)) };
+const d1Artifacts = (names: string[]) => names.filter(n => D1_PHASES.some(p => n.startsWith(`${PHASE_ARTIFACT_PREFIX}${p}.`)));
 
 async function seedDriftSource(sourceId: string, malformed = true) {
   await seedPage(sourceId, 'people/in-sync', FENCE('| 1 | Synced claim | fact | 1.0 | world | high | 2020-01-01 |  | s |  |'), { project: true });
@@ -234,7 +241,7 @@ test('the writer guard refuses the legacy destructive reconcile; the protected a
   const row = await runWorker(f.control, job.id);
   expect(lastDaemonError).toBeUndefined();
   expect(row.status).toBe('completed');
-  expect(row.result?.phases).toEqual({ state: 'completed', phases: [
+  expect(d1(row.result?.phases)).toEqual({ state: 'completed', phases: [
     { phase: 'extract_atoms', state: 'excluded' }, // non-default source: implicit plan is the freshness set
     { phase: 'extract_facts', state: 'ran', disposition: 'complete_with_exceptions' }, // the malformed fence
   ] });
@@ -248,7 +255,7 @@ test('the writer guard refuses the legacy destructive reconcile; the protected a
     { row_num: 5, fact: 'Conversation claim', source: 'cli:conversation', expired: false }, { row_num: 1, fact: 'Fence claim', source: 's', expired: false }]);
   // A fence that cannot be projected losslessly preserves its existing index.
   expect(await factsOf(f.sourceId, 'people/malformed')).toEqual([{ row_num: 3, fact: 'Untouched legacy index row', source: 's', expired: false }]);
-  expect(await artifacts(job.id)).toEqual([`${PHASE_ARTIFACT_PREFIX}extract_facts.outcome.g1.json`]);
+  expect(d1Artifacts(await artifacts(job.id))).toEqual([`${PHASE_ARTIFACT_PREFIX}extract_facts.outcome.g1.json`]);
   // Phase proof alone never claims the whole configured cycle: no freshness stamp.
   expect(await sourceConfig(f.sourceId)).toEqual(before); expect(await engine.getConfig('autopilot.last_global_at')).toBe(globalBefore);
   expect(chatCalls).toBe(0); expect(embedCalls).toBe(0);
@@ -282,7 +289,7 @@ test('the completion verifier re-proves the index natively and refuses a tampere
   expect((await f.control.claim('direct-cycle', 60000, 'default', ['autopilot-cycle']))?.id).toBe(job.id);
   expect(await f.control.runPhases(job.id, 'direct-cycle')).toMatchObject({ state: 'completed' });
   // Same claim generation: the recorded outcome is replayed, never re-run.
-  expect(await f.control.runPhases(job.id, 'direct-cycle')).toMatchObject({ state: 'completed',
+  expect(d1(await f.control.runPhases(job.id, 'direct-cycle'))).toMatchObject({ state: 'completed',
     phases: [{ phase: 'extract_atoms', state: 'excluded' }, { phase: 'extract_facts', state: 'replayed', disposition: 'complete' }] });
   // Drift reintroduced at the SAME page revision contradicts the recorded proof.
   await coordinated(f.sourceId, tx => tx.executeRaw("DELETE FROM facts WHERE source_id=$1 AND source_markdown_slug='people/missing' AND row_num=2", [f.sourceId]));
@@ -297,7 +304,8 @@ test('the completion verifier re-proves the index natively and refuses a tampere
 test('a checkout-backed source is an explicit unmigrated disposition with no fact or filesystem write', async () => {
   const f = await fixture(checkoutSource);
   await seedPage(f.sourceId, 'people/checkout', FENCE('| 1 | Needs repair | fact | 1.0 | world | high | 2020-01-01 |  | s |  |'));
-  const job = await f.schedule();
+  // Only extract_facts: a full plan parks at lint on a checkout (D2 skip suite).
+  const job = await f.schedule({ source_id: f.sourceId, phases: ['extract_facts'] });
   const row = await runWorker(f.control, job.id);
   expect(row.status).toBe('completed');
   expect(row.result?.phases.phases).toContainEqual({ phase: 'extract_facts', state: 'ran', disposition: 'unmigrated_checkout' });
@@ -344,9 +352,9 @@ test('the phase pump itself refuses to run any adapter write under a pause snaps
   }
   expect(await factsSnapshot(f.sourceId)).toEqual(before); expect(await artifacts(job.id)).toEqual([]);
   // Per-phase re-enable: the plan's only adapter phase allowed -> it runs.
-  const allowed = f.port(pauseOf(['extract_facts']));
+  const allowed = f.port(pauseOf(['lint', 'backlinks', 'sync', 'extract', 'extract_facts']));
   expect(await allowed.startup({ queue: 'default', registeredNames: ['autopilot-cycle'] })).toMatchObject({ state: 'ready' });
-  expect(await allowed.runPhases(job.id, 'lease-a')).toMatchObject({ state: 'completed',
+  expect(d1(await allowed.runPhases(job.id, 'lease-a'))).toMatchObject({ state: 'completed',
     phases: [{ phase: 'extract_atoms', state: 'excluded' }, { phase: 'extract_facts', state: 'ran', disposition: 'complete' }] });
   expect(await factsOf(f.sourceId, 'people/missing')).toHaveLength(2);
 }, 120_000);
@@ -361,14 +369,14 @@ test('a busy per-source cycle lock parks the original job before any adapter wri
     const job = await f.schedule();
     expect(await f.control.startup({ queue: 'default', registeredNames: ['autopilot-cycle'] })).toMatchObject({ state: 'ready' });
     expect((await f.control.claim('locked', 60000, 'default', ['autopilot-cycle']))?.id).toBe(job.id);
-    expect(await f.control.runPhases(job.id, 'locked')).toEqual({ state: 'parked', reason: 'cycle_already_running',
+    expect(d1(await f.control.runPhases(job.id, 'locked'))).toEqual({ state: 'parked', reason: 'cycle_already_running',
       phases: [{ phase: 'extract_atoms', state: 'excluded' }] });
     expect(await factsSnapshot(f.sourceId)).toEqual(before); expect(await artifacts(job.id)).toEqual([]);
   } finally { await held!.release(); }
 }, 120_000);
 
 test('extract_atoms: frozen plan, native put_page receipts, checkpoints, exact replay and bounded malformed tombstone', async () => {
-  process.env.GBRAIN_SCHEMA_PACK = 'gbrain-everything';
+  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK;
   const f = await fixture('default');
   const prose = (marker: string) => `Synthetic meeting notes ${marker}. ` + 'In the synthetic study, weekly check-ins kept the cohort engaged and the team reviewed pricing. '.repeat(8);
   await seedPage('default', 'meetings/two', prose('ATOMS-TWO'), { type: 'meeting' });
@@ -380,7 +388,7 @@ test('extract_atoms: frozen plan, native put_page receipts, checkpoints, exact r
   const row = await runWorker(f.control, job.id);
   expect(lastDaemonError).toBeUndefined();
   expect(row.status).toBe('completed');
-  expect(row.result?.phases.phases).toEqual([
+  expect(d1(row.result?.phases)?.phases).toEqual([
     { phase: 'extract_facts', state: 'ran', disposition: 'complete' },
     { phase: 'extract_atoms', state: 'ran', disposition: 'backlog' }, // malformed item stays work
   ]);
@@ -456,7 +464,7 @@ test('extract_atoms: pack-gated skip and budget stop make no provider call and p
   const gated = await runWorker(f.control, gatedJob.id);
   expect(gated.result?.phases.phases).toContainEqual({ phase: 'extract_atoms', state: 'ran', disposition: 'not_in_active_pack' });
   expect(await verifyPhase('extract_atoms', await bindingOf(gatedJob.id))).toBe(true);
-  process.env.GBRAIN_SCHEMA_PACK = 'gbrain-everything';
+  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK;
   // The genuine skip is re-checked against the CURRENT pack, not trusted from the record.
   expect(await verifyPhase('extract_atoms', await bindingOf(gatedJob.id))).toBe(false);
   // An unreadable pack is never "not declared": strict read, no skip proof.
