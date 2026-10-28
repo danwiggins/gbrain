@@ -25,7 +25,12 @@ export interface ModelEstimate {
 export interface RebuildPlan {
   format: typeof PLAN_FORMAT; generated_at: string; provider_calls: 0;
   driver: RebuildDriver; database: DatabaseIdentity; profile: RebuildProfile;
-  sources: string[] | null; adoption: { enabled: boolean };
+  sources: string[] | null;
+  /** assume_old_context_plain: the owner's recorded assertion that pre-migration
+   * vectors were built from raw chunk text (no stored column records it). */
+  adoption: { enabled: boolean; assume_old_context_plain: boolean };
+  /** The configured model's resolved price, bound for every window (drift refuses). */
+  price: { model: string; usd_per_mtok: number; source: string; chars_per_token: number };
   totals: InventoryTotals; estimates: ModelEstimate[];
   targets_sha256: string; targets: PlanTarget[];
   notes: string[];
@@ -44,8 +49,11 @@ export function estimateFor(model: string, configured: boolean, work: Parameters
     policy_tokens_with_adoption: adopted, usd_with_adoption: unit === null || adopted === null ? null : priceTokens(model, adopted, overrides) };
 }
 
-export async function buildRebuildPlan(engine: BrainEngine, opts: { driver: RebuildDriver; adopt: boolean; sources?: string[] | null;
-  priceModels?: string[]; pricingOverrides?: PricingOverrides }): Promise<RebuildPlan> {
+export async function buildRebuildPlan(engine: BrainEngine, opts: { driver: RebuildDriver; adopt: boolean; assumeOldContextPlain?: boolean;
+  sources?: string[] | null; priceModels?: string[]; pricingOverrides?: PricingOverrides }): Promise<RebuildPlan> {
+  if (opts.adopt && opts.assumeOldContextPlain !== true) throw new OperationError('invalid_params',
+    'Adoption needs --assume-old-context-plain: no stored column records whether an old vector embedded raw or title-wrapped text, so the owner must assert it.');
+  if (!opts.adopt && opts.assumeOldContextPlain) throw new OperationError('invalid_params', '--assume-old-context-plain applies only with --adopt-old-vectors.');
   const profile = await configuredProfile(engine);
   const database = await databaseIdentity(engine);
   const inventory = await readInventory(engine, profile, { sources: opts.sources });
@@ -54,8 +62,13 @@ export async function buildRebuildPlan(engine: BrainEngine, opts: { driver: Rebu
     throw new OperationError('invalid_params', '--price-model entries must be provider:model ids.');
   }
   const estimates = models.map((m, i) => estimateFor(m, i === 0, inventory.work, opts.adopt, opts.pricingOverrides));
+  const configured = estimates[0];
+  if (configured.price_usd_per_mtok === null) throw new OperationError('no_pricing', `${profile.model} has no price; a USD cap cannot be enforced. Declare pricing.overrides.`);
+  if (!(configured.price_usd_per_mtok > 0)) throw new OperationError('price_zero', `${profile.model} prices at $0; a USD cap cannot bound it.`);
   return { format: PLAN_FORMAT, generated_at: new Date().toISOString(), provider_calls: 0, driver: opts.driver, database, profile,
-    sources: opts.sources?.length ? [...opts.sources].sort() : null, adoption: { enabled: opts.adopt },
+    sources: opts.sources?.length ? [...opts.sources].sort() : null,
+    adoption: { enabled: opts.adopt, assume_old_context_plain: opts.adopt && opts.assumeOldContextPlain === true },
+    price: { model: profile.model, usd_per_mtok: configured.price_usd_per_mtok, source: configured.price_source, chars_per_token: configured.chars_per_token },
     totals: inventory.totals, estimates, targets_sha256: digest(inventory.targets), targets: inventory.targets,
     notes: [
       'Spend figures are the engine cost policy (ceil(chars / recipe chars_per_token) per embed call x table price), not a vendor quote or invoice.',

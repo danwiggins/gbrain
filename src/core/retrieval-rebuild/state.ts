@@ -9,7 +9,7 @@
  * unsettled reservation (a crash between dispatch and settlement) counts at its
  * reserved policy estimate, i.e. it is treated as spent, never refunded.
  */
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, writeSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { sha256 } from '../persistence/digest.ts';
 import { OperationError } from '../ops/contract.ts';
@@ -56,6 +56,8 @@ export interface JournalRecord {
 }
 export interface JournalState {
   path: string; records: JournalRecord[]; lastSha: string; tornTail: boolean;
+  /** Byte length of the last complete record boundary (the torn suffix starts here). */
+  validBytes: number;
   settledUsd: number; unsettledUsd: number; unsettled: number[];
   windows: number; installedPages: number; adoptedChunks: number; embeddedChunks: number; paidUninstalled: number;
 }
@@ -68,15 +70,16 @@ function countPage(j: JournalState, record: JournalRecord) {
 
 export function loadJournal(dir: string, planSha: string): JournalState {
   const path = join(dir, 'journal.jsonl');
-  const state: JournalState = { path, records: [], lastSha: planSha, tornTail: false, settledUsd: 0, unsettledUsd: 0, unsettled: [],
+  const state: JournalState = { path, records: [], lastSha: planSha, tornTail: false, validBytes: 0, settledUsd: 0, unsettledUsd: 0, unsettled: [],
     windows: 0, installedPages: 0, adoptedChunks: 0, embeddedChunks: 0, paidUninstalled: 0 };
   if (!existsSync(path)) return state;
-  let text = readFileSync(path, 'utf8');
-  if (text && !text.endsWith('\n')) {
-    // A crash mid-append. Every reservation is fsync'd BEFORE its dispatch, so
-    // a torn final line was never followed by a provider call.
-    text = text.slice(0, text.lastIndexOf('\n') + 1); state.tornTail = true;
-  }
+  const bytes = readFileSync(path);
+  // 0x0A never occurs inside a UTF-8 multi-byte sequence: a byte boundary.
+  state.validBytes = bytes.lastIndexOf(0x0a) + 1;
+  // A crash mid-append. Every reservation is fsync'd BEFORE its dispatch, so
+  // a torn final line was never followed by a provider call.
+  state.tornTail = state.validBytes < bytes.length;
+  const text = bytes.subarray(0, state.validBytes).toString('utf8');
   const reserved = new Map<number, number>();
   for (const line of text.split('\n').filter(Boolean)) {
     let record: JournalRecord;
@@ -101,18 +104,35 @@ export function loadJournal(dir: string, planSha: string): JournalState {
 
 export const cumulativeUsd = (j: JournalState) => j.settledUsd + j.unsettledUsd;
 
+/** Reservations with no settlement: a dispatch whose outcome is unknown (crash
+ * between reservation and settlement). Their spend is counted; they are never
+ * re-sent automatically. */
+export function openReservations(j: JournalState): Array<{ seq: number; page_id: number; revision: string; estimate_usd: number; window: number }> {
+  const open = new Set(j.unsettled);
+  return j.records.filter(r => r.kind === 'reserve' && open.has(r.seq))
+    .map(r => ({ seq: r.seq, page_id: Number(r.page_id), revision: String(r.revision), estimate_usd: Number(r.estimate_usd), window: r.window }));
+}
+
+/** Truncate ONLY the torn suffix in place; the durable prefix is never rewritten.
+ * Idempotent: a crash during the truncate leaves either the torn or the repaired
+ * file, and both load to the same records. */
+export function repairTornTail(j: JournalState): void {
+  const fd = openSync(j.path, 'r+');
+  try {
+    if (fstatSync(fd).size > j.validBytes) { ftruncateSync(fd, j.validBytes); fsyncSync(fd); }
+  } finally { closeSync(fd); }
+  j.tornTail = false;
+}
+
 /** Append + fsync before returning. A torn tail is truncated away first. */
 export function appendJournal(j: JournalState, record: Omit<JournalRecord, 'seq' | 'prev' | 'at' | 'plan_sha256'> & { plan_sha256: string }): JournalRecord {
-  if (j.tornTail) {
-    const kept = readFileSync(j.path, 'utf8'); const fd = openSync(j.path, 'w', 0o600);
-    try { writeAll(fd, Buffer.from(kept.slice(0, kept.lastIndexOf('\n') + 1), 'utf8')); fsyncSync(fd); } finally { closeSync(fd); }
-    j.tornTail = false;
-  }
+  if (j.tornTail) repairTornTail(j);
   const full = { seq: j.records.length + 1, prev: j.lastSha, at: new Date().toISOString(), ...record } as JournalRecord;
   const line = JSON.stringify(full);
+  const out = Buffer.from(line + '\n', 'utf8');
   const fd = openSync(j.path, 'a', 0o600);
-  try { writeAll(fd, Buffer.from(line + '\n', 'utf8')); fsyncSync(fd); } finally { closeSync(fd); }
-  j.records.push(full); j.lastSha = sha256(line);
+  try { writeAll(fd, out); fsyncSync(fd); } finally { closeSync(fd); }
+  j.records.push(full); j.lastSha = sha256(line); j.validBytes += out.length;
   if (full.kind === 'window_start') j.windows = Math.max(j.windows, full.window);
   if (full.kind === 'reserve') { j.unsettled.push(full.seq); j.unsettledUsd += Number(full.estimate_usd); }
   if (full.kind === 'settle') {

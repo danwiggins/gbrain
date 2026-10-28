@@ -9,8 +9,10 @@
  *   dimensions vector_dims() equals the configured/column dimensions
  *   text_hash  its stored embedded_text_hash equals md5(old chunk_text) AND
  *              md5(new sanitized chunk_text)
- *   context    the page embeds plain chunk text (stored mode none/NULL); a
- *              title-wrapped input cannot be proven from a text hash
+ *   context    the page embeds plain chunk text now (stored mode none/NULL).
+ *              The mode an OLD vector was built with is not stored anywhere,
+ *              so a plan may enable adoption only with the owner's explicit
+ *              assume_old_context_plain assertion, recorded in the plan
  *
  * Equal text does not prove which revision or wrapper produced a vector; this
  * check is the strongest proof the stored columns support, nothing more.

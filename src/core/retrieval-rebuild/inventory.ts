@@ -126,9 +126,11 @@ const verifiedSql = (col: string) => `COALESCE(c.${col} IS NOT NULL AND vector_d
 export async function readReadiness(engine: BrainEngine, profile: RebuildProfile | null, opts: { sources?: string[] | null } = {}): Promise<Readiness> {
   const sources = opts.sources?.length ? opts.sources : null;
   const live = `p.deleted_at IS NULL AND NOT s.archived AND p.page_kind='markdown' AND ${sourceFilter('s', 1)}`;
+  // Every page kind: an activation job on a code/image page is still a page
+  // that is not searchable through a verified projection.
   const jobs = await engine.executeRaw<{ reason: string; n: number }>(`SELECT j.reason,count(*)::int AS n FROM page_projection_jobs j
     JOIN sources s ON s.incarnation=j.source_incarnation JOIN pages p ON p.source_id=s.id AND p.slug=j.slug
-    WHERE ${live} GROUP BY j.reason ORDER BY j.reason`, [sources]);
+    WHERE p.deleted_at IS NULL AND NOT s.archived AND ${sourceFilter('s', 1)} GROUP BY j.reason ORDER BY j.reason`, [sources]);
   const [unsealed] = await engine.executeRaw<{ n: number }>(`SELECT count(*)::int AS n FROM pages p JOIN sources s ON s.id=p.source_id
     WHERE ${live} AND p.text_projection_revision IS DISTINCT FROM p.knowledge_revision`, [sources]);
   const pending = Object.fromEntries(jobs.map(j => [j.reason, j.n]));

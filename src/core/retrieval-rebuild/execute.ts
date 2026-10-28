@@ -33,31 +33,47 @@ import { charsPerToken, configuredProfile, databaseIdentity, policyTokens, price
 export { REBUILD_STATUS_KEY };
 import { readReadiness, unverifiedChunkIndexes, type PlanTarget, type Readiness } from './inventory.ts';
 import { applyAdoption, noRefusals, readOldChunks, type AdoptionRefusals } from './adoption.ts';
-import { acquireRebuildLocks, assertRebuildPause } from './preconditions.ts';
-import { appendJournal, COMPLETION_FORMAT, cumulativeUsd, journalDigest, loadJournal, readPinned, stateDir, WINDOW_FORMAT, writeOnce, type JournalState } from './state.ts';
+import { acquireRebuildLocks, acquireStateLock, assertRebuildPause, liveWriterLocks, LOCK_TTL_MS, startLockHeartbeat, type LockHeartbeat } from './preconditions.ts';
+import { appendJournal, COMPLETION_FORMAT, cumulativeUsd, journalDigest, loadJournal, openReservations, readPinned, stateDir, WINDOW_FORMAT, writeOnce, type JournalState } from './state.ts';
 import type { RebuildDriver, RebuildPlan } from './plan.ts';
 import { PLAN_FORMAT } from './state.ts';
 
 export const UNPROVEN = ['vendor response attestation (route/dimensions are captured, not attested)',
   'retrieval quality / search behaviour after rebuild', 'production execution'] as const;
 
-export type StopReason = 'targets_exhausted' | 'budget_cap' | 'time_budget' | 'aborted' | 'provider_error' | 'lock_lost';
+export type StopReason = 'targets_exhausted' | 'budget_cap' | 'time_budget' | 'aborted' | 'provider_error' | 'lock_lost'
+  | 'autopilot_unpaused' | 'writer_active';
 export interface RunOptions {
   stateDir: string; planSha256: string; maxUsd: number; windowMaxUsd?: number; maxMinutes: number;
   batchSize?: number; driver: RebuildDriver; config: GBrainConfig | null; pricingOverrides?: PricingOverrides;
   pacer?: DbPacer; signal?: AbortSignal;
-  /** Failure-boundary injection for tests; production never supplies it. */
-  boundary?: (name: 'after_reserve' | 'after_install') => Promise<void> | void;
+  /** Re-send pages whose earlier dispatch has no settlement (recorded in the receipt). */
+  retryAmbiguous?: boolean;
+  /** Re-read the file-plane pause before each paid dispatch (CLI: loadConfig). Defaults to `config`. */
+  readConfig?: () => GBrainConfig | null;
+  /** Failure-boundary injection and clock/heartbeat seams for tests; production never supplies them. */
+  boundary?: (name: 'after_projection' | 'after_reserve' | 'after_dispatch' | 'after_install') => Promise<void> | void;
+  heartbeatMs?: number; lockTtlMs?: number; now?: () => number;
 }
-type Outcome = 'installed' | 'already_ready' | 'superseded' | 'paid_not_installed';
-interface Counts { installed: number; already_ready: number; superseded: number; paid_not_installed: number;
-  adopted_chunks: number; embedded_chunks: number; adoption_refusals: AdoptionRefusals; provider_dispatches: number }
+type Outcome = 'installed' | 'already_ready' | 'superseded' | 'paid_not_installed' | 'ambiguous_attempt';
+interface Counts { installed: number; already_ready: number; superseded: number; paid_not_installed: number; ambiguous_attempt: number;
+  ambiguous_retried: number; adopted_chunks: number; embedded_chunks: number; adoption_refusals: AdoptionRefusals; provider_dispatches: number }
 
 const refuse = (code: string, message: string): never => { throw new OperationError(code, message); };
 const finite = (n: unknown, max: number) => typeof n === 'number' && Number.isFinite(n) && n > 0 && n <= max;
 
 interface Ctx { engine: BrainEngine; plan: RebuildPlan; planSha: string; profile: RebuildProfile; journal: JournalState; window: number;
-  tracker: BudgetTracker; cap: number; cpt: number; pacer: DbPacer; opts: RunOptions; counts: Counts }
+  tracker: BudgetTracker; cap: number; cpt: number; pacer: DbPacer; opts: RunOptions; counts: Counts;
+  heartbeat: LockHeartbeat; signal: AbortSignal; sources: string[]; ambiguous: Map<number, ReturnType<typeof openReservations>> }
+
+/** Re-proven before every paid dispatch: lock freshness, pause switch, no live cycle/sync writer. */
+async function dispatchGate(ctx: Ctx): Promise<StopReason | null> {
+  if (ctx.heartbeat.lost() || Date.now() - ctx.heartbeat.lastOk() >= (ctx.opts.lockTtlMs ?? LOCK_TTL_MS)) return 'lock_lost';
+  try { assertRebuildPause(ctx.opts.readConfig ? ctx.opts.readConfig() : ctx.opts.config); } catch { return 'autopilot_unpaused'; }
+  if ((await liveWriterLocks(ctx.engine, ctx.sources)).length) return 'writer_active';
+  if (ctx.opts.signal?.aborted) return 'aborted';
+  return null;
+}
 
 async function pageRow(engine: BrainEngine, sourceId: string, slug: string) {
   const [row] = await engine.executeRaw<{ id: number; rev: string; tpr: string | null; deleted: boolean; job_reason: string | null; job_revision: string | null }>(
@@ -110,6 +126,7 @@ async function rebuildTarget(ctx: Ctx, target: PlanTarget): Promise<Outcome | St
     projected = true; ctx.counts.adopted_chunks += result.adopted;
     appendJournal(ctx.journal, { kind: 'page', plan_sha256: ctx.planSha, window: ctx.window, page_id: pageId, revision,
       outcome: 'projected', adopted_chunks: result.adopted, chunks: result.chunks });
+    await ctx.opts.boundary?.('after_projection');
   }
   const prepared: ProjectionSnapshot | null = await readProjectionSnapshot(ctx.engine, slug, sourceId);
   if (!prepared || prepared.snapshot.revision !== revision || prepared.snapshot.page.id !== pageId) return 'superseded';
@@ -129,9 +146,21 @@ async function rebuildTarget(ctx: Ctx, target: PlanTarget): Promise<Outcome | St
   const tokens = policyTokens(texts, ctx.cpt);
   const estimate = priceTokens(ctx.profile.model, tokens, ctx.opts.pricingOverrides);
   if (estimate === null) return refuse('no_pricing', 'The configured embedding model has no price; the cap cannot be enforced.');
+  // An earlier dispatch for this page has no settlement: its outcome (and
+  // vendor charge) is unknown. Never re-send it unless the operator asked.
+  const open = ctx.ambiguous.get(pageId);
+  if (open?.length && !ctx.opts.retryAmbiguous) return 'ambiguous_attempt';
   // Same admission rule as BudgetTracker.reserve(): never dispatch past the cap.
   if (ctx.tracker.totalSpent + estimate > ctx.cap) return 'budget_cap';
-  await ctx.pacer.pace(ctx.opts.signal);
+  await ctx.pacer.pace(ctx.signal);
+  const gate = await dispatchGate(ctx);
+  if (gate) return gate;
+  if (open?.length) {
+    // Retire the ambiguous reservation at its full estimate (spent, never refunded).
+    for (const r of open) appendJournal(ctx.journal, { kind: 'settle', plan_sha256: ctx.planSha, window: ctx.window, reserve_seq: r.seq,
+      actual_usd: r.estimate_usd, installed: false, error: 'ambiguous_attempt_retried' });
+    ctx.ambiguous.delete(pageId); ctx.counts.ambiguous_retried++;
+  }
   const reserve = appendJournal(ctx.journal, { kind: 'reserve', plan_sha256: ctx.planSha, window: ctx.window, page_id: pageId, revision,
     chunk_count: chunks.length, policy_tokens: tokens, estimate_usd: estimate });
   await ctx.opts.boundary?.('after_reserve');
@@ -142,16 +171,18 @@ async function rebuildTarget(ctx: Ctx, target: PlanTarget): Promise<Outcome | St
     vectors = await withBudgetTracker(ctx.tracker, async () => {
       const native = nativeMaintenanceEmbedding(prepared);
       if (native.signature !== ctx.profile.signature) refuse('embedding_configuration_changed', 'The native route differs from the plan profile.');
-      const result = await native.embed(texts, { abortSignal: ctx.opts.signal });
+      const result = await native.embed(texts, { abortSignal: ctx.signal });
       native.verify();
       return result;
     });
   } catch (error) { failure = error; }
+  await ctx.opts.boundary?.('after_dispatch');
   const actual = ctx.tracker.totalSpent - before;
   if (failure || !vectors || vectors.length !== chunks.length) {
     appendJournal(ctx.journal, { kind: 'settle', plan_sha256: ctx.planSha, window: ctx.window, reserve_seq: reserve.seq, actual_usd: actual, installed: false,
       error: failure instanceof OperationError ? failure.code : failure instanceof BudgetExhausted ? `budget_${failure.reason}` : failure ? 'provider_error' : 'incomplete_batch' });
     if (failure instanceof BudgetExhausted) return failure.reason === 'runtime' ? 'time_budget' : 'budget_cap';
+    if (ctx.heartbeat.lost()) return 'lock_lost';
     if (ctx.opts.signal?.aborted) return 'aborted';
     return 'provider_error';
   }
@@ -172,76 +203,101 @@ export interface WindowResult {
 export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): Promise<WindowResult> {
   const dir = stateDir(opts.stateDir, false);
   const plan = readPinned<RebuildPlan>(join(dir, 'plan.json'), opts.planSha256, 'plan');
-  if (plan.format !== PLAN_FORMAT) refuse('plan_invalid', 'Unsupported plan format.');
+  if (plan.format !== PLAN_FORMAT || !plan.price) refuse('plan_invalid', 'Unsupported plan format.');
   if (!finite(opts.maxUsd, 100_000)) refuse('invalid_params', '--max-usd must be a positive finite USD amount.');
   if (opts.windowMaxUsd !== undefined && !finite(opts.windowMaxUsd, 100_000)) refuse('invalid_params', '--window-max-usd must be a positive finite USD amount.');
   if (!finite(opts.maxMinutes, 24 * 60)) refuse('invalid_params', '--max-minutes must be between 0 and 1440.');
   const batchSize = opts.batchSize ?? 25;
   if (!Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > 500) refuse('invalid_params', '--batch-size must be 1-500.');
   if (existsSync(join(dir, 'completion.json'))) refuse('already_complete', 'This plan already has a completion receipt.');
-  assertRebuildPause(opts.config);
+  assertRebuildPause(opts.readConfig ? opts.readConfig() : opts.config);
   if (!sameIdentity(plan.database, await databaseIdentity(engine))) refuse('plan_stale', 'The connected database is not the planned database.');
   const profile = await configuredProfile(engine);
   if (digest(profile) !== digest(plan.profile)) refuse('plan_stale', 'The embedding model, dimensions, vector column or chunking changed after planning.');
   if (opts.driver.fingerprint !== plan.driver.fingerprint) refuse('driver_changed', 'A different executable or source produced the plan; re-plan with this one.');
   if (!isModelPriceable(profile.model, 'embed', opts.pricingOverrides)) refuse('no_pricing', 'The configured embedding model has no price; the cap cannot be enforced.');
-  const journal = loadJournal(dir, opts.planSha256);
-  const before = cumulativeUsd(journal);
-  const cap = Math.min(opts.maxUsd - before, opts.windowMaxUsd ?? Infinity);
-  if (!(cap > 0)) refuse('budget_exhausted', `Cumulative policy spend $${before.toFixed(6)} has reached the $${opts.maxUsd} cap.`);
-  const locks = await acquireRebuildLocks(engine, plan.targets.map(t => t[0]));
-  const window = journal.windows + 1;
-  const counts: Counts = { installed: 0, already_ready: 0, superseded: 0, paid_not_installed: 0, adopted_chunks: 0, embedded_chunks: 0,
-    adoption_refusals: noRefusals(), provider_dispatches: 0 };
-  const tracker = new BudgetTracker({ maxCostUsd: cap, maxRuntimeMs: opts.maxMinutes * 60_000, label: `retrieval-rebuild:${opts.planSha256.slice(0, 12)}`,
-    pricingOverrides: opts.pricingOverrides, auditPath: join(dir, 'budget-audit.jsonl') });
+  const unit = priceTokens(profile.model, 1_000_000, opts.pricingOverrides);
+  if (!(unit !== null && unit > 0)) refuse('price_zero', 'The configured embedding model prices at $0; a USD cap cannot bound it.');
+  if (unit !== plan.price.usd_per_mtok) refuse('price_changed', `The resolved price $${unit}/1M differs from the planned $${plan.price.usd_per_mtok}/1M; re-plan.`);
+  const sources = [...new Set(plan.targets.map(t => t[0]))].sort();
+  // Mutual exclusion BEFORE the journal is read: the DB source locks, then the
+  // state-directory run lock. A second run on this journal refuses here.
+  const locks = await acquireRebuildLocks(engine, sources);
+  let stateLock: ReturnType<typeof acquireStateLock> | undefined;
+  let heartbeat: LockHeartbeat | undefined;
   const pacer = opts.pacer ?? createNoopPacer();
-  const started = Date.now(), deadline = started + opts.maxMinutes * 60_000;
-  const ctx: Ctx = { engine, plan, planSha: opts.planSha256, profile, journal, window, tracker, cap, cpt: charsPerToken(profile.model), pacer, opts, counts };
-  appendJournal(journal, { kind: 'window_start', plan_sha256: opts.planSha256, window, max_usd: opts.maxUsd, window_cap_usd: cap,
-    cumulative_before_usd: before, max_minutes: opts.maxMinutes, driver_fingerprint: opts.driver.fingerprint, adoption: plan.adoption.enabled,
-    unsettled_reservations: journal.unsettled.length });
-  let stopReason: StopReason = 'targets_exhausted';
   try {
+    stateLock = acquireStateLock(dir);
+    const journal = loadJournal(dir, opts.planSha256);
+    const before = cumulativeUsd(journal);
+    const cap = Math.min(opts.maxUsd - before, opts.windowMaxUsd ?? Infinity);
+    if (!(cap > 0)) refuse('budget_exhausted', `Cumulative policy spend $${before.toFixed(6)} has reached the $${opts.maxUsd} cap.`);
+    heartbeat = startLockHeartbeat(locks, { intervalMs: opts.heartbeatMs });
+    const signal = opts.signal ? AbortSignal.any([opts.signal, heartbeat.signal]) : heartbeat.signal;
+    const window = journal.windows + 1;
+    const counts: Counts = { installed: 0, already_ready: 0, superseded: 0, paid_not_installed: 0, ambiguous_attempt: 0, ambiguous_retried: 0,
+      adopted_chunks: 0, embedded_chunks: 0, adoption_refusals: noRefusals(), provider_dispatches: 0 };
+    const tracker = new BudgetTracker({ maxCostUsd: cap, maxRuntimeMs: opts.maxMinutes * 60_000, label: `retrieval-rebuild:${opts.planSha256.slice(0, 12)}`,
+      pricingOverrides: opts.pricingOverrides, auditPath: join(dir, 'budget-audit.jsonl') });
+    const now = opts.now ?? Date.now;
+    const started = now(), deadline = started + opts.maxMinutes * 60_000;
+    const ambiguous = new Map<number, ReturnType<typeof openReservations>>();
+    for (const r of openReservations(journal)) ambiguous.set(r.page_id, [...(ambiguous.get(r.page_id) ?? []), r]);
+    const ctx: Ctx = { engine, plan, planSha: opts.planSha256, profile, journal, window, tracker, cap, cpt: charsPerToken(profile.model), pacer, opts, counts,
+      heartbeat, signal, sources, ambiguous };
+    appendJournal(journal, { kind: 'window_start', plan_sha256: opts.planSha256, window, max_usd: opts.maxUsd, window_cap_usd: cap,
+      cumulative_before_usd: before, max_minutes: opts.maxMinutes, driver_fingerprint: opts.driver.fingerprint, adoption: plan.adoption.enabled,
+      unsettled_reservations: journal.unsettled.length, retry_ambiguous: opts.retryAmbiguous === true });
+    // Recorded BEFORE any page is sealed, so doctor fails on missing vectors
+    // even if this first window dies before writing its receipt.
+    const status = (extra: Record<string, unknown>) => engine.setConfig(REBUILD_STATUS_KEY, JSON.stringify({ plan_sha256: opts.planSha256, window,
+      adoption_enabled: plan.adoption.enabled, adopted_chunks: journal.adoptedChunks, reembedded_chunks: journal.embeddedChunks,
+      cumulative_policy_usd: cumulativeUsd(journal), updated_at: new Date().toISOString(), ...extra }));
+    await status({ running: true, complete: false, stop_reason: null, completion_sha256: null });
+    let stopReason: StopReason = 'targets_exhausted';
     for (let i = 0; i < plan.targets.length; i++) {
       if (opts.signal?.aborted) { stopReason = 'aborted'; break; }
-      if (Date.now() >= deadline) { stopReason = 'time_budget'; break; }
-      if (i > 0 && i % batchSize === 0 && !await locks.refresh()) { stopReason = 'lock_lost'; break; }
+      if (heartbeat.lost()) { stopReason = 'lock_lost'; break; }
+      if (now() >= deadline) { stopReason = 'time_budget'; break; }
+      if (i > 0 && i % batchSize === 0) { const gate = await dispatchGate(ctx); if (gate) { stopReason = gate; break; } }
       const outcome = await rebuildTarget(ctx, plan.targets[i]);
-      if (outcome === 'installed' || outcome === 'already_ready' || outcome === 'superseded' || outcome === 'paid_not_installed') counts[outcome]++;
+      if (outcome === 'installed' || outcome === 'already_ready' || outcome === 'superseded' || outcome === 'paid_not_installed'
+        || outcome === 'ambiguous_attempt') counts[outcome]++;
       else { stopReason = outcome; break; }
     }
+    const readiness = await readReadiness(engine, profile, { sources });
+    const after = cumulativeUsd(journal);
+    const ambiguousOpen = openReservations(journal);
+    appendJournal(journal, { kind: 'window_end', plan_sha256: opts.planSha256, window, stop_reason: stopReason, counts,
+      window_spent_usd: tracker.totalSpent, cumulative_after_usd: after });
+    const complete = stopReason === 'targets_exhausted' && counts.paid_not_installed === 0 && counts.ambiguous_attempt === 0;
+    const receipt = { format: WINDOW_FORMAT, plan_sha256: opts.planSha256, window, generated_at: new Date().toISOString(),
+      driver: opts.driver, database: plan.database, profile, price: plan.price, adoption: plan.adoption, retry_ambiguous: opts.retryAmbiguous === true,
+      started_at: new Date(started).toISOString(), stop_reason: stopReason, targets: plan.targets.length, counts,
+      spend: { cap_usd: opts.maxUsd, window_cap_usd: cap, window_policy_usd: tracker.totalSpent, cumulative_policy_usd: after,
+        settled_policy_usd: journal.settledUsd, unsettled_reserved_usd: journal.unsettledUsd, unsettled_reservations: journal.unsettled.length },
+      ambiguous_attempts: ambiguousOpen, readiness, journal: journalDigest(journal), production_gates_passed: [], unproven: [...UNPROVEN] };
+    mkdirSync(join(dir, 'windows'), { recursive: true, mode: 0o700 });
+    const receiptPath = join(dir, 'windows', `${String(window).padStart(4, '0')}.json`);
+    const receiptSha256 = writeOnce(receiptPath, receipt);
+    let completion: WindowResult['completion'] = null;
+    if (complete) {
+      const path = join(dir, 'completion.json');
+      completion = { path, sha256: writeOnce(path, { format: COMPLETION_FORMAT, plan_sha256: opts.planSha256, generated_at: new Date().toISOString(),
+        driver: opts.driver, database: plan.database, profile, price: plan.price, adoption: plan.adoption, targets: plan.targets.length, windows: window,
+        totals: { pages_installed: journal.installedPages, adopted_chunks: journal.adoptedChunks, reembedded_chunks: journal.embeddedChunks,
+          paid_not_installed: journal.paidUninstalled },
+        spend: { cap_usd: opts.maxUsd, cumulative_policy_usd: after, settled_policy_usd: journal.settledUsd, unsettled_reserved_usd: journal.unsettledUsd },
+        last_window_receipt: { path: receiptPath, sha256: receiptSha256 }, retrieval_ready: readiness.ready, readiness,
+        journal: journalDigest(journal), production_gates_passed: [], unproven: [...UNPROVEN] }) };
+    }
+    await status({ running: false, stop_reason: stopReason, complete: completion !== null, completion_sha256: completion?.sha256 ?? null,
+      ambiguous_attempts: ambiguousOpen.length });
+    return { receipt, receiptPath, receiptSha256, completion, readiness, stopReason };
   } finally {
-    await locks.release();
+    heartbeat?.stop();
     if (!opts.pacer) pacer.dispose();
+    stateLock?.release();
+    await locks.release();
   }
-  const readiness = await readReadiness(engine, profile, { sources: [...new Set(plan.targets.map(t => t[0]))] });
-  const after = cumulativeUsd(journal);
-  appendJournal(journal, { kind: 'window_end', plan_sha256: opts.planSha256, window, stop_reason: stopReason, counts,
-    window_spent_usd: tracker.totalSpent, cumulative_after_usd: after });
-  const complete = stopReason === 'targets_exhausted' && counts.paid_not_installed === 0;
-  const receipt = { format: WINDOW_FORMAT, plan_sha256: opts.planSha256, window, generated_at: new Date().toISOString(),
-    driver: opts.driver, database: plan.database, profile, adoption: plan.adoption,
-    started_at: new Date(started).toISOString(), stop_reason: stopReason, targets: plan.targets.length, counts,
-    spend: { cap_usd: opts.maxUsd, window_cap_usd: cap, window_policy_usd: tracker.totalSpent, cumulative_policy_usd: after,
-      settled_policy_usd: journal.settledUsd, unsettled_reserved_usd: journal.unsettledUsd, unsettled_reservations: journal.unsettled.length },
-    readiness, journal: journalDigest(journal), production_gates_passed: [], unproven: [...UNPROVEN] };
-  mkdirSync(join(dir, 'windows'), { recursive: true, mode: 0o700 });
-  const receiptPath = join(dir, 'windows', `${String(window).padStart(4, '0')}.json`);
-  const receiptSha256 = writeOnce(receiptPath, receipt);
-  let completion: WindowResult['completion'] = null;
-  if (complete) {
-    const path = join(dir, 'completion.json');
-    completion = { path, sha256: writeOnce(path, { format: COMPLETION_FORMAT, plan_sha256: opts.planSha256, generated_at: new Date().toISOString(),
-      driver: opts.driver, database: plan.database, profile, adoption: plan.adoption, targets: plan.targets.length, windows: window,
-      totals: { pages_installed: journal.installedPages, adopted_chunks: journal.adoptedChunks, reembedded_chunks: journal.embeddedChunks,
-        paid_not_installed: journal.paidUninstalled },
-      spend: { cap_usd: opts.maxUsd, cumulative_policy_usd: after, settled_policy_usd: journal.settledUsd, unsettled_reserved_usd: journal.unsettledUsd },
-      last_window_receipt: { path: receiptPath, sha256: receiptSha256 }, retrieval_ready: readiness.ready, readiness,
-      journal: journalDigest(journal), production_gates_passed: [], unproven: [...UNPROVEN] }) };
-  }
-  await engine.setConfig(REBUILD_STATUS_KEY, JSON.stringify({ plan_sha256: opts.planSha256, window, stop_reason: stopReason,
-    adoption_enabled: plan.adoption.enabled, adopted_chunks: journal.adoptedChunks, reembedded_chunks: journal.embeddedChunks,
-    cumulative_policy_usd: after, complete: completion !== null, completion_sha256: completion?.sha256 ?? null, updated_at: new Date().toISOString() }));
-  return { receipt, receiptPath, receiptSha256, completion, readiness, stopReason };
 }

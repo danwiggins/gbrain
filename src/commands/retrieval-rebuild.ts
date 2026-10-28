@@ -17,14 +17,14 @@ import { buildRebuildPlan, writePlan, type RebuildDriver } from '../core/retriev
 import { runRebuildWindow } from '../core/retrieval-rebuild/execute.ts';
 import { readReadiness } from '../core/retrieval-rebuild/inventory.ts';
 import { configuredProfile } from '../core/retrieval-rebuild/profile.ts';
-import { cumulativeUsd, loadJournal, stateDir } from '../core/retrieval-rebuild/state.ts';
+import { cumulativeUsd, loadJournal, openReservations, stateDir } from '../core/retrieval-rebuild/state.ts';
 
 export const RETRIEVAL_REBUILD_HELP = `Usage:
-  gbrain retrieval-rebuild plan   --state-dir <abs-dir> [--adopt-old-vectors] [--price-model <provider:model,...>]
+  gbrain retrieval-rebuild plan   --state-dir <abs-dir> [--adopt-old-vectors --assume-old-context-plain] [--price-model <provider:model,...>]
                                   [--sources <id,...>] [--driver-manifest <abs> [--source-archive <abs>]] [--allow-dirty]
   gbrain retrieval-rebuild run    --state-dir <abs-dir> --plan-sha256 <hex> --max-usd <usd> --max-minutes <n>
                                   [--window-max-usd <usd>] [--batch-size <n>] [--pace <off|gentle|balanced|aggressive>]
-                                  [--driver-manifest <abs> [--source-archive <abs>]] [--allow-dirty]
+                                  [--retry-ambiguous] [--driver-manifest <abs> [--source-archive <abs>]] [--allow-dirty]
   gbrain retrieval-rebuild status --state-dir <abs-dir>
 
 plan    Offline: counts the activation-held backlog, prices it with the configured cost
@@ -35,14 +35,16 @@ run     One execution window under a hard cumulative USD cap (--max-usd, per pla
         the database and never paid for again. Writes windows/NNNN.json and, when every
         target is accounted for, completion.json.
 status  Read-only readiness proof plus journal spend.
-Adoption of pre-migration vectors is OFF unless the plan was written with --adopt-old-vectors.`;
+Adoption of pre-migration vectors is OFF unless the plan was written with --adopt-old-vectors, which
+also requires --assume-old-context-plain (the owner's assertion; no stored column records it).
+A page whose earlier dispatch has no settlement is never re-sent unless --retry-ambiguous is given.`;
 
 const VALUE_FLAGS = new Set(['--state-dir', '--plan-sha256', '--max-usd', '--window-max-usd', '--max-minutes', '--batch-size',
   '--pace', '--price-model', '--sources', '--driver-manifest', '--source-archive']);
-const BOOL_FLAGS = new Set(['--adopt-old-vectors', '--allow-dirty', '--json']);
+const BOOL_FLAGS = new Set(['--adopt-old-vectors', '--assume-old-context-plain', '--retry-ambiguous', '--allow-dirty', '--json']);
 const ALLOWED: Record<string, string[]> = {
-  plan: ['--state-dir', '--adopt-old-vectors', '--price-model', '--sources', '--driver-manifest', '--source-archive', '--allow-dirty', '--json'],
-  run: ['--state-dir', '--plan-sha256', '--max-usd', '--window-max-usd', '--max-minutes', '--batch-size', '--pace',
+  plan: ['--state-dir', '--adopt-old-vectors', '--assume-old-context-plain', '--price-model', '--sources', '--driver-manifest', '--source-archive', '--allow-dirty', '--json'],
+  run: ['--state-dir', '--plan-sha256', '--max-usd', '--window-max-usd', '--max-minutes', '--batch-size', '--pace', '--retry-ambiguous',
     '--driver-manifest', '--source-archive', '--allow-dirty', '--json'],
   status: ['--state-dir', '--json'],
 };
@@ -96,6 +98,7 @@ export async function runRetrievalRebuildCli(engine: BrainEngine, args: string[]
     if (sub === 'plan') {
       const dir = stateDir(values['--state-dir'], true);
       const plan = await buildRebuildPlan(engine, { driver: rebuildDriver(values, flags.has('--allow-dirty')), adopt: flags.has('--adopt-old-vectors'),
+        assumeOldContextPlain: flags.has('--assume-old-context-plain'),
         sources: list(values['--sources']), priceModels: list(values['--price-model']), pricingOverrides: await loadPricingOverrides(engine) });
       const written = writePlan(dir, plan);
       const { targets: _targets, ...summary } = plan;
@@ -112,7 +115,7 @@ export async function runRetrievalRebuildCli(engine: BrainEngine, args: string[]
       const readiness = await readReadiness(engine, profile, { sources: plan ? [...new Set<string>(plan.targets.map((t: [string]) => t[0]))] : null });
       await writeStdoutFinal(JSON.stringify({ status: 'status', plan_sha256: planSha, targets: plan?.targets.length ?? null,
         adoption: plan?.adoption ?? null, windows: journal?.windows ?? 0, cumulative_policy_usd: journal ? cumulativeUsd(journal) : 0,
-        unsettled_reservations: journal?.unsettled.length ?? 0, pages_installed: journal?.installedPages ?? 0,
+        unsettled_reservations: journal?.unsettled.length ?? 0, ambiguous_attempts: journal ? openReservations(journal) : [], pages_installed: journal?.installedPages ?? 0,
         adopted_chunks: journal?.adoptedChunks ?? 0, reembedded_chunks: journal?.embeddedChunks ?? 0,
         completion: existsSync(join(dir, 'completion.json')), readiness }, null, 2) + '\n');
       return;
@@ -123,11 +126,12 @@ export async function runRetrievalRebuildCli(engine: BrainEngine, args: string[]
       const result = await runRebuildWindow(engine, { stateDir: values['--state-dir'], planSha256: values['--plan-sha256'],
         maxUsd: num(values['--max-usd'], '--max-usd', true)!, windowMaxUsd: num(values['--window-max-usd'], '--window-max-usd', false),
         maxMinutes: num(values['--max-minutes'], '--max-minutes', true)!, batchSize: num(values['--batch-size'], '--batch-size', false),
-        driver: rebuildDriver(values, flags.has('--allow-dirty')), config: loadConfig(), pricingOverrides: await loadPricingOverrides(engine),
+        driver: rebuildDriver(values, flags.has('--allow-dirty')), config: loadConfig(), readConfig: loadConfig,
+        retryAmbiguous: flags.has('--retry-ambiguous'), pricingOverrides: await loadPricingOverrides(engine),
         pacer, signal: abort.signal });
       await writeStdoutFinal(JSON.stringify({ status: result.completion ? 'complete' : 'window_ended', stop_reason: result.stopReason,
         receipt_path: result.receiptPath, receipt_sha256: result.receiptSha256, completion: result.completion, receipt: result.receipt }, null, 2) + '\n');
-      if (result.stopReason === 'provider_error' || result.stopReason === 'lock_lost') setCliExitVerdict(1);
+      if (['provider_error', 'lock_lost', 'writer_active', 'autopilot_unpaused'].includes(result.stopReason)) setCliExitVerdict(1);
     } finally { pacer.dispose(); }
   } catch (error) {
     const code = error instanceof OperationError ? error.code : 'error';
