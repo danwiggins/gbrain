@@ -162,6 +162,7 @@ export const OPS_CHECK_NAMES: ReadonlySet<string> = new Set([
   'alternative_providers',
   'autopilot_fanout_concurrency',
   'autopilot_lock_scope',
+  'autopilot_pause',
   'bootstrap_hook_schema_pairing',
   'bootstrap_harness_health',
   'bootstrap_hooks_heartbeat',

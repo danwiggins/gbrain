@@ -853,6 +853,7 @@ export async function buildChecks(
   // ok row; the states it exists to catch are enabled-without-disclosure and
   // enabled-but-never-actually-relaying.
   checks.push(await buildMemorableRelayCheck());
+  checks.push(await (await import('./doctor/checks/autopilot-pause.ts')).computeAutopilotPauseCheck(engine)); // B3 pause switch: always reported
 
   // 2e-bis. Ambient-writeback health (WP6): resolved mode/TTL/visibility +
   // brain audience, installed instruction blocks (receipt vs live probe vs

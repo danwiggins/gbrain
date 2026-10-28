@@ -7,6 +7,8 @@
 import type { BrainEngine } from '../../../core/engine.ts';
 import { resolveEnvNumber } from '../../../core/env-number.ts';
 import type { Check } from '../../doctor.ts';
+import { loadConfig } from '../../../core/config.ts';
+import { autopilotParkedNames, resolveAutopilotPause } from '../../../core/autopilot-service/autopilot-pause.ts';
 
 /** Local alias; the shared warn-once memo lives in core so it can't fork per module. */
 const _resolveEnvNumber = resolveEnvNumber;
@@ -310,12 +312,15 @@ export async function computeQueueHealthCheck(
  */
 export async function computeWedgedQueueCheck(
   engine: BrainEngine,
-  opts: { readWorkers?: () => Array<{ queue: string }> } = {},
+  opts: { readWorkers?: () => Array<{ queue: string }>; parkedNames?: readonly string[] } = {},
 ): Promise<Check> {
   if (engine.kind !== 'postgres') {
     return { name: 'wedged_queue', status: 'ok', message: 'PGLite — no queue to check' };
   }
   const thresholdMin = _resolveEnvNumber('GBRAIN_WEDGED_QUEUE_WARN_MINUTES', 15);
+  // Jobs parked by the typed autopilot pause are deliberately unclaimed; the
+  // autopilot_pause check reports them, so they are not wedge evidence here.
+  const parkedNames = opts.parkedNames ?? autopilotParkedNames(resolveAutopilotPause(loadConfig()));
   try {
     const rows = await engine.executeRaw<{
       queue: string;
@@ -329,8 +334,9 @@ export async function computeWedgedQueueCheck(
          EXTRACT(EPOCH FROM (now() - max(updated_at) FILTER (WHERE status = 'completed'))) / 60
            AS mins_since_completion
        FROM minion_jobs
-       WHERE queue NOT LIKE 'dream-inline-%'
+       WHERE queue NOT LIKE 'dream-inline-%' AND NOT (name = ANY($1::text[]))
        GROUP BY queue`,
+      [parkedNames],
     );
     const wedged: { queue: string; label: string }[] = [];
     for (const r of rows) {
