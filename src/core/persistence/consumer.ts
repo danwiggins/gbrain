@@ -28,7 +28,10 @@ export class PersistenceConsumer {
   private abort = new AbortController();
   readonly hostId: string;
   constructor(readonly engine: BrainEngine, readonly config: GBrainConfig, readonly prepare: PrepareMutation,
-    private opts: { hostId?: string; concurrency?: number; pollMs?: number; onError?: (error: unknown) => void } = {}) {
+    private opts: { hostId?: string; concurrency?: number; pollMs?: number; onError?: (error: unknown) => void;
+      /** Fenced recovery: claim/publish only. No root registration, topology,
+       * effects, receipt compaction or projection workers. */
+      publicationOnly?: boolean } = {}) {
     this.hostId = opts.hostId ?? localHostId();
   }
   start(): void { this.stopping = false; this.abort = new AbortController(); this.schedule(0); }
@@ -44,20 +47,7 @@ export class PersistenceConsumer {
   }
   private async doTick(): Promise<void> {
     if (this.stopping) return;
-    await refreshManagedFilesystemRoots(this.engine, this.engine.kind === 'pglite' ? this.config.database_path : undefined);
-    if (!this.topologyWorker) this.topologyWorker = import('./topology-recovery.ts')
-      .then(({ recoverSourceTopologies }) => recoverSourceTopologies(this.engine, { hostId: this.hostId, limit: 2 }))
-      .catch(error => this.report(error)).finally(() => { this.topologyWorker = undefined; });
-    if (!this.effectsWorker) this.effectsWorker = runPersistenceEffects(this.engine, this.config,
-      { hostId: this.hostId, limit: 2, signal: this.abort.signal }).catch(error => this.report(error))
-      .finally(() => { this.effectsWorker = undefined; });
-    if (!this.maintenanceWorker && Date.now() >= this.nextMaintenance) {
-      this.nextMaintenance = Date.now() + 60_000;
-      this.maintenanceWorker = compactWriteReceipts(this.engine).catch(error => this.report(error))
-        .finally(() => { this.maintenanceWorker = undefined; });
-    }
-    if (!this.projectionWorker) this.projectionWorker = rebuildPendingPageProjections(this.engine, 2)
-      .catch(error => this.report(error)).finally(() => { this.projectionWorker = undefined; });
+    if (!this.opts.publicationOnly) await this.runSideWorkers();
     // Recover only our owner roots. Kernel exclusion, not elapsed heartbeat,
     // proves that a previous process can no longer be publishing this root.
     const now = Date.now();
@@ -106,6 +96,22 @@ export class PersistenceConsumer {
       });
       this.active.add(task);
     }
+  }
+  private async runSideWorkers(): Promise<void> {
+    await refreshManagedFilesystemRoots(this.engine, this.engine.kind === 'pglite' ? this.config.database_path : undefined);
+    if (!this.topologyWorker) this.topologyWorker = import('./topology-recovery.ts')
+      .then(({ recoverSourceTopologies }) => recoverSourceTopologies(this.engine, { hostId: this.hostId, limit: 2 }))
+      .catch(error => this.report(error)).finally(() => { this.topologyWorker = undefined; });
+    if (!this.effectsWorker) this.effectsWorker = runPersistenceEffects(this.engine, this.config,
+      { hostId: this.hostId, limit: 2, signal: this.abort.signal }).catch(error => this.report(error))
+      .finally(() => { this.effectsWorker = undefined; });
+    if (!this.maintenanceWorker && Date.now() >= this.nextMaintenance) {
+      this.nextMaintenance = Date.now() + 60_000;
+      this.maintenanceWorker = compactWriteReceipts(this.engine).catch(error => this.report(error))
+        .finally(() => { this.maintenanceWorker = undefined; });
+    }
+    if (!this.projectionWorker) this.projectionWorker = rebuildPendingPageProjections(this.engine, 2)
+      .catch(error => this.report(error)).finally(() => { this.projectionWorker = undefined; });
   }
   foregroundCompletions(worktreeId: string): number { return this.foregroundCounts.get(worktreeId) ?? 0; }
   status(): { accepting: boolean; active_preparations: number; active_worktrees: number; last_error?: { code: string; at: string } } {
