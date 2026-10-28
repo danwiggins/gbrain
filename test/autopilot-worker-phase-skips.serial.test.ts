@@ -240,10 +240,7 @@ test('the checkout inputs are the legacy handler\'s own: null/empty source_id an
   expect(legacyCycleBrainDir({ sourceBound: false, inputRepoPath: '', configRepoPath: null }, null)).toBe('');
   expect(legacyCycleBrainDir({ sourceBound: true, inputRepoPath: '/in', configRepoPath: null }, '')).toBeNull();
   expect(legacyCycleBrainDir({ sourceBound: true, inputRepoPath: null, configRepoPath: '/c' }, '/src')).toBe('/src');
-  // jobs.ts routes the autopilot-cycle handler through the same two helpers.
-  const jobsSrc = await Bun.file(join(import.meta.dir, '../src/commands/jobs.ts')).text();
-  expect(jobsSrc).toContain('const checkoutInputs = await legacyCycleCheckoutInputs(job.data, engine);');
-  expect(jobsSrc).toContain('const effectiveBrainDir: string | null = legacyCycleBrainDir(checkoutInputs, sourceLocalPath);');
+  // jobs.ts's autopilot-cycle handler calls these same two helpers (behaviour: test/jobs-autopilot-cycle-braindir.serial.test.ts).
 });
 
 test('refusal predicate: every gate refuses a flipped or malformed measurement (no skip without its condition)', () => {
