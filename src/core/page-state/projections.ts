@@ -161,6 +161,17 @@ export async function queuePageProjection(engine: Pick<BrainEngine, 'executeRaw'
     ON CONFLICT(source_incarnation,slug) DO UPDATE SET revision=EXCLUDED.revision,reason=EXCLUDED.reason,updated_at=now()`, [sourceId, slug, reason]);
 }
 
+/** The native markdown rebuild's chunk set: sanitized compiled_truth then timeline. */
+export function projectionChunkInputs(page: { compiled_truth: string; timeline: string }, maxTokens: number): ChunkInput[] {
+  const chunks: ChunkInput[] = [];
+  for (const field of ['compiled_truth', 'timeline'] as const) {
+    for (const chunk of chunkText(sanitizeRemoteBody(page[field]), { maxTokens })) {
+      chunks.push({ chunk_index: chunks.length, chunk_text: chunk.text, chunk_source: field });
+    }
+  }
+  return chunks;
+}
+
 /** Bounded and keyless. Code/image pages retain queued work for their source importer. */
 export async function rebuildPendingPageProjections(engine: BrainEngine, limit = 20): Promise<{ rebuilt: number; superseded: number }> {
   const jobs = await engine.executeRaw<{ source_id: string; source_incarnation: string; slug: string; revision: string; page_kind: string }>(`SELECT s.id AS source_id,j.source_incarnation,j.slug,j.revision,p.page_kind
@@ -179,12 +190,7 @@ export async function rebuildPendingPageProjections(engine: BrainEngine, limit =
       return readProjectionSnapshot(tx, job.slug, job.source_id, { allowUnsealed: true });
     });
     if (!prepared) { superseded++; continue; }
-    const chunks: ChunkInput[] = [];
-    for (const field of ['compiled_truth', 'timeline'] as const) {
-      for (const chunk of chunkText(sanitizeRemoteBody(prepared.snapshot.page[field]), { maxTokens: prepared.maxChunkTokens })) {
-        chunks.push({ chunk_index: chunks.length, chunk_text: chunk.text, chunk_source: field });
-      }
-    }
+    const chunks = projectionChunkInputs(prepared.snapshot.page, prepared.maxChunkTokens);
     try {
       await installPageProjection(engine, prepared, chunks, { seal: true });
       rebuilt++;

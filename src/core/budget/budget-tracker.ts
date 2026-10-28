@@ -389,6 +389,12 @@ export function costForUsage(
   return (inputTokens / 1_000_000) * p.input + (outputTokens / 1_000_000) * p.output;
 }
 
+/** The exact USD the tracker records for this usage (operator overrides, then
+ * the shipped tables); null when the model is unpriced. Planning only. */
+export function estimateUsageCostUsd(modelId: string, inputTokens: number, kind: BudgetKind, overrides?: PricingOverrides): number | null {
+  return costForUsage(modelId, inputTokens, 0, kind, overrides);
+}
+
 export class BudgetTracker {
   private cumulativeUsd = 0;
   /**

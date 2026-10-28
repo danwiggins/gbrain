@@ -105,7 +105,7 @@ function withDefaultTimeout(caller: AbortSignal | undefined, timeoutMs: number):
   return caller ? AbortSignal.any([caller, timeout]) : timeout;
 }
 
-const MAX_CHARS = 8000;
+export const MAX_CHARS = 8000;
 // v0.46.3 SPLIT-DEFAULT: DEFAULT_EMBEDDING_MODEL / DEFAULT_EMBEDDING_DIMENSIONS
 // are now the LEGACY CONFIGLESS RUNTIME FALLBACK only (brains with no
 // `embedding_model` in file config, whose stored vectors live in ZE's 1280d
@@ -211,7 +211,7 @@ const SHRINK_FLOOR = 0.05;
 /** Successful batches needed before the factor heals back toward recipe default. */
 const SHRINK_HEAL_AFTER = 10;
 /** Default chars-per-token when a recipe omits it. Matches OpenAI tiktoken on English. */
-const DEFAULT_CHARS_PER_TOKEN = 4;
+export const DEFAULT_CHARS_PER_TOKEN = 4;
 /** Default safety factor when a recipe omits it. */
 const DEFAULT_SAFETY_FACTOR = 0.8;
 
