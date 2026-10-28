@@ -315,32 +315,52 @@ checkout never suppresses them.
   phases through the default source's implicit plan (the legacy single-source
   dispatch); a brain with checkout-backed sources dispatches them through
   `autopilot-global-maintenance`, which has no adapter path (below).
-- `resolve_symbol_edges`: the native derivation and writer
-  (`planChunkBatch` + `applyChunkBatchPlan`, shared with the legacy resolver).
-  Chunks of the source whose watermark is NULL or older than
+- `resolve_symbol_edges`: the native derivation (`planChunkBatch`, shared
+  with the legacy resolver) and its writer in exclusive mode
+  (`applyChunkBatchPlan(..., { exclusive: true })`): every edge of a walked
+  chunk ends with exactly its current outcome's keys, and an unmatched edge has
+  its stale resolution keys removed (other metadata is kept). The legacy
+  resolver still merges with `||` (see follow-ups; OWNER DECISION whether to
+  switch it). Chunks of the source whose watermark is NULL or older than
   `EDGE_EXTRACTOR_VERSION_TS`, with id at or below the high-water chunk id
   measured at walk start, keyset by id, `BATCH_SIZE` (200) per transaction and
   at most `SYMBOL_CHUNK_LIMIT` (2,000, the legacy per-invocation bound) per
   claim. Each batch locks its chunks `FOR UPDATE`. The watermark is the
-  cross-claim resume point; a walk that leaves stale chunks is `backlog`. The
-  verifier requires a `complete` walk under the current extractor version, no
-  stale chunk of the source at or below the high-water, and every walked chunk
-  that still exists carrying exactly what the derivation computes now.
+  cross-claim resume point; a walk that leaves stale chunks is `backlog`.
+  The proof is NOT a whole-source re-derivation: it requires a `complete` walk
+  under the current extractor version, no stale chunk of the source at or below
+  the high-water (chunks walked by earlier jobs are covered only by their
+  watermark), and every edge of the chunks THIS job walked, unmatched edges
+  included, carrying exactly the outcome the derivation computes now
+  (conflicting or leftover resolution keys are not proof).
 - `recompute_emotional_weight`: `computeEmotionalWeight` with the phase's own
-  settings parser (`readEmotionalWeightSettings` / `parseEmotionalWeightSettings`,
-  shared with the legacy phase) over the source's live pages, keyset by slug,
-  250 pages per transaction, at most `EMOTION_PAGE_LIMIT` (2,000) per claim,
-  written by `setEmotionalWeightBatch` (composite key, unchanged rows skipped).
-  A walk that stops early is `backlog`; the next job resumes after its cursor.
-  The verifier re-weighs EVERY live page of the source in the completion
-  transaction (so windows written by earlier jobs are covered) and requires the
-  recorded settings to still be the settings; sources above
-  `EMOTION_VERIFY_LIMIT` (20,000 live pages) never verify.
+  settings parser over every page of the source (soft-deleted pages included,
+  DISTINCT tags, active takes only: the legacy `batchLoadEmotionalInputs` shape,
+  pinned by a parity test), keyset by slug, 250 pages per transaction, at most
+  `EMOTION_PAGE_LIMIT` (2,000) per claim, written by `setEmotionalWeightBatch`
+  (composite key, unchanged rows skipped). Both settings are read in ONE
+  statement (`readEmotionalWeightSettingsSnapshot`), so the recorded pair and
+  the pair the verifier compares each existed at one instant; two `getConfig`
+  calls could straddle a concurrent commit. A walk that stops early is
+  `backlog`; the next job resumes after its cursor. The verifier re-weighs
+  EVERY page of the source in the completion transaction (so windows written by
+  earlier jobs are covered), with a 5 s per-statement timeout when none is set.
+- OWNER DECISION (verification cap): a source above `EMOTION_VERIFY_LIMIT`
+  (20,000 pages) never proves recompute_emotional_weight, so its protected
+  cycles never stamp source-cycle freshness; the weights are still written
+  every cycle. Raising the cap lengthens the completion transaction; a chained
+  per-window proof is the alternative and is not built.
 - `orphans`: the legacy `findOrphans`, scoped to the bound source and to the
   remote principal's read projection (`resolveExcludePrivatePages(_, true)`),
-  measured inside the fenced transaction and recorded as counts plus a digest
-  of the orphan slugs (no slug or title in the artifact). No other write. The
-  verifier re-measures and requires the identical record.
+  measured inside the fenced transaction and recorded as counts only
+  (orphans, linkable, pages). No slug, title, slug digest or policy-exclusion
+  count is stored, so the artifact is no oracle for guessing slugs; the proof
+  is count-level. No other write. The verifier re-measures and requires the
+  identical record.
+- Every writer transaction re-checks the bound source (claimed incarnation,
+  not archived) and holds its row FOR SHARE; the permit/lock fence does not
+  read the `sources` table. An archived or re-incarnated source refuses every
+  later batch with `permission_denied`.
 - Every batch transaction runs the pump's `PhaseFence`; a takeover between
   batches refuses every later batch and records nothing (the job parks
   `cycle_lock_lost`). Pause: `recompute_emotional_weight` is in the source
@@ -361,6 +381,8 @@ checkout never suppresses them.
   the chunk's edges with empty metadata, so a re-synced chunk's edges are never
   re-resolved by either path. The D3 verifier reports that state as "not
   proven" only for chunks its own walk covered.
-- Existing native quirk: the resolver merges metadata with `||`, so an edge
-  whose resolution changed keeps both `resolved_chunk_id` and `ambiguous`;
-  `readEdgeResolution` then prefers `resolved_chunk_id`.
+- Existing native quirk (legacy resolver only): it merges metadata with `||`
+  and never touches unmatched edges, so an edge whose resolution changed keeps
+  both `resolved_chunk_id` and `ambiguous`, or a resolution to a deleted
+  target; `readEdgeResolution` then prefers `resolved_chunk_id`. The protected
+  writer is exclusive; switching the legacy writer is an owner decision.

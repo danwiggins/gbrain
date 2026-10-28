@@ -8,8 +8,10 @@
  * unless the brain's remote-private-pages setting exposes them). It runs inside
  * the transaction that runs the pump's PhaseFence (live permit + cycle-lock
  * acquisition + claimed job row FOR SHARE) and is recorded insert-once as this
- * generation's outcome: counts plus a digest of the orphan slugs (no slug or
- * title is copied into the artifact). Nothing else is written.
+ * generation's outcome: counts only (orphans, linkable, pages in the
+ * projection). No slug, title, slug-derived digest or policy-exclusion count is
+ * copied into the artifact, so it is no oracle for guessing page slugs. Nothing
+ * else is written. The proof is therefore count-level.
  *
  * The verifier accepts only a recorded diagnostic that is still TRUE: it
  * re-runs the same measurement in the completion transaction and requires the
@@ -17,7 +19,7 @@
  */
 import type { BrainEngine } from '../engine.ts';
 import { OperationError } from '../ops/contract.ts';
-import { sha256, stableJson } from '../persistence/digest.ts';
+import { stableJson } from '../persistence/digest.ts';
 import { resolveExcludePrivatePages } from '../search/private-visibility.ts';
 import { prepareWorkerExecutionPhase, readWorkerExecutionBinding,
   type WorkerExecutionBinding, type WorkerExecutionPermit } from './worker-extraction-permit.ts';
@@ -27,15 +29,14 @@ import type { PhaseRunResult } from './worker-phase-facts.ts';
 
 export interface OrphansMeasurement {
   sourceId: string; excludePrivate: boolean;
-  totalOrphans: number; totalLinkable: number; totalPages: number; excluded: number;
-  /** sha256 of the sorted orphan slugs, newline-joined. */
-  orphanDigest: string;
+  totalOrphans: number; totalLinkable: number; totalPages: number;
 }
 export interface OrphansOutcome extends PhaseHeader { disposition: 'diagnosed'; measured: OrphansMeasurement; }
 
-async function measureOrphans(db: BrainEngine, b: Readonly<WorkerExecutionBinding>): Promise<OrphansMeasurement> {
+/** `lock`: the writer transaction holds the source row FOR SHARE (a READ ONLY verifier cannot). */
+async function measureOrphans(db: BrainEngine, b: Readonly<WorkerExecutionBinding>, lock = false): Promise<OrphansMeasurement> {
   const [source] = await db.executeRaw<{ incarnation: string; archived: boolean }>(
-    'SELECT incarnation,archived FROM sources WHERE id=$1', [b.sourceId]);
+    `SELECT incarnation,archived FROM sources WHERE id=$1${lock ? ' FOR SHARE' : ''}`, [b.sourceId]);
   if (!source || source.archived || source.incarnation !== b.sourceIncarnation) {
     throw new OperationError('permission_denied', 'The original cycle source is no longer available.');
   }
@@ -43,8 +44,7 @@ async function measureOrphans(db: BrainEngine, b: Readonly<WorkerExecutionBindin
   const { findOrphans } = await import('../../commands/orphans.ts');
   const result = await findOrphans(db, { sourceId: b.sourceId, excludePrivate });
   return { sourceId: b.sourceId, excludePrivate, totalOrphans: result.total_orphans, totalLinkable: result.total_linkable,
-    totalPages: result.total_pages, excluded: result.excluded,
-    orphanDigest: sha256(Buffer.from(result.orphans.map(o => o.slug).sort().join('\n'))) };
+    totalPages: result.total_pages };
 }
 
 export async function runProtectedOrphans(raw: BrainEngine, permit: WorkerExecutionPermit, guard: PhaseFence): Promise<PhaseRunResult> {
@@ -53,7 +53,7 @@ export async function runProtectedOrphans(raw: BrainEngine, permit: WorkerExecut
   return raw.transaction(async (tx): Promise<PhaseRunResult> => {
     await guard.fence(tx, live);
     // Measured HERE, at the permit-checked point; the record is exactly what was measured.
-    const outcome: OrphansOutcome = { ...phaseHeader('orphans', b), disposition: 'diagnosed', measured: await measureOrphans(tx, b) };
+    const outcome: OrphansOutcome = { ...phaseHeader('orphans', b), disposition: 'diagnosed', measured: await measureOrphans(tx, b, true) };
     await writePhaseArtifact(tx, b.jobId, outcomeFile('orphans', b.generation), outcome);
     return { state: 'ran', disposition: outcome.disposition };
   });

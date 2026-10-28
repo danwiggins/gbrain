@@ -25,12 +25,13 @@ import { bindWorkerTaskCompletion } from '../src/core/autopilot-service/worker-c
 import { createWorkerCompletionVerifier, createWorkerExtractionPump } from '../src/core/autopilot-service/worker-runtime-binding.ts';
 import { createWorkerPhasePump, verifyProtectedPhase } from '../src/core/autopilot-service/worker-phase-pump.ts';
 import { outcomeFile, PHASE_ARTIFACT_PREFIX, readPhaseArtifact, type ProtectedPhase } from '../src/core/autopilot-service/worker-phase-contract.ts';
-import { EMOTION_PAGE_LIMIT, SYMBOL_CHUNK_LIMIT } from '../src/core/autopilot-service/worker-phase-derived.ts';
+import { EMOTION_PAGE_LIMIT, SYMBOL_CHUNK_LIMIT, weighWindow } from '../src/core/autopilot-service/worker-phase-derived.ts';
+import { parseEmotionalWeightSettings, readEmotionalWeightSettingsSnapshot } from '../src/core/cycle/recompute-emotional-weight.ts';
 import { resolveAutopilotPause, type AutopilotPauseState } from '../src/core/autopilot-service/autopilot-pause.ts';
 import { computeEmotionalWeight } from '../src/core/cycle/emotional-weight.ts';
-import { EDGE_EXTRACTOR_VERSION_TS } from '../src/core/chunkers/symbol-resolver.ts';
+import { EDGE_EXTRACTOR_VERSION_TS, readEdgeResolution } from '../src/core/chunkers/symbol-resolver.ts';
 import { findOrphans } from '../src/commands/orphans.ts';
-import { digest, sha256 } from '../src/core/persistence/digest.ts';
+import { digest } from '../src/core/persistence/digest.ts';
 import { cycleLockIdFor } from '../src/core/cycle.ts';
 import { MinionWorker } from '../src/core/minions/worker.ts';
 import { registerBuiltinHandlers } from '../src/commands/jobs.ts';
@@ -205,9 +206,9 @@ async function chunk(pageId: number, index: number, symbol: string): Promise<num
     VALUES($1,$2,$3,'compiled_truth','typescript',$4,'function') RETURNING id`, [pageId, index, `// ${symbol}`, symbol]);
   return Number(id);
 }
-async function edge(fromChunk: number, to: string, sourceId: string): Promise<number> {
+async function edge(fromChunk: number, to: string, sourceId: string, meta: Record<string, unknown> = {}): Promise<number> {
   const [{ id }] = await engine.executeRaw<{ id: number }>(`INSERT INTO code_edges_symbol(from_chunk_id,from_symbol_qualified,to_symbol_qualified,edge_type,source_id,edge_metadata)
-    VALUES($1,'caller',$2,'calls',$3,'{}'::jsonb) RETURNING id`, [fromChunk, to, sourceId]);
+    VALUES($1,'caller',$2,'calls',$3,$4::text::jsonb) RETURNING id`, [fromChunk, to, sourceId, JSON.stringify(meta)]);
   return Number(id);
 }
 const metaOf = async (edgeId: number) => (await engine.executeRaw<{ m: Record<string, unknown> }>(
@@ -407,7 +408,7 @@ test('resolve_symbol_edges: a cycle-lock takeover mid-walk refuses every later b
 
 // ── orphans ─────────────────────────────────────────────────────────────
 
-test('orphans: diagnostic under the remote read projection, no slug in the record, no write; the verifier requires it to still be true', async () => {
+test('orphans: diagnostic under the remote read projection, counts only in the record, no write; the verifier requires it to still be true', async () => {
   const f = await fixture('default');
   await seedPage('default', 'notes/linked-from'); await seedPage('default', 'notes/linked-to');
   await seedPage('default', 'notes/island');
@@ -421,9 +422,10 @@ test('orphans: diagnostic under the remote read projection, no slug in the recor
   expect(expected.orphans.map(o => o.slug)).toContain('notes/island');
   expect(expected.orphans.map(o => o.slug)).not.toContain('notes/private-island');
   const outcome = await outcomeOf(job.id, 'orphans');
-  expect(outcome).toMatchObject({ disposition: 'diagnosed', measured: { sourceId: 'default', excludePrivate: true,
-    totalOrphans: expected.total_orphans, totalPages: expected.total_pages, totalLinkable: expected.total_linkable, excluded: expected.excluded,
-    orphanDigest: sha256(Buffer.from(expected.orphans.map(o => o.slug).sort().join('\n'))) } });
+  // Counts only: no slug, slug digest or policy-exclusion count in the record.
+  expect(outcome?.measured).toEqual({ sourceId: 'default', excludePrivate: true,
+    totalOrphans: expected.total_orphans, totalPages: expected.total_pages, totalLinkable: expected.total_linkable });
+  expect(outcome?.disposition).toBe('diagnosed');
   const [{ content }] = await engine.executeRaw<{ content: Uint8Array }>('SELECT content FROM minion_attachments WHERE job_id=$1 AND filename=$2',
     [job.id, outcomeFile('orphans', (await bindingOf(job.id)).generation)]);
   expect(Buffer.from(content).toString('utf8')).not.toContain('notes/');
@@ -462,3 +464,124 @@ test('pause: the pump parks before any derived write unless every planned adapte
   expect(await weights(f.sourceId)).toEqual({ 'people/paused': f32(['family']) });
   expect(await artifacts(job.id)).toContain(`${PHASE_ARTIFACT_PREFIX}recompute_emotional_weight.outcome.g${(await bindingOf(job.id)).generation}.json`);
 }, 120_000);
+
+// ── Fix round 1 regressions ─────────────────────────────────────────────
+
+test('recompute_emotional_weight: the verifier reads both settings in ONE statement, never a torn pair', async () => {
+  const f = await fixture();
+  await seedPage(f.sourceId, 'people/torn', { tags: ['family'] });
+  const H = 'emotional_weight.high_tags'; const U = 'emotional_weight.user_holder';
+  await engine.setConfig(H, '["family"]'); await engine.setConfig(U, 'self'); // (H0,U0)
+  try {
+    const job = await f.schedule();
+    expect((await runWorker(f.control, job.id)).status).toBe('completed');
+    expect((await outcomeOf(job.id, 'recompute_emotional_weight'))?.settings).toEqual({ highTags: '["family"]', userHolder: 'self' });
+    const b = await bindingOf(job.id);
+    expect(await verifyPhase('recompute_emotional_weight', b)).toBe(true);
+    await engine.setConfig(U, 'other'); // live (H0,U1): the recorded pair no longer holds
+    // Injected reader: right after the first statement that reads a setting, a
+    // "concurrent commit" moves the brain to (H1,U0). A per-key reader would see
+    // (H0,U0), a pair that never co-existed, and verify.
+    const torn = await engine.transaction(async tx => {
+      let flipped = false;
+      const flip = async () => {
+        if (flipped) return; flipped = true;
+        await tx.executeRaw('UPDATE config SET value=$2 WHERE key=$1', [H, '["grief"]']);
+        await tx.executeRaw('UPDATE config SET value=$2 WHERE key=$1', [U, 'self']);
+      };
+      const view = Object.create(tx) as BrainEngine;
+      view.executeRaw = (async (sql: string, params?: unknown[]) => {
+        const rows = await tx.executeRaw(sql, params as never);
+        if (String(sql).includes('emotional_weight.')) await flip();
+        return rows;
+      }) as BrainEngine['executeRaw'];
+      view.getConfig = async (key: string) => { const v = await tx.getConfig(key); if (key.startsWith('emotional_weight.')) await flip(); return v; };
+      return verifyProtectedPhase('recompute_emotional_weight', view, b);
+    });
+    expect(torn).toBe(false);
+    expect(await readEmotionalWeightSettingsSnapshot(engine)).toEqual({ highTags: '["grief"]', userHolder: 'self' });
+  } finally { await engine.executeRaw('DELETE FROM config WHERE key=ANY($1::text[])', [[H, U]]); }
+}, 120_000);
+
+test('recompute_emotional_weight: the protected window reads exactly the legacy batch inputs (tags, active takes, soft-deleted pages)', async () => {
+  const sourceId = pool[poolNext++];
+  await seedPage(sourceId, 'people/p-tags', { tags: ['family', 'health', 'work'] });
+  await seedPage(sourceId, 'people/p-takes');
+  await seedPage(sourceId, 'people/p-deleted', { tags: ['grief'] });
+  const [{ id }] = await engine.executeRaw<{ id: number }>("SELECT id FROM pages WHERE source_id=$1 AND slug='people/p-takes'", [sourceId]);
+  await coordinated(sourceId, async tx => {
+    await tx.addTakesBatch([
+      { page_id: Number(id), row_num: 1, claim: 'Active synthetic take', kind: 'take', holder: 'self', weight: 0.9 },
+      { page_id: Number(id), row_num: 2, claim: 'Inactive synthetic take', kind: 'take', holder: 'self', weight: 0.1, active: false }]);
+    await tx.executeRaw("UPDATE pages SET deleted_at=now() WHERE source_id=$1 AND slug='people/p-deleted'", [sourceId]);
+  });
+  const settings = await readEmotionalWeightSettingsSnapshot(engine);
+  const legacy = (await engine.batchLoadEmotionalInputs(['people/p-tags', 'people/p-takes', 'people/p-deleted']))
+    .filter(r => r.source_id === sourceId).sort((a, c) => a.slug.localeCompare(c.slug))
+    .map(r => ({ slug: r.slug, source_id: r.source_id, weight: computeEmotionalWeight({ tags: r.tags, takes: r.takes }, parseEmotionalWeightSettings(settings)) }));
+  expect(legacy).toHaveLength(3);
+  expect(await weighWindow(engine, sourceId, '', 100, settings)).toEqual(legacy);
+}, 120_000);
+
+test('recompute_emotional_weight: a source archived mid-walk refuses every later window (in-transaction source re-check)', async () => {
+  const f = await fixture();
+  await coordinated(f.sourceId, async tx => {
+    for (let i = 0; i < 260; i++) {
+      const slug = `people/l-${String(i).padStart(3, '0')}`;
+      await tx.putPage(slug, { type: 'person', title: slug, compiled_truth: 'Body.', timeline: '', frontmatter: {} }, { sourceId: f.sourceId });
+      await tx.addTag(slug, 'family', { sourceId: f.sourceId });
+    }
+  });
+  await engine.executeRaw(`CREATE OR REPLACE FUNCTION d3_test_archive() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN
+    IF NEW.slug='people/l-000' THEN PERFORM set_config('gbrain.topology_change','on',true);
+      UPDATE sources SET archived=true WHERE id=NEW.source_id; END IF;
+    RETURN NEW; END $fn$`);
+  await engine.executeRaw('CREATE TRIGGER d3_test_archive AFTER UPDATE OF emotional_weight ON pages FOR EACH ROW EXECUTE FUNCTION d3_test_archive()');
+  try {
+    const job = await directClaim(f, 'archived');
+    await expect(f.control.runPhases(job.id, 'archived')).rejects.toMatchObject({ code: 'permission_denied' });
+    const w = Object.values(await weights(f.sourceId));
+    expect(w.filter(x => x > 0)).toHaveLength(250); expect(w.filter(x => x === 0)).toHaveLength(10);
+    expect((await artifacts(job.id)).filter(n => n.includes('recompute_emotional_weight'))).toEqual([]);
+  } finally {
+    await engine.executeRaw('DROP TRIGGER IF EXISTS d3_test_archive ON pages');
+    await engine.executeRaw('DROP FUNCTION IF EXISTS d3_test_archive()');
+    await engine.transaction(async tx => {
+      await tx.executeRaw("SELECT set_config('gbrain.topology_change','on',true)");
+      await tx.executeRaw('UPDATE sources SET archived=false WHERE id=$1', [f.sourceId]);
+    });
+    await engine.executeRaw('DELETE FROM gbrain_cycle_locks WHERE id=$1', [cycleLockIdFor(f.sourceId)]);
+  }
+}, 180_000);
+
+test('resolve_symbol_edges: the protected writer leaves exactly one outcome per edge; the verifier checks every edge, unmatched ones included', async () => {
+  const f = await fixture('default');
+  const page = await codePage('default', 'src/derived-exclusive.ts');
+  const caller = await chunk(page, 0, 'caller');
+  const r1 = await chunk(page, 1, 'render'); const r2 = await chunk(page, 2, 'render');
+  const parse = await chunk(page, 3, 'parse');
+  // Earlier outcomes that are no longer true: render was unique, parse was ambiguous, gone's target was deleted.
+  const nowAmbiguous = await edge(caller, 'render', 'default', { resolved_chunk_id: r1 });
+  const nowResolved = await edge(caller, 'parse', 'default', { ambiguous: true, candidates: [r1, r2] });
+  const nowUnmatched = await edge(caller, 'gone', 'default', { resolved_chunk_id: 999_999, note: 'kept' });
+  const job = await f.schedule();
+  expect((await runWorker(f.control, job.id)).status).toBe('completed');
+  const amb = await metaOf(nowAmbiguous);
+  expect(Object.keys(amb).sort()).toEqual(['ambiguous', 'candidates']);
+  expect([...(amb.candidates as number[])].sort((a, c) => a - c)).toEqual([r1, r2].sort((a, c) => a - c));
+  expect(readEdgeResolution(amb).kind).toBe('ambiguous');
+  expect(await metaOf(nowResolved)).toEqual({ resolved_chunk_id: parse });
+  expect(await metaOf(nowUnmatched)).toEqual({ note: 'kept' }); // stale resolution removed, other metadata kept
+  const b = await bindingOf(job.id);
+  expect(await verifyPhase('resolve_symbol_edges', b)).toBe(true);
+  // Conflicting keys (the legacy merge shape) are never proof.
+  await engine.executeRaw("UPDATE code_edges_symbol SET edge_metadata=edge_metadata || jsonb_build_object('resolved_chunk_id',$2::int) WHERE id=$1", [nowAmbiguous, r1]);
+  expect(await verifyPhase('resolve_symbol_edges', b)).toBe(false);
+  await engine.executeRaw("UPDATE code_edges_symbol SET edge_metadata=edge_metadata - 'resolved_chunk_id' WHERE id=$1", [nowAmbiguous]);
+  expect(await verifyPhase('resolve_symbol_edges', b)).toBe(true);
+  // A leftover resolution on an edge that now has no candidate is never proof.
+  await engine.executeRaw("UPDATE code_edges_symbol SET edge_metadata=edge_metadata || jsonb_build_object('resolved_chunk_id',$2::int) WHERE id=$1", [nowUnmatched, r1]);
+  expect(await verifyPhase('resolve_symbol_edges', b)).toBe(false);
+  await engine.executeRaw("UPDATE code_edges_symbol SET edge_metadata=edge_metadata - 'resolved_chunk_id' WHERE id=$1", [nowUnmatched]);
+  expect(await verifyPhase('resolve_symbol_edges', b)).toBe(true);
+}, 180_000);

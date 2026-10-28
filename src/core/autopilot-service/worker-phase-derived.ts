@@ -22,24 +22,28 @@
  *    measured at walk start, keyset by id in BATCH_SIZE windows, at most
  *    SYMBOL_CHUNK_LIMIT per claim (the legacy per-invocation bound). The
  *    watermark itself is the cross-claim resume point.
- *  - recompute_emotional_weight: every live page of the source, keyset by slug
+ *  - recompute_emotional_weight: every page of the source (soft-deleted ones
+ *    included, as the legacy batch query reads them), keyset by slug
  *    in EMOTION_BATCH windows, at most EMOTION_PAGE_LIMIT per claim; a walk that
  *    stops early is `backlog` and the next job resumes after its cursor.
  *
  * Verifiers re-measure the CURRENT state in the completion transaction instead
  * of trusting the walk: symbol edges verify only when no stale chunk at or
- * below the recorded high-water remains and every walked chunk's edges still
- * carry exactly what the shared derivation computes now; emotional weight
- * verifies only when the recorded settings are still the settings and no live
- * page of the source has a stored weight that differs from the derivation.
+ * below the recorded high-water remains and every edge of the chunks THIS job
+ * walked carries exactly what the shared derivation computes now (chunks
+ * walked by earlier jobs are covered only by their watermark, not re-derived);
+ * emotional weight verifies only when the recorded settings snapshot is still
+ * the settings and no page of the source has a stored weight that differs from
+ * the derivation. Every writer transaction also re-checks the bound source
+ * (incarnation, not archived) FOR SHARE.
  * Not proven is `false`; contradictions of the header throw phase_integrity.
  */
 import type { BrainEngine } from '../engine.ts';
 import { OperationError } from '../ops/contract.ts';
 import { stableJson } from '../persistence/digest.ts';
-import { applyChunkBatchPlan, BATCH_SIZE, EDGE_EXTRACTOR_VERSION_TS, planChunkBatch } from '../chunkers/symbol-resolver.ts';
+import { applyChunkBatchPlan, BATCH_SIZE, EDGE_EXTRACTOR_VERSION_TS, planChunkBatch, RESOLUTION_KEYS } from '../chunkers/symbol-resolver.ts';
 import { computeEmotionalWeight } from '../cycle/emotional-weight.ts';
-import { parseEmotionalWeightSettings, readEmotionalWeightSettings, type EmotionalWeightSettings } from '../cycle/recompute-emotional-weight.ts';
+import { parseEmotionalWeightSettings, readEmotionalWeightSettingsSnapshot, type EmotionalWeightSettings } from '../cycle/recompute-emotional-weight.ts';
 import { prepareWorkerExecutionPhase, readWorkerExecutionBinding,
   type WorkerExecutionBinding, type WorkerExecutionPermit } from './worker-extraction-permit.ts';
 import { assertHeader, outcomeFile, phaseHeader, PhaseIntegrityError, PHASE_ARTIFACT_PREFIX, readPhaseArtifact,
@@ -54,9 +58,14 @@ export const EMOTION_VERIFY_LIMIT = 20_000;
 const VERIFY_WINDOW = 1000;
 const DEADLINE_MARGIN_MS = 60_000;
 
-async function liveSource(db: Pick<BrainEngine, 'executeRaw'>, b: Readonly<WorkerExecutionBinding>): Promise<void> {
+/**
+ * The bound source is still the claimed incarnation and not archived. `lock`
+ * (writer transactions only; a READ ONLY verifier cannot take row locks) holds
+ * the source row FOR SHARE, so a topology change cannot commit under the batch.
+ */
+async function liveSource(db: Pick<BrainEngine, 'executeRaw'>, b: Readonly<WorkerExecutionBinding>, lock = false): Promise<void> {
   const [source] = await db.executeRaw<{ incarnation: string; archived: boolean }>(
-    'SELECT incarnation,archived FROM sources WHERE id=$1', [b.sourceId]);
+    `SELECT incarnation,archived FROM sources WHERE id=$1${lock ? ' FOR SHARE' : ''}`, [b.sourceId]);
   if (!source || source.archived || source.incarnation !== b.sourceIncarnation) {
     throw new OperationError('permission_denied', 'The original cycle source is no longer available.');
   }
@@ -70,6 +79,7 @@ async function finish(raw: BrainEngine, guard: PhaseFence, permit: WorkerExecuti
   const live = await prepareWorkerExecutionPhase(raw, permit);
   await raw.transaction(async tx => {
     await guard.fence(tx, live);
+    await liveSource(tx, b, true);
     await writePhaseArtifact(tx, b.jobId, outcomeFile(phase, b.generation), outcome);
   });
   return { state: 'ran', disposition: outcome.disposition };
@@ -105,6 +115,7 @@ export async function runProtectedResolveSymbolEdges(raw: BrainEngine, permit: W
     const live = await prepareWorkerExecutionPhase(raw, permit);
     const batch = await raw.transaction(async tx => {
       await guard.fence(tx, live);
+      await liveSource(tx, b, true);
       // Locked: a concurrent re-chunk cannot delete or rewrite a chunk mid-batch.
       const chunks = (await tx.executeRaw<{ id: number | string; page_id: number | string }>(`SELECT cc.id,cc.page_id
           FROM content_chunks cc JOIN pages p ON p.id=cc.page_id
@@ -113,7 +124,8 @@ export async function runProtectedResolveSymbolEdges(raw: BrainEngine, permit: W
         .map(c => ({ id: Number(c.id), page_id: Number(c.page_id) }));
       if (!chunks.length) return null;
       const plan = await planChunkBatch(tx, b.sourceId, chunks);
-      await applyChunkBatchPlan(tx, plan);
+      // Exclusive: every edge ends with exactly its current outcome's keys.
+      await applyChunkBatchPlan(tx, plan, { exclusive: true });
       return { chunks, plan };
     });
     if (!batch) { reachedEnd = true; break; }
@@ -134,6 +146,14 @@ export async function runProtectedResolveSymbolEdges(raw: BrainEngine, permit: W
 
 const sameIds = (a: unknown, want: number[]) => Array.isArray(a) && a.length === want.length
   && [...a].map(Number).sort((x, y) => x - y).join() === [...want].sort((x, y) => x - y).join();
+type Want = { kind: 'resolved'; chunkId: number } | { kind: 'ambiguous'; candidateIds: number[] } | { kind: 'unresolved' };
+/** The metadata carries EXACTLY this outcome: no other resolution key beside it, none at all when unresolved. */
+export function resolutionIsExactly(meta: Record<string, unknown>, want: Want): boolean {
+  const present = RESOLUTION_KEYS.filter(k => k in meta);
+  if (want.kind === 'resolved') return present.join() === 'resolved_chunk_id' && meta.resolved_chunk_id === want.chunkId;
+  if (want.kind === 'ambiguous') return present.join() === 'ambiguous,candidates' && meta.ambiguous === true && sameIds(meta.candidates, want.candidateIds);
+  return present.length === 0;
+}
 
 /**
  * Read-only completion proof: a complete walk under the current extractor
@@ -159,15 +179,17 @@ export async function verifyProtectedResolveSymbolEdges(tx: BrainEngine, b: Read
     [b.sourceId, outcome.walked.slice(i, i + BATCH_SIZE)])).map(c => ({ id: Number(c.id), page_id: Number(c.page_id) }));
     if (!chunks.length) continue;
     const plan = await planChunkBatch(tx, b.sourceId, chunks);
-    const edgeIds = [...plan.toResolve.map(r => r.edgeId), ...plan.toAmbiguous.map(a => a.edgeId)];
-    if (!edgeIds.length) continue;
-    const meta = new Map((await tx.executeRaw<{ id: number | string; edge_metadata: Record<string, unknown> | null }>(
-      'SELECT id,edge_metadata FROM code_edges_symbol WHERE id=ANY($1::int[])', [edgeIds])).map(r => [Number(r.id), r.edge_metadata ?? {}]));
-    for (const r of plan.toResolve) if (meta.get(r.edgeId)?.resolved_chunk_id !== r.chunkId) return false;
-    for (const a of plan.toAmbiguous) {
-      const m = meta.get(a.edgeId);
-      if (m?.ambiguous !== true || !sameIds(m.candidates, a.candidateIds)) return false;
-    }
+    const wants = new Map<number, Want>([
+      ...plan.toResolve.map(r => [r.edgeId, { kind: 'resolved', chunkId: r.chunkId }] as [number, Want]),
+      ...plan.toAmbiguous.map(a => [a.edgeId, { kind: 'ambiguous', candidateIds: a.candidateIds }] as [number, Want]),
+      ...plan.unmatchedEdgeIds.map(id => [id, { kind: 'unresolved' }] as [number, Want])]);
+    if (wants.size !== plan.edgesExamined) throw new PhaseIntegrityError();
+    if (!wants.size) continue;
+    const rows = await tx.executeRaw<{ id: number | string; edge_metadata: Record<string, unknown> | null }>(
+      'SELECT id,edge_metadata FROM code_edges_symbol WHERE id=ANY($1::int[])', [[...wants.keys()]]);
+    if (rows.length !== wants.size) return false;
+    // EVERY edge of every walked chunk, unmatched ones included.
+    for (const r of rows) if (!resolutionIsExactly(r.edge_metadata ?? {}, wants.get(Number(r.id))!)) return false;
   }
   return true;
 }
@@ -182,11 +204,14 @@ export interface EmotionalWeightOutcome extends PhaseHeader {
 }
 interface WeightRow { slug: string; source_id: string; weight: number }
 
-/** One keyset window of the source's live pages with the phase's inputs (tags + active takes), weighed. */
-async function weighWindow(db: Pick<BrainEngine, 'executeRaw'>, sourceId: string, after: string, limit: number,
+/**
+ * One keyset window of the source's pages with the phase's inputs, weighed: the legacy
+ * batchLoadEmotionalInputs shape (all pages incl. soft-deleted, DISTINCT tags, active takes only), scoped to one source.
+ */
+export async function weighWindow(db: Pick<BrainEngine, 'executeRaw'>, sourceId: string, after: string, limit: number,
   settings: EmotionalWeightSettings): Promise<WeightRow[]> {
   const rows = await db.executeRaw<{ slug: string; tags: string[] | null; takes: unknown }>(`WITH batch AS (
-      SELECT id,slug FROM pages WHERE source_id=$1 AND deleted_at IS NULL AND slug>$2 ORDER BY slug LIMIT $3
+      SELECT id,slug FROM pages WHERE source_id=$1 AND slug>$2 ORDER BY slug LIMIT $3
     ), page_tags AS (
       SELECT t.page_id,array_agg(DISTINCT t.tag) AS tags FROM tags t JOIN batch ON batch.id=t.page_id GROUP BY t.page_id
     ), page_takes AS (
@@ -240,7 +265,7 @@ export async function runProtectedRecomputeEmotionalWeight(raw: BrainEngine, per
   signal?: AbortSignal, shutdownSignal?: AbortSignal): Promise<PhaseRunResult> {
   const b = readWorkerExecutionBinding(raw, permit);
   await liveSource(raw, b);
-  const settings = await readEmotionalWeightSettings(raw); // the calls the legacy phase makes
+  const settings = await readEmotionalWeightSettingsSnapshot(raw); // one statement: one consistent snapshot
   const cursorStart = await priorCursor(raw, b);
   let after = cursorStart; let evaluated = 0; let updated = 0; let reachedEnd = false;
   while (evaluated < EMOTION_PAGE_LIMIT && Date.now() < stopAt(b)) {
@@ -250,6 +275,7 @@ export async function runProtectedRecomputeEmotionalWeight(raw: BrainEngine, per
     const live = await prepareWorkerExecutionPhase(raw, permit);
     const window = await raw.transaction(async tx => {
       await guard.fence(tx, live);
+      await liveSource(tx, b, true);
       const rows = await weighWindow(tx, b.sourceId, after, want, settings);
       // Composite-keyed (slug, bound source) and skips unchanged rows: idempotent.
       return { rows, changed: rows.length ? await tx.setEmotionalWeightBatch(rows) : 0 };
@@ -260,7 +286,7 @@ export async function runProtectedRecomputeEmotionalWeight(raw: BrainEngine, per
     if (window.rows.length < want) { reachedEnd = true; break; }
   }
   if (!reachedEnd && evaluated >= EMOTION_PAGE_LIMIT) {
-    reachedEnd = !(await raw.executeRaw('SELECT 1 FROM pages WHERE source_id=$1 AND deleted_at IS NULL AND slug>$2 LIMIT 1', [b.sourceId, after])).length;
+    reachedEnd = !(await raw.executeRaw('SELECT 1 FROM pages WHERE source_id=$1 AND slug>$2 LIMIT 1', [b.sourceId, after])).length;
   }
   const outcome: EmotionalWeightOutcome = { ...phaseHeader('recompute_emotional_weight', b), disposition: reachedEnd ? 'complete' : 'backlog',
     settings, cursorStart, nextAfter: reachedEnd ? null : after, evaluated, updated };
@@ -269,10 +295,10 @@ export async function runProtectedRecomputeEmotionalWeight(raw: BrainEngine, per
 
 /**
  * Read-only completion proof: a walk that reached the end of the source, the
- * settings it weighed with are still the settings, and every live page of the
+ * settings it weighed with are still the settings, and every page of the
  * source (re-weighed now, from current tags and takes) stores exactly that
  * weight. Earlier windows of a resumed walk are covered by the same re-measure.
- * Sources above EMOTION_VERIFY_LIMIT live pages never verify.
+ * Sources above EMOTION_VERIFY_LIMIT pages never verify (OWNER DECISION, README).
  */
 export async function verifyProtectedRecomputeEmotionalWeight(tx: BrainEngine, b: Readonly<WorkerExecutionBinding>): Promise<boolean> {
   const outcome = await readPhaseArtifact<EmotionalWeightOutcome>(tx, b.jobId, outcomeFile('recompute_emotional_weight', b.generation));
@@ -280,7 +306,11 @@ export async function verifyProtectedRecomputeEmotionalWeight(tx: BrainEngine, b
   assertHeader(outcome, phaseHeader('recompute_emotional_weight', b));
   if (outcome.disposition !== 'complete') return false;
   await liveSource(tx, b);
-  if (stableJson(await readEmotionalWeightSettings(tx)) !== stableJson(outcome.settings)) return false;
+  // Bounded statements in a long read-only proof (only when no timeout is set).
+  await tx.executeRaw(`SELECT set_config('statement_timeout',CASE WHEN current_setting('statement_timeout')='0' THEN '5000ms'
+    ELSE current_setting('statement_timeout') END,true)`);
+  // One statement: the pair compared is a pair that existed (never a torn read).
+  if (stableJson(await readEmotionalWeightSettingsSnapshot(tx)) !== stableJson(outcome.settings)) return false;
   let after = ''; let seen = 0;
   for (;;) {
     const rows = await weighWindow(tx, b.sourceId, after, VERIFY_WINDOW, outcome.settings);

@@ -26,6 +26,13 @@ started (restart the worker), when the source has a checkout, when the pack
 declares synthesize_concepts, or when enrich_thin, skillopt or drift is
 enabled; the work is not run. Doctor lists parked protected jobs by reason.
 
+Protected autopilot-cycle jobs now run resolve_symbol_edges and
+recompute_emotional_weight as bounded derived-metadata writes for the job's own
+source, and record the orphans diagnostic as counts. Upgrade note for a paused
+brain: recompute_emotional_weight is part of every source cycle's plan, so a
+phase-at-a-time re-enable must allow it together with extract_facts (the
+default source also needs resolve_symbol_edges and orphans).
+
 To qualify this candidate, use the isolated downstream build and test procedures.
 Do not use an upstream install/update command to promote it or treat these source
 changes as approval to issue production credentials.

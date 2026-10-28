@@ -172,6 +172,8 @@ export interface ChunkBatchPlan {
   toAmbiguous: Array<{ edgeId: number; candidateIds: number[] }>;
   edgesExamined: number;
   edgesUnmatched: number;
+  /** Edges with no same-file candidate (the legacy writer leaves them untouched). */
+  unmatchedEdgeIds: number[];
 }
 
 export async function planChunkBatch(
@@ -213,12 +215,13 @@ export async function planChunkBatch(
   }
 
   // Resolve each edge.
-  const plan: ChunkBatchPlan = { chunkIds, toResolve: [], toAmbiguous: [], edgesExamined: 0, edgesUnmatched: 0 };
+  const plan: ChunkBatchPlan = { chunkIds, toResolve: [], toAmbiguous: [], edgesExamined: 0, edgesUnmatched: 0, unmatchedEdgeIds: [] };
   for (const e of edges) {
     plan.edgesExamined += 1;
     const pageId = pageByChunkId.get(e.from_chunk_id);
     if (pageId === undefined) {
       plan.edgesUnmatched += 1;
+      plan.unmatchedEdgeIds.push(e.id);
       continue;
     }
     const key = `${pageId}\u0000${e.to_symbol_qualified}`;
@@ -231,18 +234,33 @@ export async function planChunkBatch(
       // No same-file candidate. Edge stays as-is — caller's two-pass
       // walk can still expand it via cross-file resolution later.
       plan.edgesUnmatched += 1;
+      plan.unmatchedEdgeIds.push(e.id);
     }
   }
   return plan;
 }
 
-/** Writes one batch plan: edge metadata, then the watermark for every chunk in it. */
-export async function applyChunkBatchPlan(engine: Pick<BrainEngine, 'executeRaw'>, plan: ChunkBatchPlan): Promise<void> {
-  // Persist edge metadata updates in batches.
+/** The edge_metadata keys that carry a resolution outcome (readEdgeResolution reads them). */
+export const RESOLUTION_KEYS = ['resolved_chunk_id', 'ambiguous', 'candidates'] as const;
+
+/**
+ * Writes one batch plan: edge metadata, then the watermark for every chunk in it.
+ *
+ * Default (legacy resolver): MERGE the new outcome into the existing metadata
+ * with `||` and leave unmatched edges untouched, so an edge whose outcome
+ * changed can keep a stale key next to the new one (readEdgeResolution then
+ * prefers `resolved_chunk_id`). `exclusive` (the protected worker adapter):
+ * every edge of the batch ends with exactly its current outcome's keys —
+ * the other resolution keys are removed, and an unmatched edge carries none.
+ */
+export async function applyChunkBatchPlan(engine: Pick<BrainEngine, 'executeRaw'>, plan: ChunkBatchPlan,
+  opts: { exclusive?: boolean } = {}): Promise<void> {
+  const base = opts.exclusive ? `(COALESCE(edge_metadata, '{}'::jsonb) - 'resolved_chunk_id' - 'ambiguous' - 'candidates')`
+    : `COALESCE(edge_metadata, '{}'::jsonb)`;
   for (const r of plan.toResolve) {
     await engine.executeRaw(
       `UPDATE code_edges_symbol
-          SET edge_metadata = COALESCE(edge_metadata, '{}'::jsonb) || jsonb_build_object('resolved_chunk_id', $1::int)
+          SET edge_metadata = ${base} || jsonb_build_object('resolved_chunk_id', $1::int)
         WHERE id = $2`,
       [r.chunkId, r.edgeId],
     );
@@ -250,11 +268,20 @@ export async function applyChunkBatchPlan(engine: Pick<BrainEngine, 'executeRaw'
   for (const a of plan.toAmbiguous) {
     await engine.executeRaw(
       `UPDATE code_edges_symbol
-          SET edge_metadata = COALESCE(edge_metadata, '{}'::jsonb)
+          SET edge_metadata = ${base}
                            || jsonb_build_object('ambiguous', true,
                                                  'candidates', $1::text::jsonb)
         WHERE id = $2`,
       [JSON.stringify(a.candidateIds), a.edgeId],
+    );
+  }
+  if (opts.exclusive && plan.unmatchedEdgeIds.length) {
+    await engine.executeRaw(
+      `UPDATE code_edges_symbol
+          SET edge_metadata = edge_metadata - 'resolved_chunk_id' - 'ambiguous' - 'candidates'
+        WHERE id = ANY($1::int[])
+          AND (edge_metadata ? 'resolved_chunk_id' OR edge_metadata ? 'ambiguous' OR edge_metadata ? 'candidates')`,
+      [plan.unmatchedEdgeIds],
     );
   }
 

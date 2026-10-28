@@ -65,6 +65,18 @@ export async function readEmotionalWeightSettings(engine: Pick<BrainEngine, 'get
   };
 }
 /**
+ * The same two settings read in ONE statement, so both values come from one
+ * snapshot even under READ COMMITTED (two getConfig calls can straddle a
+ * concurrent commit and return a pair that never co-existed). Used by the
+ * protected worker adapter and its completion verifier.
+ */
+export async function readEmotionalWeightSettingsSnapshot(engine: Pick<BrainEngine, 'executeRaw'>): Promise<EmotionalWeightSettings> {
+  const [row] = await engine.executeRaw<{ high_tags: string | null; user_holder: string | null }>(
+    `SELECT (SELECT value FROM config WHERE key='emotional_weight.high_tags') AS high_tags,
+            (SELECT value FROM config WHERE key='emotional_weight.user_holder') AS user_holder`);
+  return { highTags: row?.high_tags ?? null, userHolder: row?.user_holder ?? null };
+}
+/**
  * The phase's interpretation of those settings, shared with the protected
  * worker adapter (autopilot-service/worker-phase-derived.ts) so both compute
  * the same weight.
