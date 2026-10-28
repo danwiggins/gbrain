@@ -172,9 +172,13 @@ completion never stamps source-cycle or global freshness.
 - `extract_facts` repairs fence/index drift with publication's own canonical
   projection (expire-and-detach, never delete; `cli:` rows preserved) under the
   coordinated write capability, page lock and revision CAS. Index validity and
-  expiry bounds: never moved later than the indexed bound; an index-only bound
-  is kept only when set after the page's last canonical write (otherwise it is
-  stale and cleared). A walk with exceptions is `complete_with_exceptions`: it
+  expiry bounds (OWNER DECISION): a repair never moves a bound later than the
+  index, and D1 never clears an index-only bound. valid_until is a business
+  date (consolidate writes the next fact's historical valid_from), and no
+  column records when a bound was set, so nothing can prove one stale; a
+  provenance column would be needed to clear them safely. An index-only
+  expired_at is kept and reported as a non_authoritative exception ("index-only
+  expiry, provenance unknown"). A walk with exceptions is `complete_with_exceptions`: it
   verifies only if every exception is a page still provably unprojectable at its
   recorded revision; refused or deferred repairs never verify.
   Follow-up (D1 known gap): a source larger than `FACTS_PAGE_LIMIT` never
@@ -207,3 +211,21 @@ completion never stamps source-cycle or global freshness.
   no private-input permit. A checkout-backed default source is `unmigrated_checkout`
   (its transcript corpus is filesystem discovery). Provenance edges and the
   extract receipt page are not migrated yet.
+
+### D1 follow-ups (known, not fixed)
+
+- Attempt-counter rows (`gbrain-protected-attempt:*` in
+  extract_atoms_transcript_state) are never cleaned up after a page edit, and a
+  page stuck at `attempt_bound` or `withheld_fence` keeps the source in
+  backlog; the atoms outcome should expose withheld_fence / attempt_bound counts.
+- Negative spend corrections: mcp_spend_log.spend_cents is NUMERIC(12,4) NOT
+  NULL with no CHECK; current readers (spend-log.ts, minions/budget-meter.ts,
+  serve-http.ts) SUM without clamping, so a correction lowers the total. Any
+  future per-principal reader that clamps rows at 0 would over-count.
+- Attempt markers written by the round-1 format (no settled estimate) resume as
+  `ambiguous_attempt` and settle to 0.
+- The strict pack read uses loadConfig() only; share one resolver with D2
+  (readActivePackPhases in D2's phase-gates.ts has the same finding).
+- A non_authoritative page that becomes harmlessly in_sync at the same revision
+  fails verification closed (false) until the next walk.
+- Sources larger than FACTS_PAGE_LIMIT never verify (no cross-job cursor-chain proof).

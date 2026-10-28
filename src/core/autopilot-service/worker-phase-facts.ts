@@ -68,40 +68,46 @@ const time = (value: Date | string | null | undefined) => value == null ? null :
  * Effective validity/expiry bound of one indexed row against its fence row:
  *  - both set: the earlier one (a repair never moves a bound later than the index);
  *  - fence only: the fence's;
- *  - index only: kept only when it was set AFTER the page's last canonical write
- *    (its timestamp is later than the page revision time, e.g. a cross-page
- *    supersession or a DB-side forget); an older bound is stale and is cleared.
+ *  - index only: kept UNCONDITIONALLY (owner decision). valid_until is a business
+ *    date (consolidate writes the next fact's historical valid_from), and no column
+ *    records when an index bound was set, so nothing proves it stale. An index-only
+ *    expired_at is additionally reported as an exception (see factIndexDrift).
  * Struck fence rows stamp "today", so "earlier wins" also avoids daily churn.
  */
-function bound(fence: Date | string | null | undefined, index: Date | string | null | undefined, revisionMs: number): number | null {
+function bound(fence: Date | string | null | undefined, index: Date | string | null | undefined): number | null {
   const f = time(fence), i = time(index);
   if (f !== null && i !== null) return Math.min(f, i);
-  if (f !== null) return f;
-  return i !== null && i > revisionMs ? i : null;
+  return f ?? i;
 }
 /** Desired rows with their bounds resolved against the matching indexed rows (what a repair writes). */
-export function effectiveFactRows(desired: readonly CanonicalFactRow[], existing: readonly IndexedRow[], revisionMs: number): CanonicalFactRow[] {
+export function effectiveFactRows(desired: readonly CanonicalFactRow[], existing: readonly IndexedRow[]): CanonicalFactRow[] {
   return desired.map(d => {
     const e = existing.find(r => Number(r.row_num) === d.row_num && r.fact === d.fact && r.visibility === d.visibility);
     if (!e) return d;
-    const until = bound(d.valid_until, e.valid_until, revisionMs), expired = bound(d.expired_at, e.expired_at, revisionMs);
+    const until = bound(d.valid_until, e.valid_until), expired = bound(d.expired_at, e.expired_at);
     return { ...d, valid_until: until === null ? null : new Date(until), expired_at: expired === null ? null : new Date(expired) };
   });
 }
 /** Same fields publication's projection writes, bounds resolved by bound(). */
-function sameAttributes(d: CanonicalFactRow, e: IndexedRow, revisionMs: number): boolean {
+function sameAttributes(d: CanonicalFactRow, e: IndexedRow): boolean {
   const num = (v: number | string | null | undefined) => v == null ? null : Number(v);
   return d.kind === e.kind && d.notability === e.notability && (d.context ?? null) === (e.context ?? null)
     && (d.source ?? null) === (e.source ?? null)
     && (typeof d.confidence !== 'number' || e.confidence != null && Math.abs(d.confidence - Number(e.confidence)) <= 1e-6)
     && (d.claim_metric ?? null) === (e.claim_metric ?? null) && num(d.claim_value) === num(e.claim_value)
     && (d.claim_unit ?? null) === (e.claim_unit ?? null) && (d.claim_period ?? null) === (e.claim_period ?? null)
-    && time(e.valid_until) === bound(d.valid_until, e.valid_until, revisionMs)
-    && time(e.expired_at) === bound(d.expired_at, e.expired_at, revisionMs)
+    && time(e.valid_until) === bound(d.valid_until, e.valid_until)
+    && time(e.expired_at) === bound(d.expired_at, e.expired_at)
     && (d.valid_from == null || time(d.valid_from) === time(e.valid_from));
 }
 /** in_sync: the projection would change nothing. blocked: a preserved row holds a fence row position. */
-export function factIndexDrift(desired: readonly CanonicalFactRow[], existing: readonly IndexedRow[], revisionMs: number): 'in_sync' | 'drift' | 'blocked' {
+/**
+ * in_sync: the projection would change nothing. drift: it would. blocked: a
+ * preserved row holds a fence row position. unproven_expiry: otherwise in sync,
+ * but an open fence row is expired only in the index ("index-only expiry,
+ * provenance unknown"): kept, and reported as a non_authoritative exception.
+ */
+export function factIndexDrift(desired: readonly CanonicalFactRow[], existing: readonly IndexedRow[]): 'in_sync' | 'drift' | 'blocked' | 'unproven_expiry' {
   const byRow = new Map<number, IndexedRow>();
   for (const row of existing) byRow.set(Number(row.row_num), row);
   if (desired.some(d => { const e = byRow.get(d.row_num); return e !== undefined && preserved(e); })) return 'blocked';
@@ -111,9 +117,9 @@ export function factIndexDrift(desired: readonly CanonicalFactRow[], existing: r
   }
   for (const d of desired) {
     const e = byRow.get(d.row_num);
-    if (!e || e.fact !== d.fact || e.visibility !== d.visibility || !sameAttributes(d, e, revisionMs)) return 'drift';
+    if (!e || e.fact !== d.fact || e.visibility !== d.visibility || !sameAttributes(d, e)) return 'drift';
   }
-  return 'in_sync';
+  return desired.some(d => d.expired_at == null && byRow.get(d.row_num)?.expired_at != null) ? 'unproven_expiry' : 'in_sync';
 }
 /** Exact publication rows, or null when the canonical bodies cannot be projected losslessly. */
 function compile(page: { compiled_truth: string; timeline?: string | null }, slug: string, sourceId: string): CanonicalFactRow[] | null {
@@ -157,15 +163,12 @@ async function priorCursor(db: BrainEngine, b: Readonly<WorkerExecutionBinding>)
   }
 }
 
-/** The page revision's commit time: index bounds set later than this were written after the canonical page. */
-const revisionTime = (page: { updated_at?: Date | string | null }) => time(page.updated_at) ?? Number.POSITIVE_INFINITY;
-
 async function reconcilePage(raw: BrainEngine, guard: PhaseFence, phase: WorkerExecutionPhasePermit, sourceId: string, slug: string): Promise<PageEntry> {
   const snapshot = await raw.readPageSnapshot(slug, { sourceId });
   if (!snapshot) return { slug, revision: null, d: 'superseded' };
   const desired = compile(snapshot.page, slug, sourceId);
   if (!desired) return { slug, revision: snapshot.revision, d: 'non_authoritative' };
-  const drift = factIndexDrift(desired, await indexedRows(raw, sourceId, slug), revisionTime(snapshot.page));
+  const drift = factIndexDrift(desired, await indexedRows(raw, sourceId, slug));
   if (drift !== 'drift') return { slug, revision: snapshot.revision, d: drift === 'in_sync' ? 'in_sync' : 'non_authoritative' };
   try {
     const d = await raw.transaction(async (tx): Promise<PageDisposition> => {
@@ -175,16 +178,17 @@ async function reconcilePage(raw: BrainEngine, guard: PhaseFence, phase: WorkerE
       if (!current || current.revision !== snapshot.revision || current.sourceIncarnation !== snapshot.sourceIncarnation) return 'superseded';
       const rows = compile(current.page, slug, sourceId);
       if (!rows) return 'non_authoritative';
-      const revisionMs = revisionTime(current.page);
       const indexed = await indexedRows(tx, sourceId, slug);
-      const now = factIndexDrift(rows, indexed, revisionMs);
+      const now = factIndexDrift(rows, indexed);
       if (now !== 'drift') return now === 'in_sync' ? 'in_sync' : 'non_authoritative';
-      const effective = effectiveFactRows(rows, indexed, revisionMs);
+      const effective = effectiveFactRows(rows, indexed);
       await withCoordinatedWrite(tx, [sourceId], () => applyCanonicalFactRows(tx, effective, slug, sourceId,
         { preserveSourcePrefixes: PRESERVED_SOURCE_PREFIXES }));
       // The projection must leave nothing a re-run would change.
-      if (factIndexDrift(rows, await indexedRows(tx, sourceId, slug), revisionMs) !== 'in_sync') throw new PhaseIntegrityError();
-      return 'repaired';
+      const after = factIndexDrift(rows, await indexedRows(tx, sourceId, slug));
+      if (after !== 'in_sync' && after !== 'unproven_expiry') throw new PhaseIntegrityError();
+      // Repaired, but an index-only expiry it kept still makes the page an exception.
+      return after === 'in_sync' ? 'repaired' : 'non_authoritative';
     });
     return { slug, revision: snapshot.revision, d };
   } catch (error) {
@@ -282,9 +286,10 @@ export async function verifyProtectedExtractFacts(tx: BrainEngine, b: Readonly<W
     const snapshot = await tx.readPageSnapshot(entry.slug, { sourceId: b.sourceId });
     if (!snapshot || snapshot.revision !== entry.revision) continue; // republished: projected atomically
     const desired = compile(snapshot.page, entry.slug, b.sourceId);
-    const drift = desired ? factIndexDrift(desired, await indexedRows(tx, b.sourceId, entry.slug), revisionTime(snapshot.page)) : null;
-    // Proven not projectable at revision R: the fence still cannot be compiled, or a preserved row still blocks it.
-    if (entry.d === 'non_authoritative') { if (drift !== null && drift !== 'blocked') return false; continue; }
+    const drift = desired ? factIndexDrift(desired, await indexedRows(tx, b.sourceId, entry.slug)) : null;
+    // Proven still an exception at revision R: unprojectable fence, a preserved row blocking it, or an index-only expiry.
+    if (entry.d === 'non_authoritative') { if (drift !== null && drift !== 'blocked' && drift !== 'unproven_expiry') return false; continue; }
+    if (drift === 'unproven_expiry') return false; // a DB-side expiry landed since: not proven, not a contradiction
     if (drift !== 'in_sync') throw new PhaseIntegrityError();
   }
   return true;

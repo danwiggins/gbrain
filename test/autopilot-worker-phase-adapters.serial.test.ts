@@ -212,14 +212,16 @@ async function seedDriftSource(sourceId: string, malformed = true) {
   await seedPage(sourceId, 'people/cli', FENCE('| 1 | Fence claim | fact | 1.0 | world | high | 2020-01-01 |  | s |  |'));
   if (malformed) await seedPage(sourceId, 'people/malformed', FENCE('| 1 | Broken row | fact | not-a-number | world | high | 2020-01-01 |  | s |  |'));
   // Index-side bounds at the SAME revision (cross-page supersession, consolidation) are never re-opened.
-  await seedPage(sourceId, 'people/db-bounded', FENCE(`| 1 | Bounded in the index | fact | 1.0 | world | high | 2020-01-01 |  | s |  |
+  if (malformed) await seedPage(sourceId, 'people/db-bounded', FENCE(`| 1 | Bounded in the index | fact | 1.0 | world | high | 2020-01-01 |  | s |  |
 | 2 | Missing beside it | fact | 1.0 | world | high | 2020-01-01 |  | s |  |`), { project: true });
   await coordinated(sourceId, async tx => {
     await tx.insertFacts([{ fact: 'Old stale claim', source: 's', visibility: 'world', row_num: 2, source_markdown_slug: 'people/stale', entity_slug: 'people/stale' }], { source_id: sourceId });
     await tx.insertFacts([{ fact: 'Conversation claim', source: 'cli:conversation', visibility: 'private', row_num: 5, source_markdown_slug: 'people/cli', entity_slug: 'people/cli' }], { source_id: sourceId });
     if (malformed) await tx.insertFacts([{ fact: 'Untouched legacy index row', source: 's', visibility: 'world', row_num: 3, source_markdown_slug: 'people/malformed', entity_slug: 'people/malformed' }], { source_id: sourceId });
-    await tx.executeRaw("UPDATE facts SET expired_at=now(),valid_until=now() WHERE source_id=$1 AND source_markdown_slug='people/db-bounded' AND row_num=1", [sourceId]);
-    await tx.executeRaw("DELETE FROM facts WHERE source_id=$1 AND source_markdown_slug='people/db-bounded' AND row_num=2", [sourceId]); // drift: repaired
+    if (malformed) {
+      await tx.executeRaw("UPDATE facts SET expired_at=now(),valid_until=now() WHERE source_id=$1 AND source_markdown_slug='people/db-bounded' AND row_num=1", [sourceId]);
+      await tx.executeRaw("DELETE FROM facts WHERE source_id=$1 AND source_markdown_slug='people/db-bounded' AND row_num=2", [sourceId]); // drift: repaired
+    }
   });
 }
 
@@ -262,7 +264,8 @@ test('the writer guard refuses the legacy destructive reconcile; the protected a
   const snapshot = await factsSnapshot(f.sourceId);
   const secondJob = await f.schedule();
   const second = await runWorker(f.control, secondJob.id);
-  expect(second.result?.phases.phases).toContainEqual({ phase: 'extract_facts', state: 'ran', disposition: 'complete' });
+  // db-bounded keeps its index-only expiry (provenance unknown): an exception, still provable.
+  expect(second.result?.phases.phases).toContainEqual({ phase: 'extract_facts', state: 'ran', disposition: 'complete_with_exceptions' });
   // A second cycle finds nothing to repair and writes no fact row; the index-side bound stays.
   expect(await factsSnapshot(f.sourceId)).toEqual(snapshot);
   const b2 = await bindingOf(secondJob.id);
@@ -785,27 +788,39 @@ test('extract_atoms: a source flipped private between two atom publications stop
   }
 }, 180_000);
 
-test('extract_facts: index bounds — never moved later, stale ones (older than the page) cleared, newer ones kept', async () => {
+test('extract_facts: index bounds — never moved later, index-only bounds always kept (owner decision), index-only expiry reported as an exception', async () => {
   const f = await fixture();
   await seedPage(f.sourceId, 'people/bounds', FENCE(`| 1 | Fence ends early | fact | 1.0 | world | high | 2020-01-01 | 2025-01-01 | s |  |
 | 2 | Fence ends late | fact | 1.0 | world | high | 2020-01-01 | 2030-01-01 | s |  |
-| 3 | Stale index expiry | fact | 1.0 | world | high | 2020-01-01 |  | s |  |`), { project: true });
+| 3 | Index-only expiry | fact | 1.0 | world | high | 2020-01-01 |  | s |  |
+| 4 | Consolidated earlier claim | fact | 1.0 | world | high | 2018-01-01 |  | s |  |
+| 5 | Future index bound | fact | 1.0 | world | high | 2020-01-01 |  | s |  |`), { project: true });
   await coordinated(f.sourceId, async tx => {
     await tx.executeRaw("UPDATE facts SET valid_until='2030-01-01' WHERE source_id=$1 AND source_markdown_slug='people/bounds' AND row_num=1", [f.sourceId]);
     await tx.executeRaw("UPDATE facts SET valid_until='2025-06-01' WHERE source_id=$1 AND source_markdown_slug='people/bounds' AND row_num=2", [f.sourceId]);
-    // Older than the page's last canonical write: residue, not a later DB-side change.
     await tx.executeRaw("UPDATE facts SET expired_at='2001-01-01' WHERE source_id=$1 AND source_markdown_slug='people/bounds' AND row_num=3", [f.sourceId]);
+    // consolidate.ts: valid_until = the next fact's historical valid_from (a past business date).
+    await tx.executeRaw("UPDATE facts SET valid_until='2019-01-01' WHERE source_id=$1 AND source_markdown_slug='people/bounds' AND row_num=4", [f.sourceId]);
+    // A future-dated bound with no fence counterpart: kept, no automatic clearing.
+    await tx.executeRaw("UPDATE facts SET valid_until='2030-06-01' WHERE source_id=$1 AND source_markdown_slug='people/bounds' AND row_num=5", [f.sourceId]);
   });
+  // A timestamp-only page bump (no re-projection) must change nothing.
+  await coordinated(f.sourceId, tx => tx.executeRaw("UPDATE pages SET updated_at=now()+interval '1 day' WHERE source_id=$1 AND slug='people/bounds'", [f.sourceId]));
   const job = await directClaim(f, 'bounds');
   expect(await f.control.runPhases(job.id, 'bounds')).toMatchObject({ state: 'completed' });
   const rows = await engine.executeRaw<{ row_num: number; until: string | null; expired: boolean }>(`SELECT row_num,to_char(valid_until,'YYYY-MM-DD') AS until,
     expired_at IS NOT NULL AS expired FROM facts WHERE source_id=$1 AND source_markdown_slug='people/bounds' ORDER BY row_num`, [f.sourceId]);
   expect(rows).toEqual([
-    { row_num: 1, until: '2025-01-01', expired: false }, // index 2030 later than fence 2025: drift, moved earlier
+    { row_num: 1, until: '2025-01-01', expired: false }, // index 2030 later than fence 2025: moved earlier
     { row_num: 2, until: '2025-06-01', expired: false }, // index earlier than fence 2030: kept (never later)
-    { row_num: 3, until: null, expired: false },         // stale index-only expiry cleared
+    { row_num: 3, until: null, expired: true },          // index-only expiry: kept, never cleared
+    { row_num: 4, until: '2019-01-01', expired: false }, // consolidated past-dated bound preserved
+    { row_num: 5, until: '2030-06-01', expired: false }, // future-dated index-only bound preserved
   ]);
-  expect(await verifyPhase('extract_facts', await bindingOf(job.id))).toBe(true);
+  const outcome = await outcomeOf(job.id, 'extract_facts');
+  expect(outcome).toMatchObject({ disposition: 'complete_with_exceptions' });
+  expect(outcome!.pages).toEqual([expect.objectContaining({ slug: 'people/bounds', d: 'non_authoritative' })]);
+  expect(await verifyPhase('extract_facts', await bindingOf(job.id))).toBe(true); // still provably index-only-expired
 }, 120_000);
 
 test('extract_facts: a non_authoritative page verifies only while it is still provably unprojectable at its revision', async () => {
