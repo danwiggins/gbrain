@@ -93,6 +93,7 @@ beforeAll(async () => {
     chatInputs.push(content);
     guardSeen.push(hasAIInvocationGuard());
     if (onChat) await onChat(content);
+    if (content.includes('PROPOSE-FAIL')) throw new Error('socket hang up (synthetic transport failure, no usage)');
     const text = reply(content);
     return { text, blocks: [{ type: 'text', text }], stopReason: truncate ? 'length' : 'end', model: MODEL, providerId: 'anthropic',
       usage: { input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, cache_creation_tokens: 0 } } as ChatResult;
@@ -463,6 +464,7 @@ test('propose_takes: disabled switch is a measured skip; budget, unpriced, attem
   const bounded = await f.schedule();
   await runWorker(f.control, bounded.id);
   expect(await outcomeOf(bounded.id, 'propose_takes')).toMatchObject({ disposition: 'backlog' });
+  expect(await readPhaseArtifact(engine, bounded.id, artifactFile('propose_takes', 'item-0'))).toMatchObject({ state: 'attempt_bound', spendUsd: 0 });
   await engine.executeRaw("DELETE FROM extract_atoms_transcript_state WHERE source_id='default'");
   expect(chatCalls).toBe(0);
   // A marker committed by an earlier claim with no frozen result: ambiguous, never re-called in that job.
@@ -657,15 +659,18 @@ test('fencing: a re-claim of the job after permit preparation is refused at the 
   const job = await f.claim('reclaimed');
   // Re-claim lands exactly when the adapter opens its first transaction after the plan exists (the per-cluster gate).
   const own = Object.prototype.hasOwnProperty.call(engine, 'transaction');
-  const prior = (engine as any).transaction; const original = prior.bind(engine); let fired = false;
-  (engine as any).transaction = async (fn: any) => {
+  const prior = (engine as any).transaction; let fired = false;
+  // Receiver preserved: transaction clones inherit this property and must keep their own same-connection nesting.
+  const original = (self: unknown, fn: any) => prior.call(self, fn);
+  (engine as any).transaction = async function (this: unknown, fn: any) {
+    if (this !== engine) return original(this, fn); // a transaction clone's nested call: untouched
     const caller = (new Error().stack ?? '').split('\n')[2] ?? '';
     if (!fired && caller.includes('runProtectedConsolidate')
       && (await engine.executeRaw("SELECT 1 FROM minion_attachments WHERE job_id=$1 AND filename LIKE '%consolidate.plan.json'", [job.id])).length) {
       fired = true;
       await engine.executeRaw("UPDATE minion_jobs SET lock_token='reclaimed-elsewhere',claim_generation=claim_generation+1 WHERE id=$1", [job.id]);
     }
-    return original(fn);
+    return original(this, fn);
   };
   try {
     const result = await f.control.runPhases(job.id, 'reclaimed').catch(error => error);
@@ -721,22 +726,24 @@ test('consolidate: the marking transaction re-validates the target take under th
   const job = await f.claim('vanish');
   // Between the reuse gate and the marking transaction, an authorized publication removes the take from the fence.
   const own = Object.prototype.hasOwnProperty.call(engine, 'transaction');
-  const prior = (engine as any).transaction; const original = prior.bind(engine); let direct = 0; let fired = false;
-  (engine as any).transaction = async (fn: any) => {
+  const prior = (engine as any).transaction; let direct = 0; let fired = false;
+  const original = (self: unknown, fn: any) => prior.call(self, fn);
+  (engine as any).transaction = async function (this: unknown, fn: any) {
+    if (this !== engine) return original(this, fn); // a transaction clone's nested call: untouched
     const caller = (new Error().stack ?? '').split('\n')[2] ?? '';
     if (!fired && caller.includes('runProtectedConsolidate')
       && (await engine.executeRaw("SELECT 1 FROM minion_attachments WHERE job_id=$1 AND filename LIKE '%consolidate.plan.json'", [job.id])).length
       && ++direct === 2) {
       fired = true;
       // What publication's projection does for a fence without the take (body + takes rows), in one canonical write.
-      await original(async (tx: BrainEngine) => {
+      await original(engine, async (tx: BrainEngine) => {
         await tx.executeRaw(`SELECT set_config('gbrain.write_sources','["default"]',true)`);
         await tx.executeRaw("UPDATE pages SET compiled_truth=$1 WHERE source_id='default' AND slug='people/alice-example'",
           [takesFenceBody('| 1 | Unrelated world take | take | world | 0.5 | 2026-01 | s |')]);
         await tx.executeRaw("DELETE FROM takes WHERE claim=$1 AND page_id=(SELECT id FROM pages WHERE source_id='default' AND slug='people/alice-example')", [ALICE_CLAIM]);
       });
     }
-    return original(fn);
+    return original(this, fn);
   };
   try { expect(await f.control.runPhases(job.id, 'vanish')).toMatchObject({ state: 'completed' }); }
   finally { if (own) (engine as any).transaction = prior; else delete (engine as any).transaction; }
@@ -744,4 +751,62 @@ test('consolidate: the marking transaction re-validates the target take under th
   expect(await outcomeOf(job.id, 'consolidate')).toMatchObject({ disposition: 'backlog', exceptions: 1, factsMarked: 0 });
   expect((await factRows(cluster)).every(r => r.consolidated_into === null)).toBe(true);
   expect(await verifyPhase('consolidate', await bindingOf(job.id))).toBe(false);
+}, 120_000);
+
+test('propose_takes: a failed request with unknown billing stays charged and unresolved; a returned malformed answer resolves', async () => {
+  const f = await fixture();
+  const spendOf = async () => Number((await engine.executeRaw<{ c: string | null }>(
+    "SELECT sum(spend_cents)::text AS c FROM mcp_spend_log WHERE client_id=$1 AND operation='propose_takes'", [f.client.clientId]))[0].c ?? 0);
+  const counter = (slug: string) => engine.executeRaw<{ fail_count: number }>(
+    "SELECT fail_count FROM extract_atoms_transcript_state WHERE source_id='default' AND file_path=$1", [`gbrain-protected-propose-attempt:${slug}`]);
+  // 1. Transport failure: no measured usage. The settled estimate stays charged, the attempt stays unresolved.
+  await seedPage('notes/fail', '# Fail\n\nPROPOSE-FAIL prose.');
+  const first = await f.schedule();
+  await runWorker(f.control, first.id);
+  expect(chatCalls).toBe(1);
+  const failed = await readPhaseArtifact<Record<string, any>>(engine, first.id, artifactFile('propose_takes', 'item-0'));
+  const attempt = await readPhaseArtifact<Record<string, any>>(engine, first.id, artifactFile('propose_takes', 'attempt-0'));
+  expect(failed).toMatchObject({ state: 'provider_failed' });
+  expect(failed!.spendUsd).toBe(attempt!.estimateUsd);
+  expect(await spendOf()).toBeCloseTo(Math.round(attempt!.estimateUsd * 1_000_000) / 10_000, 4);
+  expect(await counter('notes/fail')).toEqual([{ fail_count: 1 }]);
+  // The next job never pays again for identical content.
+  const second = await f.schedule();
+  await runWorker(f.control, second.id);
+  expect(chatCalls).toBe(1);
+  expect(await readPhaseArtifact(engine, second.id, artifactFile('propose_takes', 'item-0'))).toMatchObject({ state: 'attempt_bound' });
+  await engine.executeRaw("DELETE FROM extract_atoms_transcript_state WHERE source_id='default'");
+  await engine.executeRaw("DELETE FROM mcp_spend_log WHERE client_id=$1", [f.client.clientId]);
+  await coordinated('default', tx => tx.executeRaw("DELETE FROM pages WHERE source_id='default' AND slug='notes/fail'"));
+  // 2. A returned malformed answer carries measured usage: resolved, reconciled to actual, counter cleared.
+  await seedPage('notes/bad', '# Bad\n\nPROPOSE-BAD prose.');
+  chatCalls = 0;
+  const third = await f.schedule();
+  await runWorker(f.control, third.id);
+  expect(chatCalls).toBe(1);
+  const bad = await readPhaseArtifact<Record<string, any>>(engine, third.id, artifactFile('propose_takes', 'item-0'));
+  const badAttempt = await readPhaseArtifact<Record<string, any>>(engine, third.id, artifactFile('propose_takes', 'attempt-0'));
+  expect(bad).toMatchObject({ state: 'malformed' });
+  expect(bad!.spendUsd).toBeGreaterThan(0);
+  expect(bad!.spendUsd).toBeLessThan(badAttempt!.estimateUsd);
+  expect(await counter('notes/bad')).toEqual([]);
+}, 180_000);
+
+test('consolidate: an unreadable takes fence on the entity page is unpublishable (no take, never re-published)', async () => {
+  await engine.setConfig('cycle.propose_takes.enabled', 'false');
+  const { cluster } = await seedConsolidation();
+  // A body whose takes fence cannot be parsed losslessly (unknown kind); written directly, as legacy content can be.
+  await coordinated('default', tx => tx.putPage('people/alice-example', { type: 'person', title: 'Alice',
+    compiled_truth: takesFenceBody('| 1 | Some claim | nonsense | world | 0.5 | 2026-01 | s |'), timeline: '', frontmatter: {} }, { sourceId: 'default' }));
+  const f = await fixture();
+  for (const token of ['unreadable-1', 'unreadable-2']) {
+    const job = await f.claim(token);
+    expect(await f.control.runPhases(job.id, token)).toMatchObject({ state: 'completed' });
+    expect(await outcomeOf(job.id, 'consolidate')).toMatchObject({ disposition: 'backlog', exceptions: 1, published: 0 });
+    expect(await verifyPhase('consolidate', await bindingOf(job.id))).toBe(false);
+    await engine.executeRaw('DELETE FROM minion_jobs');
+  }
+  expect(await receiptsOf(f.client.clientId)).toEqual([]);
+  expect(await takesOf('people/alice-example')).toEqual([]);
+  expect((await factRows(cluster)).every(r => r.consolidated_into === null)).toBe(true);
 }, 120_000);

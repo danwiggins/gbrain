@@ -514,6 +514,22 @@ stamps.
   outcome transaction. No `extract_receipt` page is written (not migrated, as
   in D1).
 
+- Propose settlement: an attempt resolves (estimate reconciled to actual,
+  counter decremented) only when every request it made returned measured
+  usage; a returned malformed answer does. A timeout, connection error or
+  response without usage keeps the settled estimate charged and the attempt
+  UNRESOLVED (the gateway's heuristic usage is not evidence), so the cross-job
+  bound stops any repeat on identical content. Operator clear, only after
+  checking the provider's own billing for that request (or accepting one more
+  paid call): `DELETE FROM extract_atoms_transcript_state WHERE source_id='<source>'
+  AND file_path='gbrain-protected-propose-attempt:<slug>'`. Spend rows: as D1
+  recorded, `mcp_spend_log.spend_cents` is NUMERIC(12,4) NOT NULL with no
+  CHECK and current readers sum signed values, so reconciliation rows may be
+  negative.
+- Consolidate: an entity page whose takes fence cannot be parsed losslessly is
+  `unpublishable` at the gate (no take is published, the cluster stays backlog)
+  because an unreadable fence proves nothing about existing takes.
+
 ### D4 owner decisions (recorded, built conservatively)
 
 - Consolidate holder: an OAuth principal may only write `holder='world'`
@@ -551,5 +567,12 @@ stamps.
   `gbrain-protected-propose-attempt:` prefix (no cleanup after an edit, as D1).
 - worker-phase-atoms.ts keeps its own copy of the native publish helpers; fold
   it onto worker-phase-native.ts.
+- Take-id renumbering: a fence edit that keeps a row_num but changes its claim
+  leaves `consolidated_into` pointing at a different claim (the verifier then
+  fails closed); record a claim digest fact-side to detect it.
+- Per-attempt input pricing assumes the truncation retry resends the same
+  prompt; price each attempt's own input if the retry ever changes it.
+- No end-to-end test drives a guard refusal through the gateway (the guard is
+  unit-tested), and no test captures the SDK options to prove `maxRetries: 0`.
 - A checkout-backed `default` source is not exercised for consolidate
   (publication goes through the native coordinator's write-through).

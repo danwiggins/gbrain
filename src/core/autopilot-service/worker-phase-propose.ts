@@ -172,16 +172,19 @@ const settleSpend = (tx: BrainEngine, b: Readonly<WorkerExecutionBinding>, usd: 
  * settled with the attempt marker; anything else (a third attempt, a fallback
  * or unpriced model, a larger cap) is refused before it is made.
  */
+/** What the guard observed: attempts admitted, and whether any admitted attempt settled without measured usage. */
+export interface ProposeAttemptLedger { attempts: number; unknownUsage: boolean; }
 export function proposeAttemptGuard(promptBytes: number, estimateUsd: number,
-  overrides: Parameters<typeof costForUsage>[4]): AIInvocationGuard {
+  overrides: Parameters<typeof costForUsage>[4], ledger: ProposeAttemptLedger = { attempts: 0, unknownUsage: false }): AIInvocationGuard {
   let attempts = 0; let admitted = 0;
   return async call => {
     const cost = call.kind === 'chat' ? costForUsage(call.model, promptBytes, call.maxOutputTokens ?? Number.POSITIVE_INFINITY, 'chat', overrides) : null;
     if (cost === null || !Number.isFinite(cost) || attempts >= PROPOSE_ATTEMPTS_PER_PAGE || admitted + cost > estimateUsd + 1e-12) {
       throw new OperationError('budget_exhausted', 'This provider attempt exceeds the attempt budget settled before the call.');
     }
-    attempts++; admitted += cost;
-    return { async settle() { /* spend is reconciled from the BudgetTracker in the fenced record transaction */ } };
+    attempts++; admitted += cost; ledger.attempts++;
+    // A failed request (timeout, connection error) or a response without usage settles null: billing is unknown.
+    return { async settle(usage) { if (usage === null) ledger.unknownUsage = true; } };
   };
 }
 
@@ -318,8 +321,9 @@ export async function runProtectedProposeTakes(raw: BrainEngine, permit: WorkerE
           if (!providerReady) { await refreshGateway(raw); providerReady = true; }
           const before = tracker!.totalSpent;
           let state: ItemState; let proposals: ProposedTake[] = [];
+          const ledger: ProposeAttemptLedger = { attempts: 0, unknownUsage: false };
           try {
-            proposals = await withAIInvocationGuard(proposeAttemptGuard(gate.bytes, gate.estimateUsd, overrides),
+            proposals = await withAIInvocationGuard(proposeAttemptGuard(gate.bytes, gate.estimateUsd, overrides, ledger),
               () => withBudgetTracker(tracker!, () => defaultExtractor({ pagePath: item.slug, pageBody: gate.input.pageBody,
               existingTakes: gate.input.existingTakes, modelHint: s.model, maxTokens: s.maxTokens, retryMaxTokens: s.retryMaxTokens })));
             halt.reset();
@@ -331,9 +335,13 @@ export async function runProtectedProposeTakes(raw: BrainEngine, permit: WorkerE
             else if (error instanceof Error && error.message.startsWith('propose_takes extractor:')) state = 'malformed'; // legacy: retried, never tombstoned
             else { counts.providerFailures++; if (halt.observe(error) !== 'continue') halted = true; state = 'provider_failed'; }
           }
-          const actual = Math.max(0, tracker!.totalSpent - before);
+          // Settlement is known only when every request made returned measured usage (a returned malformed answer
+          // does). Otherwise (timeout, connection error, no usage) the gateway's heuristic is not evidence: keep
+          // the settled estimate charged and the attempt UNRESOLVED, so no later job pays for identical content.
+          const unknown = ledger.unknownUsage;
+          const actual = unknown ? Math.max(gate.estimateUsd, tracker!.totalSpent - before) : Math.max(0, tracker!.totalSpent - before);
           const dedup = gate.input.existingTakes;
-          done = await record(item, { ...base, state, spendUsd: actual }, { estimateUsd: gate.estimateUsd, resolved: true },
+          done = await record(item, { ...base, state, spendUsd: actual }, { estimateUsd: gate.estimateUsd, resolved: !unknown },
             state === 'proposed' || state === 'empty_extraction' ? async tx => {
               if (state === 'empty_extraction') return [await insertProposal(tx, b, item, s,
                 { claim_text: EMPTY_EXTRACTION_TOMBSTONE_TEXT, kind: 'fact', holder: 'brain', weight: 0 }, s.model, dedup, 'rejected')];

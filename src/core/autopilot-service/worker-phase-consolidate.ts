@@ -232,10 +232,13 @@ export async function runProtectedConsolidate(raw: BrainEngine, permit: WorkerEx
           await guard.fence(tx, phase);
           const live = new Map((await liveFacts(tx, b.sourceId, c.facts.map(f => f.id))).map(f => [Number(f.id), f]));
           if (c.facts.filter(f => stillEligible(live.get(f.id), f, c.entity)).length < 2) return { kind: 'superseded' as const };
+          // An unreadable takes fence proves nothing about existing takes: never publish (a new take every cycle).
+          if (await fenceRows(tx, c.pageId) === null) return { kind: 'unpublishable' as const };
           const reuse = await canonicalTake(tx, c);
           return reuse === null ? { kind: 'publish' as const } : { kind: 'reuse' as const, take: reuse };
         });
         if (gate.kind === 'superseded') { done = await record(base); }
+        else if (gate.kind === 'unpublishable') done = await record({ ...base, state: 'unpublishable' });
         else if (gate.kind === 'reuse') take = gate.take;
         else if (!isSafeFenceCellText(c.claim) || c.claim.length > 500) done = await record({ ...base, state: 'unpublishable' });
       }

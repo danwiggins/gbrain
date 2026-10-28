@@ -33,6 +33,13 @@ brain: recompute_emotional_weight is part of every source cycle's plan, so a
 phase-at-a-time re-enable must allow it together with extract_facts (the
 default source also needs resolve_symbol_edges and orphans).
 
+Protected autopilot-cycle jobs now run consolidate and propose_takes for the
+default source: consolidated takes are published as native takes writes and
+proposals stay pending for review (nothing is auto-accepted). Upgrade note for
+a paused brain: allow_phases must now also include consolidate and
+propose_takes before a default-source cycle job is claimed; `gbrain doctor`
+names them among the missing phases while paused.
+
 To qualify this candidate, use the isolated downstream build and test procedures.
 Do not use an upstream install/update command to promote it or treat these source
 changes as approval to issue production credentials.
