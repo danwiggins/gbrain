@@ -854,6 +854,7 @@ export async function buildChecks(
   // enabled-but-never-actually-relaying.
   checks.push(await buildMemorableRelayCheck());
   checks.push(await (await import('./doctor/checks/autopilot-pause.ts')).computeAutopilotPauseCheck(engine)); // B3 pause switch: always reported
+  if (engine) checks.push(await (await import('./doctor/checks/retrieval-readiness.ts')).computeRetrievalReadinessCheck(engine)); // B6 post-migration rebuild backlog
 
   // 2e-bis. Ambient-writeback health (WP6): resolved mode/TTL/visibility +
   // brain audience, installed instruction blocks (receipt vs live probe vs
