@@ -1,14 +1,15 @@
 import { assertAutomaticRetention, currentRetentionDecision, denyManualPurge } from '../retention-policy.ts';
 import { EXTRACTION_CHILD_QUEUE, EXTRACTION_QUEUE, RESERVED_EXTRACTION_PREFIX } from '../autopilot-service/extraction-contract.ts';
 import { OperationError } from '../ops/contract.ts';
-import { assertWorkerQueueRow, lockWorkerQueueCall, prepareWorkerQueueCall, readWorkerQueueCall, workerQueueBinding, workerQueuePredicate,
-  type WorkerControlRow, type WorkerQueueCall, type WorkerQueueScope } from '../autopilot-service/worker-control-authority.ts';
+import { assertWorkerQueueRow, readWorkerQueueCall, workerQueueBinding,
+  type WorkerControlRow, type WorkerQueueScope } from '../autopilot-service/worker-control-authority.ts';
 import { normalizeServiceControlJson } from '../autopilot-service/queue-control.ts';
 import { issueWorkerExecutionPermit, type WorkerExecutionPermit } from '../autopilot-service/worker-extraction-permit.ts';
 import { verifyWorkerTaskCompletion } from '../autopilot-service/worker-completion.ts';
 import { assertGenericJobDomain, assertGenericJobKey, genericAuthorityCasSql, genericJobDomainSql } from './generic-domain.ts';
 import { originalGenericAuthority, type GenericAuthorityRow } from './generic-authority.ts';
 import { lockGenericJobGraph } from './generic-graph.ts';
+import { QueueControlFence } from './queue-control-fence.ts';
 import { recheckGenericCancelSeeds, selectGenericCancelSeeds } from './generic-cancel.ts';
 import { emptyGenericPruneReport, pruneGenericBatch, conservativeGenericRetentionCutoff, type GenericPruneReport } from './generic-retention.ts';
 import { assertReplaySource, captureReplaySource, lockReplayAuthority, REPLAY_SOURCE_TUPLE, type GenericReplaySource } from './generic-replay.ts';
@@ -195,22 +196,15 @@ export class MinionQueue {
   readonly maxSpawnDepth: number;
   readonly maxAttachmentBytes: number;
 
+  private readonly fence: QueueControlFence;
+
   constructor(private engine: BrainEngine, opts: MinionQueueOpts = {}, private readonly workerScope?: WorkerQueueScope) {
     if (workerScope) workerQueueBinding(workerScope); // Reject copied/forged options at runtime.
+    this.fence = new QueueControlFence(engine, workerScope);
     this.maxSpawnDepth = opts.maxSpawnDepth ?? DEFAULT_MAX_SPAWN_DEPTH;
     this.maxAttachmentBytes = opts.maxAttachmentBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES;
   }
 
-  private controlCall(): Promise<WorkerQueueCall | undefined> {
-    return this.workerScope ? prepareWorkerQueueCall(this.workerScope, this.engine) : Promise.resolve(undefined);
-  }
-  /** Row filter for claim, sweeps, parent locks and cancellation discovery.
-   * Without a scope it is the generic domain, never TRUE: a generic worker
-   * started on a private queue name must not claim or sweep private rows. */
-  private controlPredicate(offset: number, alias: '' | 'j' | 'c' | 'p' | 'm' = '') {
-    return this.workerScope ? workerQueuePredicate(this.workerScope, offset, alias)
-      : { sql: genericJobDomainSql(alias || 'minion_jobs'), params: [] as unknown[] };
-  }
   /** Original authority for genericAuthorityCasSql. Scoped calls pass NULL (the
    * native fence is the authority). An unscoped call with no original authority
    * is REFUSED (legacy_authority_missing), never turned into an open CAS. */
@@ -221,78 +215,6 @@ export class MinionQueue {
     }
     return authority;
   }
-  private validateControlTarget(id: number, token?: string): void {
-    if (!this.workerScope) return;
-    if (!Number.isSafeInteger(id) || id <= 0 || token !== undefined && (typeof token !== 'string' || !token || token.length > 255)) {
-      throw new OperationError('invalid_params', 'Invalid protected worker job or lease identity.');
-    }
-    if (token !== undefined) normalizeServiceControlJson(token);
-  }
-  private validateControlDuration(token: string, duration: number): void {
-    if (!this.workerScope) return;
-    if (typeof token !== 'string' || !token || token.length > 255 || !Number.isSafeInteger(duration) || duration < 1000 || duration > 3600000) {
-      throw new OperationError('invalid_params', 'Invalid protected native worker lease.');
-    }
-    normalizeServiceControlJson(token);
-  }
-  private async controlEntry(tx: BrainEngine, call?: WorkerQueueCall, sourceWrite = false): Promise<void> {
-    if (this.workerScope) {
-      if (!call) throw new OperationError('permission_denied', 'Missing native worker transaction authority.');
-      await tx.executeRaw("SELECT set_config('lock_timeout','1000ms',true),set_config('statement_timeout','5000ms',true)");
-      await lockWorkerQueueCall(tx, this.workerScope, call, sourceWrite);
-    }
-  }
-  /** Only native methods without their own transaction use this single wrapper. */
-  private async controlSingle<T>(id: number, lockToken: string | undefined, run: (tx: BrainEngine) => Promise<T>): Promise<T> {
-    if (!this.workerScope) return run(this.engine);
-    this.validateControlTarget(id, lockToken);
-    const call = await this.controlCall();
-    return this.engine.transactionDirect(async tx => {
-      await this.controlEntry(tx, call);
-      await this.controlTarget(tx, call, id, lockToken);
-      return run(tx);
-    });
-  }
-  /** Parent then child, matching the native complete/fail graph lock order. */
-  private async controlTarget(tx: BrainEngine, call: WorkerQueueCall | undefined, id: number,
-    lockToken?: string, completion = false): Promise<void> {
-    if (!this.workerScope) return;
-    this.validateControlTarget(id, lockToken);
-    if (!call) throw new OperationError('permission_denied', 'Missing native worker call.');
-    const scope = this.controlPredicate(1);
-    const [peek] = await tx.executeRaw<{ parent_job_id: number | null }>(
-      `SELECT parent_job_id FROM minion_jobs WHERE id=$1 AND (${scope.sql})`, [id, ...scope.params]);
-    if (!peek) throw new OperationError('permission_denied', 'This job is outside the protected worker scope.');
-    if (peek.parent_job_id != null) {
-      const [parent] = await tx.executeRaw<WorkerControlRow>(`SELECT * FROM minion_jobs WHERE id=$1 AND (${scope.sql}) FOR UPDATE`, [peek.parent_job_id, ...scope.params]);
-      if (!parent) throw new OperationError('permission_denied', 'The job graph crosses its protected worker scope.');
-      await assertWorkerQueueRow(tx, this.workerScope, call, parent);
-    }
-    const [row] = await tx.executeRaw<WorkerControlRow>(`SELECT * FROM minion_jobs WHERE id=$1 AND (${scope.sql}) FOR UPDATE`, [id, ...scope.params]);
-    if (!row) throw new OperationError('permission_denied', 'This job is outside the protected worker scope.');
-    await assertWorkerQueueRow(tx, this.workerScope, call, row, { lockToken, completion });
-    if (row.parent_job_id !== peek.parent_job_id) throw new OperationError('permission_denied', 'The protected job graph changed.');
-  }
-  /** Validate complete native cancellation membership without reading foreign payloads. */
-  private async controlGraph(tx: BrainEngine, call: WorkerQueueCall | undefined, ids: number[]): Promise<void> {
-    if (!this.workerScope) return;
-    if (!call || ids.length > 5000 || new Set(ids).size !== ids.length || ids.some(id => !Number.isSafeInteger(id) || id <= 0)) {
-      throw new OperationError('invalid_params', 'Invalid protected native job graph.');
-    }
-    const members = await tx.executeRaw<{ id: number; parent_job_id: number | null }>(`WITH RECURSIVE tree AS (
-      SELECT id,parent_job_id,0 AS depth FROM minion_jobs WHERE id=ANY($1::int[])
-      UNION ALL SELECT c.id,c.parent_job_id,t.depth+1 FROM minion_jobs c JOIN tree t ON c.parent_job_id=t.id WHERE t.depth<100
-      ) SELECT id,parent_job_id FROM tree LIMIT 5001`, [ids]);
-    const memberIds = members.map(row => row.id);
-    if (members.length > 5000 || new Set(memberIds).size !== members.length) throw new OperationError('worker_control_capacity', 'The native graph needs bounded protected disposition.');
-    const scope = this.controlPredicate(1);
-    const rows = await tx.executeRaw<WorkerControlRow>(`SELECT * FROM minion_jobs WHERE id=ANY($1::int[]) AND (${scope.sql})`, [memberIds, ...scope.params]);
-    if (rows.length !== members.length || ids.some(id => !memberIds.includes(id))) throw new OperationError('permission_denied', 'The native graph crosses its protected worker scope.');
-    for (const row of rows) await assertWorkerQueueRow(tx, this.workerScope, call, row);
-    const externalParents = [...new Set(members.map(row => row.parent_job_id).filter((id): id is number => id != null && !memberIds.includes(id)))];
-    if (externalParents.length) await this.lockParentsOrdered(tx, externalParents.map(parent_job_id => ({ parent_job_id })), call);
-  }
-
   /** Validate the stored object, then CAS these ORIGINAL bytes at mutation.
    * No authority normalization or implicit legacy review is persisted. Renewal
    * keeps both statements on the direct session route with the caller signal.
@@ -307,14 +229,6 @@ export class MinionQueue {
     const row = rows[0];
     if (!row) return null;
     return { queue: row.queue, authority: originalGenericAuthority(row) };
-  }
-
-  /** Generic callers never act as the private authenticated producer (generic-domain.ts).
-   * A protected worker scope IS that producer: its native worker-control fence
-   * (controlEntry/controlTarget/controlGraph) is the authority for its rows, so the
-   * generic domain predicate and original-authority CAS apply only without a scope. */
-  private genericDomainSql(alias = 'minion_jobs'): string {
-    return this.workerScope ? 'TRUE' : genericJobDomainSql(alias);
   }
 
   /** Verify minion_jobs table exists (migration v5+). Call before first operation. */
@@ -1207,9 +1121,9 @@ export class MinionQueue {
     workerLease?: { id: number; lockToken: string } }): Promise<MinionJob[]> {
     if (ids.length === 0) return [];
     if (opts?.workerLease && !this.workerScope) throw new OperationError('permission_denied', 'Worker lease cancellation requires a protected native scope.');
-    const call = await this.controlCall();
-    const scope = this.controlPredicate(4);
-    const descendantsScope = this.controlPredicate(4, 'm');
+    const call = await this.fence.controlCall();
+    const scope = this.fence.controlPredicate(4);
+    const descendantsScope = this.fence.controlPredicate(4, 'm');
     // opts.rootStatuses re-checks each ROOT id's status ATOMICALLY inside the
     // cancel UPDATE's CTE seed. The waiting-TTL sweep passes ['waiting'] to
     // close its SELECT→cancel race: claim() and the sweep both target the
@@ -1226,9 +1140,9 @@ export class MinionQueue {
     const rootStatuses = opts?.rootStatuses ?? null;
     const ownerClientId = opts?.ownerClientId ?? null;
     return this.engine.transaction(async (tx) => {
-      await this.controlEntry(tx, call);
-      if (opts?.workerLease) await this.controlTarget(tx, call, opts.workerLease.id, opts.workerLease.lockToken);
-      await this.controlGraph(tx, call, ids);
+      await this.fence.controlEntry(tx, call);
+      if (opts?.workerLease) await this.fence.controlTarget(tx, call, opts.workerLease.id, opts.workerLease.lockToken);
+      await this.fence.controlGraph(tx, call, ids);
       // Foreign/missing seeds never enter discovery or expose graph domain.
       // A protected worker scope's membership was proven by controlGraph above.
       let authorizedIds = ids;
@@ -1266,7 +1180,7 @@ export class MinionQueue {
           updated_at = now()
          WHERE id IN (SELECT id FROM descendants)
            AND status IN ('waiting','active','delayed','waiting-children','paused')
-           AND ${this.genericDomainSql()}
+           AND ${this.fence.genericDomainSql()}
          RETURNING *`,
         [authorizedIds, opts?.reason ?? null, rootStatuses, ownerClientId, ...scope.params]
       );
@@ -1303,7 +1217,7 @@ export class MinionQueue {
            SELECT $1, 'minions', $2::jsonb
            WHERE EXISTS (
              SELECT 1 FROM minion_jobs
-             WHERE id = $1 AND ${this.genericDomainSql()} AND status NOT IN ('completed','failed','dead','cancelled')
+             WHERE id = $1 AND ${this.fence.genericDomainSql()} AND status NOT IN ('completed','failed','dead','cancelled')
            )`,
           [parentJobId, childDone]
         );
@@ -1314,7 +1228,7 @@ export class MinionQueue {
       for (const parentId of parentIds) {
         await tx.executeRaw(
           `UPDATE minion_jobs SET status = 'waiting', started_at = NULL, updated_at = now()
-           WHERE id = $1 AND ${this.genericDomainSql()} AND status = 'waiting-children'
+           WHERE id = $1 AND ${this.fence.genericDomainSql()} AND status = 'waiting-children'
              AND NOT EXISTS (
                SELECT 1 FROM minion_jobs
                WHERE parent_job_id = $1
@@ -1361,7 +1275,7 @@ export class MinionQueue {
       // "waited > Nh" reason that is factually false. For rows that sat
       // untouched in 'waiting' the two timestamps are equivalent, so the
       // backlog-drain semantics are unchanged.
-      const scope = this.controlPredicate(3);
+      const scope = this.fence.controlPredicate(3);
       const stale = await this.engine.executeRaw<{ id: number }>(
         `SELECT id FROM minion_jobs
           WHERE name = $1 AND status = 'waiting'
@@ -1639,13 +1553,13 @@ export class MinionQueue {
    */
   async claim(lockToken: string, lockDurationMs: number, queue: string, registeredNames: string[]): Promise<MinionJob | null> {
     if (registeredNames.length === 0) return null;
-    this.validateControlDuration(lockToken, lockDurationMs);
-    const call = await this.controlCall();
+    this.fence.validateControlDuration(lockToken, lockDurationMs);
+    const call = await this.fence.controlCall();
     if (!this.workerScope) await assertNoUnreviewedJobs(this.engine);
-    const scope = this.controlPredicate(6);
+    const scope = this.fence.controlPredicate(6);
     const clock = this.workerScope ? 'clock_timestamp()' : 'now()';
     const run = async (engine: BrainEngine) => {
-    await this.controlEntry(engine, call);
+    await this.fence.controlEntry(engine, call);
 
     // Direct (session-mode) pool: claim opens the lock that renewLock then
     // heartbeats. Both must live on a connection the transaction-mode pooler
@@ -1710,11 +1624,11 @@ export class MinionQueue {
    * but will be caught the next one (after re-claim). Never double-handled.
    */
   async handleTimeouts(): Promise<MinionJob[]> {
-    const call = await this.controlCall();
+    const call = await this.fence.controlCall();
     if (!this.workerScope) await assertNoUnreviewedJobs(this.engine);
-    const scope = this.controlPredicate(0);
+    const scope = this.fence.controlPredicate(0);
     return this.engine.transaction(async (tx) => {
-      await this.controlEntry(tx, call);
+      await this.fence.controlEntry(tx, call);
       // #1737: count the timed-out run as a spent attempt (terminal, no retry).
       // Safe against double-count: the worker sweep runs handleStalled ->
       // handleTimeouts -> handleWallClockTimeouts sequentially and awaited, and
@@ -1733,7 +1647,7 @@ export class MinionQueue {
             AND lock_until > now() AND (${scope.sql})`, scope.params
       );
       if (candidates.length === 0) return [];
-      await this.lockParentsOrdered(tx, candidates, call);
+      await this.fence.lockParentsOrdered(tx, candidates, call);
       const rows = await tx.executeRaw<Record<string, unknown>>(
         `UPDATE minion_jobs SET
           status = 'dead',
@@ -1750,7 +1664,7 @@ export class MinionQueue {
               AND timeout_at IS NOT NULL
               AND timeout_at < now()
               AND lock_until > now()
-              AND ${this.genericDomainSql()}
+              AND ${this.fence.genericDomainSql()}
             FOR UPDATE SKIP LOCKED
          )
          RETURNING *`,
@@ -1805,7 +1719,7 @@ export class MinionQueue {
          SELECT $1, 'minions', $2::jsonb
          WHERE EXISTS (
            SELECT 1 FROM minion_jobs
-           WHERE id = $1 AND ${this.genericDomainSql()} AND status NOT IN ('completed','failed','dead','cancelled')
+           WHERE id = $1 AND ${this.fence.genericDomainSql()} AND status NOT IN ('completed','failed','dead','cancelled')
          )`,
         [parentJobId, childDone]
       );
@@ -1815,7 +1729,7 @@ export class MinionQueue {
     for (const parentId of [...parentIds].sort((a, b) => a - b)) {
       await tx.executeRaw(
         `UPDATE minion_jobs SET status = 'waiting', started_at = NULL, updated_at = now()
-         WHERE id = $1 AND ${this.genericDomainSql()} AND status = 'waiting-children'
+         WHERE id = $1 AND ${this.fence.genericDomainSql()} AND status = 'waiting-children'
            AND NOT EXISTS (
              SELECT 1 FROM minion_jobs
              WHERE parent_job_id = $1
@@ -1823,30 +1737,6 @@ export class MinionQueue {
            )`,
         [parentId]
       );
-    }
-  }
-
-  /**
-   * W0 (D5.12): take parent row locks in ASCENDING id order before any child
-   * transition. Matches failJob's parent-first order so the three reapers and
-   * failJob can never deadlock each other on parent/child lock acquisition.
-   */
-  private async lockParentsOrdered(
-    tx: BrainEngine,
-    candidates: Array<{ parent_job_id: number | null }>,
-    call?: WorkerQueueCall,
-  ): Promise<void> {
-    const parentIds = [...new Set(
-      candidates.map(c => c.parent_job_id).filter((p): p is number => p != null),
-    )].sort((a, b) => a - b);
-    if (parentIds.length === 0) return;
-    const scope = this.controlPredicate(1);
-    const parents = await tx.executeRaw<WorkerControlRow>(
-      `SELECT ${this.workerScope ? '*' : 'id'} FROM minion_jobs WHERE id = ANY($1::bigint[]) AND (${scope.sql}) ORDER BY id FOR UPDATE`,
-      [parentIds, ...scope.params]);
-    if (this.workerScope) {
-      if (!call || parents.length !== parentIds.length) throw new OperationError('permission_denied', 'The native job graph exceeds its protected worker scope.');
-      for (const parent of parents) await assertWorkerQueueRow(tx, this.workerScope, call, parent);
     }
   }
 
@@ -1860,11 +1750,11 @@ export class MinionQueue {
    *   timeout_ms null  -> 2 * lockDurationMs * max_stalled
    */
   async handleWallClockTimeouts(lockDurationMs: number): Promise<MinionJob[]> {
-    const call = await this.controlCall();
+    const call = await this.fence.controlCall();
     if (!this.workerScope) await assertNoUnreviewedJobs(this.engine);
-    const scope = this.controlPredicate(1);
+    const scope = this.fence.controlPredicate(1);
     return this.engine.transaction(async (tx) => {
-      await this.controlEntry(tx, call);
+      await this.fence.controlEntry(tx, call);
       // W0 (D5.12): same parents-first discover/lock/kill shape as
       // handleTimeouts; shared tail in killJobs().
       const candidates = await tx.executeRaw<{ id: number; parent_job_id: number | null }>(
@@ -1879,7 +1769,7 @@ export class MinionQueue {
         [lockDurationMs, ...scope.params]
       );
       if (candidates.length === 0) return [];
-      await this.lockParentsOrdered(tx, candidates, call);
+      await this.fence.lockParentsOrdered(tx, candidates, call);
       const rows = await tx.executeRaw<Record<string, unknown>>(
         `UPDATE minion_jobs SET
           status = 'dead',
@@ -1899,7 +1789,7 @@ export class MinionQueue {
                   WHEN timeout_ms IS NOT NULL THEN timeout_ms * 2
                   ELSE COALESCE(lock_duration_ms, $1)::double precision * 2 * GREATEST(max_stalled, 1)
                 END
-              AND ${this.genericDomainSql()}
+              AND ${this.fence.genericDomainSql()}
             FOR UPDATE SKIP LOCKED
          )
          RETURNING *`,
@@ -1928,10 +1818,10 @@ export class MinionQueue {
    */
   async completeJob(id: number, lockToken: string, result?: Record<string, unknown>): Promise<MinionJob | null> {
     if (this.workerScope && result !== undefined) result = normalizeServiceControlJson(result);
-    const call = await this.controlCall();
+    const call = await this.fence.controlCall();
     return this.engine.transaction(async (tx) => {
-      await this.controlEntry(tx, call, true);
-      await this.controlTarget(tx, call, id, lockToken, true);
+      await this.fence.controlEntry(tx, call, true);
+      await this.fence.controlTarget(tx, call, id, lockToken, true);
       if (this.workerScope && call) await verifyWorkerTaskCompletion(this.engine, tx, this.workerScope, call, id, lockToken);
       let originalAuthority: Record<string, unknown> | null = null;
       if (!this.workerScope) {
@@ -1961,7 +1851,7 @@ export class MinionQueue {
       const rows = await tx.executeRaw<Record<string, unknown>>(
         `UPDATE minion_jobs SET status = 'completed', result = $1::jsonb,
           finished_at = now(), lock_token = NULL, lock_until = NULL, updated_at = now()
-         WHERE id = $2 AND ${this.genericDomainSql()} AND status = 'active' AND lock_token = $3
+         WHERE id = $2 AND ${this.fence.genericDomainSql()} AND status = 'active' AND lock_token = $3
            AND ${genericAuthorityCasSql(!!this.workerScope, 4)}
          RETURNING *`,
         [result ?? null, id, lockToken, this.genericCasAuthority(originalAuthority)]
@@ -1979,7 +1869,7 @@ export class MinionQueue {
               tokens_output = tokens_output + $2,
               tokens_cache_read = tokens_cache_read + $3,
               updated_at = now()
-             WHERE id = $4 AND ${this.genericDomainSql()} AND status NOT IN ('completed', 'failed', 'dead', 'cancelled')`,
+             WHERE id = $4 AND ${this.fence.genericDomainSql()} AND status NOT IN ('completed', 'failed', 'dead', 'cancelled')`,
             [completed.tokens_input, completed.tokens_output, completed.tokens_cache_read, completed.parent_job_id]
           );
         }
@@ -1999,7 +1889,7 @@ export class MinionQueue {
            SELECT $1, 'minions', $2::jsonb
            WHERE EXISTS (
              SELECT 1 FROM minion_jobs
-             WHERE id = $1 AND ${this.genericDomainSql()} AND status NOT IN ('completed','failed','dead','cancelled')
+             WHERE id = $1 AND ${this.fence.genericDomainSql()} AND status NOT IN ('completed','failed','dead','cancelled')
            )`,
           [completed.parent_job_id, childDone]
         );
@@ -2010,7 +1900,7 @@ export class MinionQueue {
         // parent in waiting-children forever (v0.15 aggregator fix).
         await tx.executeRaw(
           `UPDATE minion_jobs SET status = 'waiting', started_at = NULL, updated_at = now()
-           WHERE id = $1 AND ${this.genericDomainSql()} AND status = 'waiting-children'
+           WHERE id = $1 AND ${this.fence.genericDomainSql()} AND status = 'waiting-children'
              AND NOT EXISTS (
                SELECT 1 FROM minion_jobs
                WHERE parent_job_id = $1
@@ -2053,10 +1943,10 @@ export class MinionQueue {
     newStatus: 'delayed' | 'failed' | 'dead',
     backoffMs?: number
   ): Promise<MinionJob | null> {
-    const call = await this.controlCall();
+    const call = await this.fence.controlCall();
     return this.engine.transaction(async (tx) => {
-      await this.controlEntry(tx, call);
-      await this.controlTarget(tx, call, id, lockToken);
+      await this.fence.controlEntry(tx, call);
+      await this.fence.controlTarget(tx, call, id, lockToken);
       let originalAuthority: Record<string, unknown> | null = null;
       if (!this.workerScope) {
         const graph = await lockGenericJobGraph(tx, [id], 'worker');
@@ -2087,7 +1977,7 @@ export class MinionQueue {
           finished_at = CASE WHEN $1 IN ('failed', 'dead') THEN now() ELSE NULL END,
           started_at = CASE WHEN $1 = 'delayed' THEN NULL ELSE started_at END,
           lock_token = NULL, lock_until = NULL, updated_at = now()
-         WHERE id = $5 AND ${this.genericDomainSql()} AND status = 'active' AND lock_token = $6
+         WHERE id = $5 AND ${this.fence.genericDomainSql()} AND status = 'active' AND lock_token = $6
            AND ${genericAuthorityCasSql(!!this.workerScope, 7)}
          RETURNING *`,
         [newStatus, errorText, errorText, backoffMs ?? 0, id, lockToken, this.genericCasAuthority(originalAuthority)]
@@ -2117,7 +2007,7 @@ export class MinionQueue {
            SELECT $1, 'minions', $2::jsonb
            WHERE EXISTS (
              SELECT 1 FROM minion_jobs
-             WHERE id = $1 AND ${this.genericDomainSql()} AND status NOT IN ('completed','failed','dead','cancelled')
+             WHERE id = $1 AND ${this.fence.genericDomainSql()} AND status NOT IN ('completed','failed','dead','cancelled')
            )`,
           [failed.parent_job_id, childDone]
         );
@@ -2126,19 +2016,19 @@ export class MinionQueue {
           await tx.executeRaw(
             `UPDATE minion_jobs SET status = 'failed',
               error_text = $1, finished_at = now(), updated_at = now()
-             WHERE id = $2 AND ${this.genericDomainSql()} AND status = 'waiting-children'`,
+             WHERE id = $2 AND ${this.fence.genericDomainSql()} AND status = 'waiting-children'`,
             [`child job ${failed.id} failed: ${errorText}`, failed.parent_job_id]
           );
         } else if (failed.on_child_fail === 'remove_dep') {
           await tx.executeRaw(
-            `UPDATE minion_jobs SET parent_job_id = NULL, updated_at = now() WHERE id = $1 AND ${this.genericDomainSql()}`,
+            `UPDATE minion_jobs SET parent_job_id = NULL, updated_at = now() WHERE id = $1 AND ${this.fence.genericDomainSql()}`,
             [failed.id]
           );
           // After dropping the dep, try to resolve the parent if all OTHER
           // kids are terminal. Terminal set includes 'failed' (v0.15).
           await tx.executeRaw(
             `UPDATE minion_jobs SET status = 'waiting', started_at = NULL, updated_at = now()
-             WHERE id = $1 AND ${this.genericDomainSql()} AND status = 'waiting-children'
+             WHERE id = $1 AND ${this.fence.genericDomainSql()} AND status = 'waiting-children'
                AND NOT EXISTS (
                  SELECT 1 FROM minion_jobs
                  WHERE parent_job_id = $1
@@ -2156,7 +2046,7 @@ export class MinionQueue {
           // via THIS code path still unblocks the parent.
           await tx.executeRaw(
             `UPDATE minion_jobs SET status = 'waiting', started_at = NULL, updated_at = now()
-             WHERE id = $1 AND ${this.genericDomainSql()} AND status = 'waiting-children'
+             WHERE id = $1 AND ${this.fence.genericDomainSql()} AND status = 'waiting-children'
                AND NOT EXISTS (
                  SELECT 1 FROM minion_jobs
                  WHERE parent_job_id = $1
@@ -2207,7 +2097,7 @@ export class MinionQueue {
     errorText: string,
     backoffMs: number,
   ): Promise<MinionJob | null> {
-    return this.controlSingle(id, lockToken, async tx => {
+    return this.fence.controlSingle(id, lockToken, async tx => {
     const original = this.workerScope ? { queue: null, authority: null } : await this.genericMutationSnapshot(id, false, undefined, tx);
     if (!original) return null;
     // cas-null: unscoped missing original authority REFUSES (legacy_authority_missing), never "any row".
@@ -2220,7 +2110,7 @@ export class MinionQueue {
         started_at = NULL,
         lock_token = NULL, lock_until = NULL, updated_at = now()
        WHERE id = $3 AND status = 'active' AND lock_token = $4
-         AND ${this.genericDomainSql()}
+         AND ${this.fence.genericDomainSql()}
          AND ${genericAuthorityCasSql(!!this.workerScope, 5, 6)}
        RETURNING *`,
       [errorText, backoffMs, id, lockToken, this.genericCasAuthority(original.authority), original.queue],
@@ -2233,14 +2123,14 @@ export class MinionQueue {
   /** Update job progress (token-fenced). */
   async updateProgress(id: number, lockToken: string, progress: unknown): Promise<boolean> {
     if (this.workerScope) progress = normalizeServiceControlJson(progress);
-    return this.controlSingle(id, lockToken, async tx => {
+    return this.fence.controlSingle(id, lockToken, async tx => {
     const original = this.workerScope ? { queue: null, authority: null } : await this.genericMutationSnapshot(id, false, undefined, tx);
     if (!original) return false;
     // cas-null: unscoped missing original authority REFUSES (legacy_authority_missing), never "any row".
     const rows = await tx.executeRaw<Record<string, unknown>>(
       `UPDATE minion_jobs SET progress = $1::jsonb, updated_at = now()
        WHERE id = $2 AND status = 'active' AND lock_token = $3
-         AND ${this.genericDomainSql()}
+         AND ${this.fence.genericDomainSql()}
          AND ${genericAuthorityCasSql(!!this.workerScope, 4, 5)}
        RETURNING id`,
       [progress, id, lockToken, this.genericCasAuthority(original.authority), original.queue]
@@ -2268,9 +2158,9 @@ export class MinionQueue {
     opts?: { signal?: AbortSignal },
   ): Promise<boolean> {
     if (opts?.signal?.aborted) throw new DOMException('aborted', 'AbortError');
-    this.validateControlDuration(lockToken, lockDurationMs);
+    this.fence.validateControlDuration(lockToken, lockDurationMs);
     const clock = this.workerScope ? 'clock_timestamp()' : 'now()';
-    return this.controlSingle(id, lockToken, async tx => {
+    return this.fence.controlSingle(id, lockToken, async tx => {
     // Direct (session-mode) pool — see claim(). The heartbeat that keeps a job
     // alive for minutes cannot run on the transaction pooler without periodic
     // CONNECTION_ENDED drops that look like lock-expiry and orphan the job.
@@ -2280,7 +2170,7 @@ export class MinionQueue {
     const rows = await tx.executeRawDirect<Record<string, unknown>>(
       `UPDATE minion_jobs SET lock_until = ${clock} + ($1::double precision * interval '1 millisecond'), updated_at = ${clock}
        WHERE id = $2 AND lock_token = $3 AND status = 'active'
-         AND ${this.genericDomainSql()}
+         AND ${this.fence.genericDomainSql()}
          AND ${genericAuthorityCasSql(!!this.workerScope, 4, 5)}
        RETURNING id`,
       [lockDurationMs, id, lockToken, this.genericCasAuthority(original.authority), original.queue],
@@ -2329,11 +2219,11 @@ export class MinionQueue {
 
   /** Promote delayed jobs whose delay_until has passed. Returns promoted jobs. */
   async promoteDelayed(): Promise<MinionJob[]> {
-    const call = await this.controlCall();
+    const call = await this.fence.controlCall();
     if (!this.workerScope) await assertNoUnreviewedJobs(this.engine);
-    const scope = this.controlPredicate(0);
+    const scope = this.fence.controlPredicate(0);
     const run = async (tx: BrainEngine) => {
-    await this.controlEntry(tx, call);
+    await this.fence.controlEntry(tx, call);
     const rows = await tx.executeRaw<Record<string, unknown>>(
       `UPDATE minion_jobs SET status = 'waiting', delay_until = NULL,
         started_at = NULL,
@@ -2349,9 +2239,9 @@ export class MinionQueue {
 
   /** Detect and handle stalled jobs. Single CTE, no off-by-one. Returns affected jobs. */
   async handleStalled(graceMsOverride?: number): Promise<{ requeued: MinionJob[]; dead: MinionJob[] }> {
-    const call = await this.controlCall();
+    const call = await this.fence.controlCall();
     if (!this.workerScope) await assertNoUnreviewedJobs(this.engine);
-    const scope = this.controlPredicate(1);
+    const scope = this.fence.controlPredicate(1);
     // W0 fix-wave (Tier-1 #4): the dead-letter branch previously emitted NO
     // child_done and never unblocked aggregator parents — a child that died
     // via max-stall stranded its parent in 'waiting-children' forever (the
@@ -2364,7 +2254,7 @@ export class MinionQueue {
     // override; the worker sweep resolves from env/default.
     const graceMs = graceMsOverride ?? resolveStallReclaimGraceMs();
     return this.engine.transaction(async (tx) => {
-      await this.controlEntry(tx, call);
+      await this.fence.controlEntry(tx, call);
       const candidates = await tx.executeRaw<{ id: number; parent_job_id: number | null; stalled_counter: number; max_stalled: number }>(
         `SELECT id, parent_job_id, stalled_counter, max_stalled
            FROM minion_jobs
@@ -2375,7 +2265,7 @@ export class MinionQueue {
       if (candidates.length === 0) return { requeued: [], dead: [] };
       const ids = candidates.map(c => c.id);
       // Only the dead-letter branch touches parents; lock just those, sorted.
-      await this.lockParentsOrdered(
+      await this.fence.lockParentsOrdered(
         tx,
         candidates.filter(c => Number(c.stalled_counter) + 1 >= Number(c.max_stalled)),
         call,
@@ -2392,7 +2282,7 @@ export class MinionQueue {
               AND status = 'active'
               AND lock_until < now() - ($2::double precision * interval '1 millisecond')
               AND stalled_counter + 1 < max_stalled
-              AND ${this.genericDomainSql()}
+              AND ${this.fence.genericDomainSql()}
             FOR UPDATE SKIP LOCKED
          )
          RETURNING *`,
@@ -2410,7 +2300,7 @@ export class MinionQueue {
               AND status = 'active'
               AND lock_until < now() - ($2::double precision * interval '1 millisecond')
               AND stalled_counter + 1 >= max_stalled
-              AND ${this.genericDomainSql()}
+              AND ${this.fence.genericDomainSql()}
             FOR UPDATE SKIP LOCKED
          )
          RETURNING *`,
@@ -2433,10 +2323,10 @@ export class MinionQueue {
       // 30s sweep cadence.
       try {
         if (this.workerScope) {
-          const freshCall = await this.controlCall();
-          const repair = this.controlPredicate(0);
+          const freshCall = await this.fence.controlCall();
+          const repair = this.fence.controlPredicate(0);
           await this.engine.transaction(async tx => {
-            await this.controlEntry(tx, freshCall);
+            await this.fence.controlEntry(tx, freshCall);
             const repaired = await tx.executeRaw<WorkerControlRow>(`UPDATE minion_jobs SET status='waiting',started_at=NULL,updated_at=now()
               WHERE status='waiting-children' AND (${repair.sql}) AND NOT EXISTS (
                 SELECT 1 FROM minion_jobs c WHERE c.parent_job_id=minion_jobs.id
@@ -2577,7 +2467,7 @@ export class MinionQueue {
       return rows.map(rowToInboxMessage);
     };
     if (!this.workerScope) return this.engine.transaction(read);
-    return this.controlSingle(jobId, lockToken, async tx => {
+    return this.fence.controlSingle(jobId, lockToken, async tx => {
       const lockCheck = await tx.executeRaw<{ id: number }>(
         `SELECT id FROM minion_jobs WHERE id = $1 AND lock_token = $2 AND status = 'active'`, [jobId, lockToken]);
       if (lockCheck.length === 0) return [];
@@ -2595,7 +2485,7 @@ export class MinionQueue {
         || Object.keys(tokens).some(key => !['input', 'output', 'cache_read'].includes(key))
         || Object.values(tokens).some(value => !Number.isSafeInteger(value) || value < 0)) throw new OperationError('invalid_params', 'Invalid native token counts.');
     }
-    return this.controlSingle(id, lockToken, async tx => {
+    return this.fence.controlSingle(id, lockToken, async tx => {
     const original = this.workerScope ? { queue: null, authority: null } : await this.genericMutationSnapshot(id, false, undefined, tx);
     if (!original) return false;
     // cas-null: unscoped missing original authority REFUSES (legacy_authority_missing), never "any row".
@@ -2606,7 +2496,7 @@ export class MinionQueue {
         tokens_cache_read = tokens_cache_read + $3,
         updated_at = now()
        WHERE id = $4 AND status = 'active' AND lock_token = $5
-         AND ${this.genericDomainSql()}
+         AND ${this.fence.genericDomainSql()}
          AND ${genericAuthorityCasSql(!!this.workerScope, 6, 7)}
        RETURNING id`,
       [tokens.input ?? 0, tokens.output ?? 0, tokens.cache_read ?? 0, id, lockToken, this.genericCasAuthority(original.authority), original.queue]
@@ -2618,27 +2508,27 @@ export class MinionQueue {
   /** Fixed owner-only context controls. No SQL, credentials or engine escape. */
   async authorizeWorkerExecution(id: number, lockToken: string): Promise<void> {
     if (!this.workerScope) throw new OperationError('permission_denied', 'A protected worker scope is required.');
-    await this.controlSingle(id, lockToken, async () => undefined);
+    await this.fence.controlSingle(id, lockToken, async () => undefined);
   }
   async prepareWorkerExtraction(id: number, lockToken: string): Promise<WorkerExecutionPermit> {
     const scope = this.workerScope;
     if (!scope) throw new OperationError('permission_denied', 'A protected worker scope is required.');
-    this.validateControlTarget(id, lockToken);
-    const call = await this.controlCall();
+    this.fence.validateControlTarget(id, lockToken);
+    const call = await this.fence.controlCall();
     if (!call) throw new OperationError('permission_denied', 'A protected worker call is required.');
     return this.engine.transactionDirect(async tx => {
-      await this.controlEntry(tx, call);
-      await this.controlTarget(tx, call, id, lockToken);
+      await this.fence.controlEntry(tx, call);
+      await this.fence.controlTarget(tx, call, id, lockToken);
       return issueWorkerExecutionPermit(this.engine, tx, scope, call, id, lockToken);
     });
   }
   async readClaimedWorkerJob(id: number, lockToken: string): Promise<MinionJob | null> {
     const scope = this.workerScope;
     if (!scope) throw new OperationError('permission_denied', 'A protected worker scope is required.');
-    this.validateControlTarget(id, lockToken);
-    const call = await this.controlCall();
+    this.fence.validateControlTarget(id, lockToken);
+    const call = await this.fence.controlCall();
     if (!call) throw new OperationError('permission_denied', 'A protected worker call is required.');
-    const where = this.controlPredicate(2);
+    const where = this.fence.controlPredicate(2);
     return this.engine.transaction(async tx => {
       await tx.executeRaw('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
       await tx.executeRaw('SELECT 1');
@@ -2656,7 +2546,7 @@ export class MinionQueue {
     if (!this.workerScope) throw new OperationError('permission_denied', 'A protected worker scope is required.');
     const safe = normalizeServiceControlJson(message);
     const value = typeof safe === 'string' ? safe : JSON.stringify(safe);
-    await this.controlSingle(id, lockToken, async tx => {
+    await this.fence.controlSingle(id, lockToken, async tx => {
       await tx.executeRaw(`UPDATE minion_jobs SET stacktrace=COALESCE(stacktrace,'[]'::jsonb)||to_jsonb($1::text),updated_at=now()
         WHERE id=$2 AND status='active' AND lock_token=$3`, [value, id, lockToken]);
     });
@@ -2664,10 +2554,10 @@ export class MinionQueue {
   async isWorkerJobActive(id: number, lockToken: string): Promise<boolean> {
     const scope = this.workerScope;
     if (!scope) throw new OperationError('permission_denied', 'A protected worker scope is required.');
-    this.validateControlTarget(id, lockToken);
-    const call = await this.controlCall();
+    this.fence.validateControlTarget(id, lockToken);
+    const call = await this.fence.controlCall();
     if (!call) throw new OperationError('permission_denied', 'A protected worker call is required.');
-    const where = this.controlPredicate(2);
+    const where = this.fence.controlPredicate(2);
     return this.engine.transaction(async tx => {
       await tx.executeRaw('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
       await tx.executeRaw('SELECT 1');
@@ -2679,7 +2569,7 @@ export class MinionQueue {
   }
   async releaseWorkerForPause(id: number, lockToken: string): Promise<MinionJob | null> {
     if (!this.workerScope) throw new OperationError('permission_denied', 'A protected worker scope is required.');
-    return this.controlSingle(id, lockToken, async tx => {
+    return this.fence.controlSingle(id, lockToken, async tx => {
       const rows = await tx.executeRaw<Record<string, unknown>>(`UPDATE minion_jobs SET status='delayed',lock_token=NULL,lock_until=NULL,
         delay_until=now()+interval '1 minute',updated_at=now() WHERE id=$1 AND status='active' AND lock_token=$2 RETURNING *`, [id, lockToken]);
       return rows[0] ? rowToMinionJob(rows[0]) : null;
@@ -2692,7 +2582,7 @@ export class MinionQueue {
       return cancelled.find(row => row.id === id) ?? null;
     }
     if (mode !== 'defer') throw new OperationError('invalid_params', 'Invalid quiet-hours worker disposition.');
-    return this.controlSingle(id, lockToken, async tx => {
+    return this.fence.controlSingle(id, lockToken, async tx => {
       const rows = await tx.executeRaw<Record<string, unknown>>(`UPDATE minion_jobs SET status='delayed',lock_token=NULL,lock_until=NULL,
         delay_until=now()+interval '15 minutes',updated_at=now() WHERE id=$1 AND status='active' AND lock_token=$2 RETURNING *`, [id, lockToken]);
       return rows[0] ? rowToMinionJob(rows[0]) : null;
@@ -2756,7 +2646,7 @@ export class MinionQueue {
     // private parent's inbox is never read through this generic surface even
     // with a correct token. Scoped queues have no caller in src/ for this.
     const lockCheck = await this.engine.executeRaw<{ id: number }>(
-      `SELECT id FROM minion_jobs WHERE id = $1 AND lock_token = $2 AND status = 'active' AND ${this.genericDomainSql()}`,
+      `SELECT id FROM minion_jobs WHERE id = $1 AND lock_token = $2 AND status = 'active' AND ${this.fence.genericDomainSql()}`,
       [parentId, lockToken]
     );
     if (lockCheck.length === 0) return [];
