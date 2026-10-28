@@ -25,8 +25,9 @@ export async function openVolunteerRetentionBackend(): Promise<{ engine: BrainEn
     throw new Error('E1 PostgreSQL lane requires the isolated Docker qualification server.');
   }
   const { engine, close } = await isolatedPersistencePostgres(url.toString());
-  const [v] = await engine.executeRaw<{ v: string }>('SHOW server_version');
-  console.log(`E1_BACKEND postgres server_version=${v?.v}`);
+  const [v] = await engine.executeRaw<{ version: string; db: string }>(
+    "SELECT current_setting('server_version') AS version, current_database() AS db");
+  console.log(`E1_BACKEND postgres server_version=${v?.version} database=${v?.db}`);
   return { engine, close };
 }
 
