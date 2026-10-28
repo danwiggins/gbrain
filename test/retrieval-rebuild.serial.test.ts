@@ -1,0 +1,398 @@
+/**
+ * B6 budgeted retrieval rebuild. Real native projection installers, real
+ * gateway accounting and BudgetTracker; ONLY the SDK embed transport is a
+ * fake (no network, synthetic key). PGLite always; PostgreSQL when the
+ * qualification harness supplies DATABASE_URL.
+ */
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { randomUUID } from 'node:crypto';
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PGLiteEngine } from '../src/core/pglite-engine.ts';
+import { PostgresEngine } from '../src/core/postgres-engine.ts';
+import type { BrainEngine } from '../src/core/engine.ts';
+import type { GBrainConfig } from '../src/core/config.ts';
+import { configureGateway, resetGateway, __setEmbedTransportForTests } from '../src/core/ai/gateway.ts';
+import { installPageProjection, projectionChunkInputs, readProjectionSnapshot } from '../src/core/page-state/projections.ts';
+import { tryAcquireDbLock, syncLockId } from '../src/core/db-lock.ts';
+import { embedBackfillLockId } from '../src/core/embed-backfill-lock.ts';
+import { buildRebuildPlan, writePlan, type RebuildDriver } from '../src/core/retrieval-rebuild/plan.ts';
+import { runRebuildWindow, REBUILD_STATUS_KEY, type RunOptions } from '../src/core/retrieval-rebuild/execute.ts';
+import { readReadiness } from '../src/core/retrieval-rebuild/inventory.ts';
+import { configuredProfile, policyTokens, type RebuildProfile } from '../src/core/retrieval-rebuild/profile.ts';
+import { adoptionRefusal, md5, type OldChunkRow } from '../src/core/retrieval-rebuild/adoption.ts';
+import { loadJournal, cumulativeUsd } from '../src/core/retrieval-rebuild/state.ts';
+import { computeRetrievalReadinessCheck } from '../src/commands/doctor/checks/retrieval-readiness.ts';
+import { parseRebuildArgs } from '../src/commands/retrieval-rebuild.ts';
+import { quoteIdentifier, resolveActiveEmbeddingColumnFromEngine } from '../src/core/search/embedding-column.ts';
+import { wrapChunkTextsForStoredMode } from '../src/core/embedding-context.ts';
+import { createNoopPacer, type DbPacer } from '../src/core/db-pacer.ts';
+import { assertSafeE2eDatabaseUrl } from './helpers/db-guard.ts';
+
+const MODEL = 'openai:text-embedding-3-large';
+const PRICE = 0.13; // src/core/embedding-pricing.ts row for MODEL; openai recipe has no chars_per_token -> 4
+const DRIVER: RebuildDriver = { executable: '/synthetic/gbrain', executable_sha256: '0'.repeat(64), source_commit: '1'.repeat(40),
+  source_tree: null, source_tree_clean: true, basis: 'synthetic-test', fingerprint: 'f'.repeat(64) };
+const PAUSED = { autopilot: { pause: { paused: true, reason: 'B6 rebuild window', since: '2026-10-28T00:00:00Z', allow_phases: [] } } } as unknown as GBrainConfig;
+const authored = (body: string) => ({ type: 'note', title: 'Rebuild fixture', compiled_truth: body, timeline: 'Timeline entry for the fixture', frontmatter: {} });
+
+for (const kind of ['pglite', 'postgres'] as const) {
+  const suite = kind === 'postgres' && !process.env.DATABASE_URL ? describe.skip : describe;
+  suite(`${kind}: budgeted retrieval rebuild`, () => {
+    let engine: BrainEngine;
+    let dims = 0;
+    let calls = 0;
+    let texts: string[] = [];
+    let transportDelayMs = 0;
+    const dirs: string[] = [];
+    beforeAll(async () => {
+      engine = kind === 'postgres' ? new PostgresEngine() : new PGLiteEngine();
+      if (kind === 'postgres') assertSafeE2eDatabaseUrl(process.env.DATABASE_URL!);
+      await engine.connect(kind === 'postgres' ? { database_url: process.env.DATABASE_URL! } : {});
+      await engine.initSchema();
+      dims = (await resolveActiveEmbeddingColumnFromEngine(engine)).dimensions;
+    }, 120_000);
+    beforeEach(() => {
+      resetGateway();
+      configureGateway({ embedding_model: MODEL, embedding_dimensions: dims, env: { OPENAI_API_KEY: 'synthetic-no-network' } });
+      calls = 0; texts = []; transportDelayMs = 0;
+      __setEmbedTransportForTests(async ({ values, maxRetries }) => {
+        calls++; texts.push(...values);
+        expect(maxRetries).toBe(0);
+        if (transportDelayMs) await new Promise(r => setTimeout(r, transportDelayMs));
+        return { embeddings: values.map(() => { const v = Array(dims).fill(0); v[calls % dims] = 1; return v; }), usage: { tokens: values.length } } as never;
+      });
+    });
+    afterAll(async () => {
+      __setEmbedTransportForTests(null); resetGateway();
+      for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+      await engine.disconnect();
+    }, 60_000);
+
+    const vector = (seed: number) => { const v = new Float32Array(dims); v[seed % dims] = 0.5; v[(seed + 1) % dims] = 0.25; return v; };
+    const stateDir = () => { const d = mkdtempSync(join(tmpdir(), 'b6-rebuild-')); dirs.push(d); return join(d, 'state'); };
+
+    /** A source in the exact post-migration state: old native chunks WITH
+     * vectors still present, every page unsealed with an activation job. */
+    async function migratedSource(pages: number, opts: { mode?: string; oldModel?: string } = {}) {
+      const sourceId = `rr-${randomUUID().replaceAll('-', '').slice(0, 20)}`;
+      await engine.executeRaw('INSERT INTO sources(id,name) VALUES($1,$1)', [sourceId]);
+      for (let i = 0; i < pages; i++) {
+        await engine.putPage(`page-${i}`, authored(`Distinct science body number ${i} about enzyme kinetics and assay design.`), { sourceId });
+        if (opts.mode) await engine.executeRaw('UPDATE pages SET contextual_retrieval_mode=$3 WHERE source_id=$1 AND slug=$2', [sourceId, `page-${i}`, opts.mode]);
+        const snapshot = (await readProjectionSnapshot(engine, `page-${i}`, sourceId, { allowUnsealed: true }))!;
+        const chunks = projectionChunkInputs(snapshot.snapshot.page, snapshot.maxChunkTokens)
+          .map((c, j) => ({ ...c, embedding: vector(i * 10 + j), model: opts.oldModel ?? MODEL }));
+        await installPageProjection(engine, snapshot, chunks, { seal: true, signature: `${MODEL}:${dims}` });
+      }
+      await engine.executeRaw('UPDATE pages SET text_projection_revision=NULL,embedding_signature=NULL WHERE source_id=$1', [sourceId]);
+      await engine.executeRaw(`INSERT INTO page_projection_jobs(source_incarnation,slug,revision,reason)
+        SELECT s.incarnation,p.slug,p.knowledge_revision,'protocol_activation' FROM pages p JOIN sources s ON s.id=p.source_id WHERE s.id=$1
+        ON CONFLICT(source_incarnation,slug) DO UPDATE SET reason='protocol_activation',revision=EXCLUDED.revision`, [sourceId]);
+      return sourceId;
+    }
+    async function plan(sourceId: string, adopt = false, priceModels: string[] = []) {
+      const dir = stateDir();
+      const { mkdirSync } = await import('node:fs'); mkdirSync(dir);
+      const built = await buildRebuildPlan(engine, { driver: DRIVER, adopt, sources: [sourceId], priceModels });
+      return { dir, built, ...writePlan(dir, built) };
+    }
+    const run = (p: { dir: string; sha256: string }, extra: Partial<RunOptions> = {}) => runRebuildWindow(engine, {
+      stateDir: p.dir, planSha256: p.sha256, maxUsd: 1, maxMinutes: 10, driver: DRIVER, config: PAUSED, ...extra });
+    async function expectedPageUsd(sourceId: string, slug: string, profile: RebuildProfile) {
+      const snapshot = (await readProjectionSnapshot(engine, slug, sourceId, { allowUnsealed: true }))!;
+      const chunks = projectionChunkInputs(snapshot.snapshot.page, snapshot.maxChunkTokens);
+      return policyTokens(wrapChunkTextsForStoredMode(snapshot.snapshot.page, chunks), 4) * PRICE / 1_000_000 + 0 * profile.dimensions;
+    }
+    const activeVectors = async (sourceId: string) => {
+      const col = quoteIdentifier((await resolveActiveEmbeddingColumnFromEngine(engine)).name);
+      const [row] = await engine.executeRaw<{ n: number; ok: number }>(`SELECT count(*)::int AS n, (count(*) FILTER (WHERE c.${col} IS NOT NULL
+          AND vector_dims(c.${col})=$2 AND c.model=$3 AND c.embedded_text_hash=md5(c.chunk_text) AND c.embedded_at IS NOT NULL))::int AS ok
+        FROM content_chunks c JOIN pages p ON p.id=c.page_id WHERE p.source_id=$1`, [sourceId, dims, MODEL]);
+      return row;
+    };
+
+    test('plan is offline: counts, policy price table, create-once receipt; no provider call', async () => {
+      const sourceId = await migratedSource(3);
+      const p = await plan(sourceId, false, ['voyage:voyage-4-large', 'litellm:unpriced-model']);
+      expect(calls).toBe(0);
+      expect(p.built.provider_calls).toBe(0);
+      expect(p.built.totals.targets).toBe(3);
+      expect(p.built.totals.pending_jobs_by_reason).toEqual({ protocol_activation: 3 });
+      expect(p.built.totals.old_vector_chunks).toBe(p.built.totals.old_chunks);
+      expect(p.built.totals.candidate_chunks).toBe(6);
+      const profile = await configuredProfile(engine);
+      let usd = 0; for (let i = 0; i < 3; i++) usd += await expectedPageUsd(sourceId, `page-${i}`, profile);
+      const [configured, voyage, unpriced] = p.built.estimates;
+      expect(configured).toMatchObject({ model: MODEL, configured: true, chars_per_token: 4, price_usd_per_mtok: PRICE });
+      expect(configured.usd_full).toBeCloseTo(usd, 12);
+      expect(voyage).toMatchObject({ chars_per_token: 1, price_usd_per_mtok: 0.12, configured: false });
+      expect(voyage.policy_tokens_full).toBeGreaterThan(configured.policy_tokens_full * 3);
+      expect(unpriced.price_usd_per_mtok).toBeNull();
+      expect(unpriced.price_source).toStartWith('TBD');
+      expect(() => writePlan(p.dir, p.built)).toThrow('already exists');
+      // Nothing changed: still unsealed with the original old vectors.
+      expect((await readReadiness(engine, profile, { sources: [sourceId] })).pending_activation).toBe(3);
+    });
+
+    test('a window rebuilds, pays once per page at the policy price, proves vectors and writes the completion receipt', async () => {
+      const sourceId = await migratedSource(3);
+      const p = await plan(sourceId);
+      const result = await run(p);
+      expect(result.stopReason).toBe('targets_exhausted');
+      expect(calls).toBe(3);
+      const counts = result.receipt.counts as Record<string, number>;
+      expect(counts).toMatchObject({ installed: 3, adopted_chunks: 0, embedded_chunks: 6, provider_dispatches: 3, paid_not_installed: 0 });
+      const spend = result.receipt.spend as Record<string, number>;
+      expect(spend.window_policy_usd).toBeCloseTo(p.built.estimates[0].usd_full!, 12);
+      expect(spend.cumulative_policy_usd).toBeCloseTo(spend.window_policy_usd, 12);
+      expect(spend.unsettled_reservations).toBe(0);
+      expect(await activeVectors(sourceId)).toEqual({ n: 6, ok: 6 });
+      expect(result.readiness).toMatchObject({ ready: true, pending_activation: 0, unverified_chunks: 0, pages_signature_mismatch: 0 });
+      const completion = JSON.parse(readFileSync(result.completion!.path, 'utf8'));
+      expect(completion).toMatchObject({ plan_sha256: p.sha256, adoption: { enabled: false }, retrieval_ready: true,
+        driver: { executable_sha256: DRIVER.executable_sha256, source_commit: DRIVER.source_commit },
+        totals: { pages_installed: 3, adopted_chunks: 0, reembedded_chunks: 6 }, production_gates_passed: [] });
+      expect(completion.database.brain_fingerprint).toMatch(/^[a-f0-9]{64}$/);
+      expect(JSON.parse((await engine.getConfig(REBUILD_STATUS_KEY))!)).toMatchObject({ plan_sha256: p.sha256, complete: true, adoption_enabled: false });
+      await expect(run(p)).rejects.toMatchObject({ code: 'already_complete' });
+      expect(calls).toBe(3);
+    });
+
+    test('hard cap: no dispatch past the cap, cumulative across windows, owner raise continues', async () => {
+      const sourceId = await migratedSource(3);
+      const p = await plan(sourceId);
+      const profile = await configuredProfile(engine);
+      const first = await expectedPageUsd(sourceId, 'page-0', profile);
+      const tiny = await run(p, { maxUsd: first / 2 });
+      expect(tiny.stopReason).toBe('budget_cap');
+      expect(calls).toBe(0);
+      const one = await run(p, { maxUsd: first * 1.5 });
+      expect(one.stopReason).toBe('budget_cap');
+      expect(calls).toBe(1);
+      // The same cap again: the journal carries the spend, nothing more fits.
+      const again = await run(p, { maxUsd: first * 1.5 });
+      expect(again.stopReason).toBe('budget_cap');
+      expect(calls).toBe(1);
+      await expect(run(p, { maxUsd: first })).rejects.toMatchObject({ code: 'budget_exhausted' });
+      const rest = await run(p, { maxUsd: 1 });
+      expect(rest.stopReason).toBe('targets_exhausted');
+      expect(calls).toBe(3);
+      expect(cumulativeUsd(loadJournal(p.dir, p.sha256))).toBeCloseTo(p.built.estimates[0].usd_full!, 12);
+      // A window cap narrower than the remaining plan cap stops that window only.
+      const s2 = await migratedSource(2); const p2 = await plan(s2);
+      const w = await run(p2, { maxUsd: 1, windowMaxUsd: (await expectedPageUsd(s2, 'page-0', profile)) * 1.2 });
+      expect(w.stopReason).toBe('budget_cap'); expect(calls).toBe(4);
+    });
+
+    test('crash after install: the retained installation is never paid again; the open reservation counts as spent', async () => {
+      const sourceId = await migratedSource(2);
+      const p = await plan(sourceId);
+      let crash = true;
+      await expect(run(p, { boundary: name => { if (name === 'after_install' && crash) { crash = false; throw new Error('synthetic crash'); } } }))
+        .rejects.toThrow('synthetic crash');
+      expect(calls).toBe(1);
+      const journal = loadJournal(p.dir, p.sha256);
+      expect(journal.unsettled).toHaveLength(1);
+      expect(journal.unsettledUsd).toBeGreaterThan(0);
+      const resumed = await run(p);
+      expect(resumed.stopReason).toBe('targets_exhausted');
+      expect(calls).toBe(2);
+      expect(resumed.receipt.counts).toMatchObject({ already_ready: 1, installed: 1, provider_dispatches: 1 });
+      expect((resumed.receipt.spend as Record<string, number>).unsettled_reservations).toBe(1);
+      expect(await activeVectors(sourceId)).toEqual({ n: 4, ok: 4 });
+    });
+
+    test('crash after the durable reservation but before dispatch: no provider call, the reservation is never refunded', async () => {
+      const sourceId = await migratedSource(1);
+      const p = await plan(sourceId);
+      await expect(run(p, { boundary: name => { if (name === 'after_reserve') throw new Error('synthetic pre-dispatch crash'); } })).rejects.toThrow();
+      expect(calls).toBe(0);
+      const before = loadJournal(p.dir, p.sha256);
+      expect(before.unsettled).toHaveLength(1);
+      const result = await run(p);
+      expect(calls).toBe(1);
+      expect((result.receipt.spend as Record<string, number>).cumulative_policy_usd).toBeCloseTo(before.unsettledUsd * 2, 12);
+    });
+
+    test('torn journal tail is discarded; a broken chain or another plan refuses', async () => {
+      const sourceId = await migratedSource(1);
+      const p = await plan(sourceId);
+      await run(p, { maxUsd: 1e-12 });
+      appendFileSync(join(p.dir, 'journal.jsonl'), '{"seq":99,"kind":"res');
+      expect(loadJournal(p.dir, p.sha256).tornTail).toBe(true);
+      expect(() => loadJournal(p.dir, 'a'.repeat(64))).toThrow('another plan');
+      const lines = readFileSync(join(p.dir, 'journal.jsonl'), 'utf8').split('\n');
+      writeFileSync(join(p.dir, 'journal.jsonl'), lines[0].replace('"window":1', '"window":7') + '\n' + lines.slice(1).join('\n'));
+      expect(() => loadJournal(p.dir, p.sha256)).toThrow('chain is broken');
+    });
+
+    test('pacing runs before every paid dispatch and never for an already-ready page', async () => {
+      const sourceId = await migratedSource(2);
+      const p = await plan(sourceId);
+      let paced = 0;
+      const noop = createNoopPacer();
+      const pacer: DbPacer = { ...noop, pace: async () => { paced++; } };
+      await run(p, { pacer, maxUsd: (await expectedPageUsd(sourceId, 'page-0', await configuredProfile(engine))) * 1.5 });
+      expect(paced).toBe(1); expect(calls).toBe(1);
+      await run(p, { pacer });
+      expect(paced).toBe(2); expect(calls).toBe(2);
+    });
+
+    test('adoption is OFF by default: eligible old vectors are re-embedded, never reused', async () => {
+      const sourceId = await migratedSource(2);
+      const p = await plan(sourceId);
+      expect(p.built.totals.adoptable_chunks).toBe(4);
+      expect(p.built.estimates[0].policy_tokens_with_adoption).toBeNull();
+      const result = await run(p);
+      expect(calls).toBe(2);
+      expect(result.receipt.counts).toMatchObject({ adopted_chunks: 0, embedded_chunks: 4 });
+    });
+
+    test('adoption ON reuses only fully qualified vectors and counts each refused field', async () => {
+      const sourceId = await migratedSource(5);
+      const pageId = async (slug: string) => (await engine.executeRaw<{ id: number }>('SELECT id FROM pages WHERE source_id=$1 AND slug=$2', [sourceId, slug]))[0].id;
+      await engine.executeRaw("UPDATE content_chunks SET model='openai:text-embedding-3-small' WHERE page_id=$1", [await pageId('page-1')]);
+      await engine.executeRaw('UPDATE content_chunks SET embedded_text_hash=md5(chunk_text || $2) WHERE page_id=$1 AND chunk_index=0', [await pageId('page-2'), 'drift']);
+      await engine.executeRaw("UPDATE content_chunks SET chunk_source='fenced_code' WHERE page_id=$1 AND chunk_index=1", [await pageId('page-3')]);
+      const col = quoteIdentifier((await resolveActiveEmbeddingColumnFromEngine(engine)).name);
+      await engine.executeRaw(`UPDATE content_chunks SET ${col}=NULL WHERE page_id=$1 AND chunk_index=0`, [await pageId('page-4')]);
+      const p = await plan(sourceId, true);
+      expect(p.built.adoption.enabled).toBe(true);
+      expect(p.built.totals.adoption_refusals).toEqual({ position: 1, vector: 1, model: 2, dimensions: 0, text_hash: 1, context: 0 });
+      expect(p.built.totals.adoptable_chunks).toBe(10 - 5);
+      expect(p.built.estimates[0].usd_with_adoption!).toBeLessThan(p.built.estimates[0].usd_full!);
+      const result = await run(p);
+      expect(result.stopReason).toBe('targets_exhausted');
+      expect(calls).toBe(4); // page-0 fully adopted: no dispatch
+      expect(texts).toHaveLength(5);
+      expect(result.receipt.counts).toMatchObject({ adopted_chunks: 5, embedded_chunks: 5,
+        adoption_refusals: { position: 1, vector: 1, model: 2, dimensions: 0, text_hash: 1, context: 0 } });
+      expect(await activeVectors(sourceId)).toEqual({ n: 10, ok: 10 });
+      const completion = JSON.parse(readFileSync(result.completion!.path, 'utf8'));
+      expect(completion.totals).toMatchObject({ adopted_chunks: 5, reembedded_chunks: 5 });
+      expect(completion.adoption).toEqual({ enabled: true });
+    });
+
+    test('adoption refuses a title-wrapped page (context) and a bare old model label', async () => {
+      const titled = await migratedSource(1, { mode: 'title' });
+      const pt = await plan(titled, true);
+      expect(pt.built.totals.adoption_refusals.context).toBe(2);
+      await run(pt);
+      expect(calls).toBe(1);
+      const bare = await migratedSource(1, { oldModel: 'text-embedding-3-large' });
+      const pb = await plan(bare, true);
+      expect(pb.built.totals.adoption_refusals.model).toBe(2);
+    });
+
+    test('adoption refusal is per field (pure check, including dimensions)', () => {
+      const profile = { model: MODEL, dimensions: 8, signature: `${MODEL}:8`, column: { name: 'embedding', type: 'vector', dimensions: 8 },
+        max_chunk_tokens: 300, chunker_version: 1 } as RebuildProfile;
+      const chunk = { chunk_index: 0, chunk_text: 'same text', chunk_source: 'compiled_truth' as const };
+      const good: OldChunkRow = { chunk_index: 0, chunk_source: 'compiled_truth', model: MODEL, embedded_text_hash: md5('same text'),
+        text_md5: md5('same text'), has_vector: true, dims: 8 };
+      expect(adoptionRefusal(chunk, good, profile, null)).toBeNull();
+      expect(adoptionRefusal(chunk, good, profile, 'none')).toBeNull();
+      expect(adoptionRefusal(chunk, undefined, profile, null)).toBe('position');
+      expect(adoptionRefusal(chunk, { ...good, chunk_source: 'timeline' }, profile, null)).toBe('position');
+      expect(adoptionRefusal(chunk, { ...good, has_vector: false }, profile, null)).toBe('vector');
+      expect(adoptionRefusal(chunk, { ...good, model: 'voyage:voyage-4-large' }, profile, null)).toBe('model');
+      expect(adoptionRefusal(chunk, { ...good, dims: 4 }, profile, null)).toBe('dimensions');
+      expect(adoptionRefusal(chunk, { ...good, embedded_text_hash: null }, profile, null)).toBe('text_hash');
+      expect(adoptionRefusal(chunk, { ...good, text_md5: md5('older text') }, profile, null)).toBe('text_hash');
+      expect(adoptionRefusal({ ...chunk, chunk_text: 'new text' }, good, profile, null)).toBe('text_hash');
+      expect(adoptionRefusal(chunk, good, profile, 'title')).toBe('context');
+    });
+
+    test('refuses unless the autopilot pause is engaged without the embed phase', async () => {
+      const sourceId = await migratedSource(1);
+      const p = await plan(sourceId);
+      await expect(run(p, { config: null })).rejects.toMatchObject({ code: 'autopilot_running' });
+      await expect(run(p, { config: { autopilot: { pause: { paused: false } } } as unknown as GBrainConfig })).rejects.toMatchObject({ code: 'autopilot_running' });
+      await expect(run(p, { config: { autopilot: { pause: { paused: true } } } as unknown as GBrainConfig })).rejects.toMatchObject({ code: 'autopilot_pause_invalid' });
+      const embedAllowed = { autopilot: { pause: { ...((PAUSED as unknown as { autopilot: { pause: object } }).autopilot.pause), allow_phases: ['embed'] } } } as unknown as GBrainConfig;
+      await expect(run(p, { config: embedAllowed })).rejects.toMatchObject({ code: 'autopilot_embed_allowed' });
+      expect(calls).toBe(0);
+      expect(existsSync(join(p.dir, 'journal.jsonl'))).toBe(false);
+    });
+
+    test('refuses while a protected writer holds the source or cycle lock', async () => {
+      const sourceId = await migratedSource(1);
+      const p = await plan(sourceId);
+      const held = await tryAcquireDbLock(engine, embedBackfillLockId(sourceId), 5);
+      expect(held).not.toBeNull();
+      try { await expect(run(p)).rejects.toMatchObject({ code: 'writer_lock_held' }); } finally { await held!.release(); }
+      const sync = await tryAcquireDbLock(engine, syncLockId(sourceId), 5);
+      try { await expect(run(p)).rejects.toMatchObject({ code: 'writer_lock_held' }); } finally { await sync!.release(); }
+      expect(calls).toBe(0);
+      const ok = await run(p);
+      expect(ok.stopReason).toBe('targets_exhausted');
+      expect(await tryAcquireDbLock(engine, embedBackfillLockId(sourceId), 5).then(async h => { await h?.release(); return h !== null; })).toBe(true);
+    });
+
+    test('a stale plan refuses: model, database identity, driver and receipt bytes are bound', async () => {
+      const sourceId = await migratedSource(1);
+      const p = await plan(sourceId);
+      resetGateway();
+      configureGateway({ embedding_model: 'openai:text-embedding-3-small', embedding_dimensions: dims, env: { OPENAI_API_KEY: 'synthetic-no-network' } });
+      await expect(run(p)).rejects.toMatchObject({ code: 'plan_stale' });
+      resetGateway();
+      configureGateway({ embedding_model: MODEL, embedding_dimensions: dims, env: { OPENAI_API_KEY: 'synthetic-no-network' } });
+      await expect(run(p, { driver: { ...DRIVER, fingerprint: 'e'.repeat(64) } })).rejects.toMatchObject({ code: 'driver_changed' });
+      await expect(run(p, { planSha256: 'b'.repeat(64) })).rejects.toMatchObject({ code: 'plan_changed' });
+      const extra = `rr-${randomUUID().replaceAll('-', '').slice(0, 20)}`;
+      await engine.executeRaw('INSERT INTO sources(id,name) VALUES($1,$1)', [extra]);
+      await expect(run(p)).rejects.toMatchObject({ code: 'plan_stale' });
+      expect(calls).toBe(0);
+    });
+
+    test('a canonical change after planning is left to the ordinary write path, unpaid', async () => {
+      const sourceId = await migratedSource(2);
+      const p = await plan(sourceId);
+      await engine.putPage('page-1', authored('A newer authored body after the plan.'), { sourceId });
+      const result = await run(p);
+      expect(result.receipt.counts).toMatchObject({ installed: 1, superseded: 1 });
+      expect(calls).toBe(1);
+      expect(result.readiness.pending_jobs_by_reason).toEqual({ canonical_change: 1 });
+    });
+
+    test('abort and time budget end the window without retries', async () => {
+      const sourceId = await migratedSource(3);
+      const p = await plan(sourceId);
+      const aborted = new AbortController(); aborted.abort();
+      expect((await run(p, { signal: aborted.signal })).stopReason).toBe('aborted');
+      expect(calls).toBe(0);
+      transportDelayMs = 30;
+      const timed = await run(p, { maxMinutes: 20 / 60_000 });
+      expect(timed.stopReason).toBe('time_budget');
+      expect(calls).toBeLessThanOrEqual(1);
+    });
+
+    test('doctor retrieval_readiness fails loud on the backlog and reports adoption after completion', async () => {
+      await engine.executeRaw("DELETE FROM sources WHERE id LIKE 'rr-%'");
+      await engine.unsetConfig(REBUILD_STATUS_KEY);
+      const sourceId = await migratedSource(2);
+      const before = await computeRetrievalReadinessCheck(engine);
+      expect(before.status).toBe('fail');
+      expect(before.message).toContain('2 page(s) await the post-migration rebuild');
+      const p = await plan(sourceId, true);
+      await run(p);
+      const after = await computeRetrievalReadinessCheck(engine);
+      expect(after.status).toBe('ok');
+      expect(after.message).toContain('adoption ON, adopted 4, re-embedded 0, complete=true');
+      const col = quoteIdentifier((await resolveActiveEmbeddingColumnFromEngine(engine)).name);
+      await engine.executeRaw(`UPDATE content_chunks SET ${col}=NULL WHERE page_id IN (SELECT id FROM pages WHERE source_id=$1)`, [sourceId]);
+      expect((await computeRetrievalReadinessCheck(engine)).status).toBe('fail');
+    });
+
+    test('CLI argument parser is closed per subcommand', () => {
+      expect(parseRebuildArgs(['plan', '--state-dir', '/x', '--adopt-old-vectors']).flags.has('--adopt-old-vectors')).toBe(true);
+      expect(() => parseRebuildArgs(['plan', '--max-usd', '1'])).toThrow('Unknown plan option');
+      expect(() => parseRebuildArgs(['run', '--adopt-old-vectors'])).toThrow('Unknown run option');
+      expect(() => parseRebuildArgs(['run', '--max-usd'])).toThrow('requires a value');
+      expect(() => parseRebuildArgs(['run', '--max-usd', '1', '--max-usd=2'])).toThrow('Duplicate');
+      expect(() => parseRebuildArgs(['apply'])).toThrow('plan, run or status');
+    });
+  });
+}
