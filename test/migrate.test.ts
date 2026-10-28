@@ -2359,23 +2359,24 @@ describe('v117 — context_volunteer_events_table', () => {
     expect(names).toContain('context_volunteer_events_src_slug_idx');
   });
 
-  test('insert + 90-day purge round-trip (purgeStaleVolunteerEvents)', async () => {
+  test('insert round-trip; the legacy 90-day purge is governed by the volunteer-telemetry class (held by default)', async () => {
     const { insertVolunteerEvents, purgeStaleVolunteerEvents } = await import('../src/core/context/volunteer-events.ts');
     await insertVolunteerEvents(engine, [
       { source_id: 'default', slug: 'people/alice-example', confidence: 0.9, match_arm: 'alias', rationale: 'alias match', channel: 'op' },
       { source_id: 'default', slug: 'projects/acme-example', confidence: 0.8, match_arm: 'title', rationale: 'exact title', channel: 'reflex', session_id: 's1', turn: 3 },
     ]);
-    // Age one row past the TTL, leave the other fresh.
+    // Age one row past the legacy TTL, leave the other fresh.
     await engine.executeRaw(
       `UPDATE context_volunteer_events SET volunteered_at = now() - interval '120 days'
         WHERE slug = 'projects/acme-example'`, [],
     );
-    const purged = await purgeStaleVolunteerEvents(engine, 90);
-    expect(purged).toBe(1);
+    // Retention patch: no raw expiry outside an approved operator window
+    // (approved-window deletion: qualification/volunteer/approved-window.qualification.ts).
+    await expect(purgeStaleVolunteerEvents(engine, 90)).rejects.toMatchObject({ code: 'retention_held' });
     const left = await engine.executeRaw<{ slug: string }>(
-      `SELECT slug FROM context_volunteer_events`, [],
+      `SELECT slug FROM context_volunteer_events ORDER BY slug`, [],
     );
-    expect(left.map(r => r.slug)).toEqual(['people/alice-example']);
+    expect(left.map(r => r.slug)).toEqual(['people/alice-example', 'projects/acme-example']);
   });
 });
 

@@ -11,6 +11,8 @@ import type { BrainEngine } from '../../../core/engine.ts';
 import { REPAIR_SOURCE_CONFIG_SQL } from '../../../core/source-config-sql.ts';
 import { checkLinkSourceCheck } from '../../../core/link-source-check-repair.ts';
 import { loadConfig } from '../../../core/config.ts';
+import { loadRetentionPolicy, retentionDecision } from '../../../core/retention-policy.ts';
+import { VOLUNTEER_EVENTS_TTL_DAYS } from '../../../core/context/volunteer-events.ts';
 import type { ProgressReporter } from '../../../core/progress.ts';
 import type { Check } from '../../doctor.ts';
 
@@ -322,7 +324,7 @@ export async function checkVolunteerChannels(
     // Unscoped shape: no source_id predicate → the composite
     // (source_id, volunteered_at DESC) index can't range-scan and this
     // seq-scans the table. Accepted DELIBERATELY for the local info check
-    // (table is TTL-pruned at 90 days) — do NOT reuse on a hot path.
+    // (unbounded under retention hold; see volunteer_retention) — do NOT reuse on a hot path.
     const scoped = Array.isArray(opts.sourceIds) && opts.sourceIds.length > 0;
     const rows = await engine.executeRaw<{ channel: string; n: string | number; last_fired: string | Date | null }>(
       scoped
@@ -405,6 +407,60 @@ export async function checkVolunteerChannels(
         : `volunteer_channels query failed (info-only check; may or may not be transient): ${msg}`,
       details: { window_days: 7, channels: {} },
     };
+  }
+}
+
+/**
+ * Retention visibility for context_volunteer_events (class
+ * 'volunteer-telemetry'). Under the operator retention policy the default is
+ * hold, so these rows are never deleted until the owner approves a window.
+ * This check makes that growth visible instead of silent: row count, age
+ * span, and how many rows are older than the legacy 90-day window that
+ * older engines purged automatically. Warns only when the class is held AND
+ * rows older than that legacy window exist. Read-only; never deletes.
+ * Local doctor only: a brain-wide count must not reach source-scoped callers.
+ */
+export async function checkVolunteerRetention(engine: BrainEngine): Promise<Check> {
+  const name = 'volunteer_retention';
+  const legacyDays = VOLUNTEER_EVENTS_TTL_DAYS;
+  try {
+    const decision = retentionDecision(loadRetentionPolicy(), 'volunteer-telemetry');
+    const [row] = await engine.executeRaw<{ n: string | number; past_legacy: string | number; past_window: string | number;
+      oldest: string | Date | null; newest: string | Date | null }>(
+      `SELECT count(*)::bigint::text AS n,
+              count(*) FILTER (WHERE volunteered_at < now() - ($1 || ' days')::interval)::bigint::text AS past_legacy,
+              count(*) FILTER (WHERE volunteered_at < now() - ($2 || ' hours')::interval)::bigint::text AS past_window,
+              min(volunteered_at) AS oldest, max(volunteered_at) AS newest
+         FROM context_volunteer_events`,
+      [String(legacyDays), String(decision.hours ?? legacyDays * 24)],
+    );
+    const rows = Number(row?.n ?? 0);
+    const pastLegacy = Number(row?.past_legacy ?? 0);
+    const pastWindow = Number(row?.past_window ?? 0);
+    const iso = (v: string | Date | null | undefined) => (v ? new Date(v).toISOString() : null);
+    const oldest = iso(row?.oldest), newest = iso(row?.newest);
+    const ageDays = oldest ? Math.floor((Date.now() - Date.parse(oldest)) / 86_400_000) : 0;
+    const held = decision.status === 'retention-held';
+    const details = { retention_class: 'volunteer-telemetry', retention_status: decision.status,
+      retention_reason: decision.reason, window_hours: decision.hours ?? null, legacy_window_days: legacyDays,
+      rows, rows_older_than_legacy_window: pastLegacy, rows_older_than_window: held ? null : pastWindow,
+      oldest, newest, oldest_age_days: ageDays };
+    const span = rows ? `${rows} row(s), oldest ${ageDays}d (${oldest}), newest ${newest}` : 'no rows';
+    if (held && pastLegacy > 0) {
+      return { name, status: 'warn', details,
+        message: `context_volunteer_events retention-held (${decision.reason}): ${span}; ${pastLegacy} row(s) are older than the legacy ${legacyDays}-day window and will not be deleted. Owner: approve a 'volunteer-telemetry' window in the operator retention policy, or accept the growth` };
+    }
+    return { name, status: 'ok', details,
+      message: held
+        ? `context_volunteer_events retention-held (${decision.reason}): ${span}; none older than the legacy ${legacyDays}-day window`
+        : `context_volunteer_events approved window ${decision.hours}h: ${span}${pastWindow > 0 ? `; ${pastWindow} row(s) past the window await the next purge phase` : ''}` };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    const tableAbsent = /does not exist|undefined table|no such table|42P01/i.test(msg);
+    return { name, status: 'ok', details: { retention_class: 'volunteer-telemetry' },
+      message: tableAbsent
+        ? 'volunteer-events table not available (pre-v117 brain); nothing to retain'
+        : 'volunteer_retention query failed (info-only; may be transient)' };
   }
 }
 

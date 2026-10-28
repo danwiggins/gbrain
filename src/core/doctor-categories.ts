@@ -213,6 +213,8 @@ export const OPS_CHECK_NAMES: ReadonlySet<string> = new Set([
   'supervisor_niceness',
   'supervisor_singleton',
   'sync_consolidation',
+  // Retention visibility: context_volunteer_events growth under the operator policy.
+  'volunteer_retention',
   'wedged_queue',
   'orphaned_private_queue',
   'worker_oom_loop',

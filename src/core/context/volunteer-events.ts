@@ -11,9 +11,12 @@
  * and unrelated reads match too (false positives); stats output carries the
  * caveat.
  *
- * Retention: rows older than VOLUNTEER_EVENTS_TTL_DAYS are pruned by the
- * dream cycle's purge phase so conversation-adjacent telemetry never grows
- * unbounded. rationale is a deterministic template that may embed the matched
+ * Retention: the 'volunteer-telemetry' class of the root-owned operator
+ * retention policy governs expiry. The shared maintenance boundary
+ * (runRetentionPurge) deletes rows older than the approved window; under hold
+ * (the default) nothing is deleted and the volunteer_retention doctor check
+ * reports the growth. VOLUNTEER_EVENTS_TTL_DAYS is the legacy 90-day window
+ * and confers no authority. rationale is a deterministic template that may embed the matched
  * entity's surface form (which by construction resolved to an existing
  * alias/title/slug) — never free conversation text.
  */
@@ -21,6 +24,7 @@
 import type { BrainEngine } from './../engine.ts';
 import { registerBackgroundWorkDrainer } from '../background-work.ts';
 import { reflexPointerRationale } from './reflex-rationale.ts';
+import { assertAutomaticRetention } from '../retention-policy.ts';
 
 export const VOLUNTEER_EVENTS_TTL_DAYS = 90;
 
@@ -240,26 +244,33 @@ export function _peekPendingVolunteerEventWritesForTests(): number {
 }
 
 /**
- * 90-day GC, called from the dream cycle's purge phase (mirrors
- * purgeStaleCheckpoints). Best-effort: returns 0 on any failure (pre-v117
- * brains have no table yet).
+ * Legacy entry point (days). Same authority as the hours form below: it
+ * deletes nothing unless the shared maintenance boundary admitted an
+ * approved 'volunteer-telemetry' window at least this long.
  */
 export async function purgeStaleVolunteerEvents(
   engine: BrainEngine,
   ttlDays = VOLUNTEER_EVENTS_TTL_DAYS,
 ): Promise<number> {
-  try {
-    const rows = await engine.executeRaw<{ count: string | number }>(
-      `WITH deleted AS (
-         DELETE FROM context_volunteer_events
-         WHERE volunteered_at < now() - ($1 || ' days')::interval
-         RETURNING 1
-       )
-       SELECT count(*)::text AS count FROM deleted`,
-      [String(ttlDays)],
-    );
-    return Number(rows[0]?.count ?? 0);
-  } catch {
-    return 0;
-  }
+  return purgeVolunteerEventsOlderThanHours(engine, ttlDays * 24);
+}
+
+/**
+ * Governed expiry, called only through runRetentionPurge. Hold, a missing
+ * window, or a call outside withAutomaticRetention throws retention_held
+ * before any SQL runs. Database failures propagate (no false zero count);
+ * the caller's engine is the write boundary, as for op_checkpoints.
+ */
+export async function purgeVolunteerEventsOlderThanHours(engine: BrainEngine, hours: number): Promise<number> {
+  assertAutomaticRetention('volunteer-telemetry', hours);
+  const rows = await engine.executeRaw<{ count: string | number }>(
+    `WITH deleted AS (
+       DELETE FROM context_volunteer_events
+       WHERE volunteered_at < now() - ($1 || ' hours')::interval
+       RETURNING 1
+     )
+     SELECT count(*)::text AS count FROM deleted`,
+    [String(hours)],
+  );
+  return Number(rows[0]?.count ?? 0);
 }

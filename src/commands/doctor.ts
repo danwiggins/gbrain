@@ -68,7 +68,7 @@ export {
   pagesUpsertArbiterCheck,
   linkSourceCheckConstraintCheck,
   jsonbIntegrityCheck,
-  checkVolunteerChannels,
+  checkVolunteerChannels, checkVolunteerRetention,
   takesWeightGridCheck,
   childTableOrphansCheck,
   rawProvenanceCheck,
@@ -166,7 +166,7 @@ import {
   pagesUpsertArbiterCheck,
   linkSourceCheckConstraintCheck,
   jsonbIntegrityCheck,
-  checkVolunteerChannels,
+  checkVolunteerChannels, checkVolunteerRetention,
   takesWeightGridCheck,
   childTableOrphansCheck,
   rawProvenanceCheck,
@@ -791,7 +791,7 @@ export async function buildChecks(
   // LOCAL `gbrain doctor` is the primary operator surface for this, so it
   // runs here as well as on the remote report path. Skipped in fs-only mode.
   if (scope === 'all' && engine && !fastMode) {
-    checks.push(await checkVolunteerChannels(engine));
+    checks.push(await checkVolunteerChannels(engine), await checkVolunteerRetention(engine));
   }
 
   // 1c. MEMORY_VERBS v1 usage sidecar health (Cathedral 1, E4). Read-only,

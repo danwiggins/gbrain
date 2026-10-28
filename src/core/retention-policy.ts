@@ -3,7 +3,8 @@ import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync } fr
 import { dirname } from 'node:path';
 import { OperationError } from './ops/contract.ts';
 
-export const RETENTION_CLASSES = ['pages', 'sources', 'source-content', 'checkpoints', 'receipt-history', 'recovery-artifacts', 'audit-history'] as const;
+// 'volunteer-telemetry' = context_volunteer_events. Its own class so no other approval implies it.
+export const RETENTION_CLASSES = ['pages', 'sources', 'source-content', 'checkpoints', 'receipt-history', 'recovery-artifacts', 'audit-history', 'volunteer-telemetry'] as const;
 export type RetentionClass = typeof RETENTION_CLASSES[number];
 export type RetentionPolicy = { version: 1; state: 'hold' } | {
   version: 1; state: 'approved-window'; approval: { record: string; approvedBy: string; approvedAt: string };
