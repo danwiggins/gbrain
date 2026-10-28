@@ -167,15 +167,30 @@ const weights = async (sourceId: string) => Object.fromEntries((await engine.exe
   'SELECT slug,emotional_weight::float8 AS w FROM pages WHERE source_id=$1 ORDER BY slug', [sourceId])).map(r => [r.slug, Number(r.w)]));
 const f32 = (tags: string[], takes: { holder: string; weight: number }[] = []) => Math.fround(computeEmotionalWeight(
   { tags, takes: takes.map(t => ({ ...t, kind: 'take', active: true })) }));
+/**
+ * Takeover AFTER a successful lock refresh: once the armed row is written, the
+ * next heartbeat refresh succeeds and only then is the acquisition token
+ * replaced, so the heartbeat cannot notice it and the next batch's in-transaction
+ * fence is the only thing that can refuse the write.
+ */
 async function installSteal(table: string, column: string, when: string) {
+  await engine.executeRaw('CREATE TABLE IF NOT EXISTS d3_test_armed(x int)');
+  await engine.executeRaw(`CREATE OR REPLACE FUNCTION d3_test_arm() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN
+    IF ${when} THEN INSERT INTO d3_test_armed VALUES (1); END IF; RETURN NEW; END $fn$`);
+  await engine.executeRaw(`CREATE TRIGGER d3_test_arm AFTER UPDATE OF ${column} ON ${table} FOR EACH ROW EXECUTE FUNCTION d3_test_arm()`);
   await engine.executeRaw(`CREATE OR REPLACE FUNCTION d3_test_steal() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN
-    IF ${when} THEN UPDATE gbrain_cycle_locks SET acquisition_token=gen_random_uuid() WHERE id LIKE 'gbrain-cycle%'; END IF;
-    RETURN NEW; END $fn$`);
-  await engine.executeRaw(`CREATE TRIGGER d3_test_steal AFTER UPDATE OF ${column} ON ${table} FOR EACH ROW EXECUTE FUNCTION d3_test_steal()`);
+    IF EXISTS (SELECT 1 FROM d3_test_armed) THEN
+      DELETE FROM d3_test_armed;
+      UPDATE gbrain_cycle_locks SET acquisition_token=gen_random_uuid() WHERE id=NEW.id;
+    END IF; RETURN NEW; END $fn$`);
+  await engine.executeRaw('CREATE TRIGGER d3_test_steal AFTER UPDATE OF ttl_expires_at ON gbrain_cycle_locks FOR EACH ROW EXECUTE FUNCTION d3_test_steal()');
 }
 async function dropSteal(table: string, sourceId: string) {
-  await engine.executeRaw(`DROP TRIGGER IF EXISTS d3_test_steal ON ${table}`);
+  await engine.executeRaw(`DROP TRIGGER IF EXISTS d3_test_arm ON ${table}`);
+  await engine.executeRaw('DROP TRIGGER IF EXISTS d3_test_steal ON gbrain_cycle_locks');
+  await engine.executeRaw('DROP FUNCTION IF EXISTS d3_test_arm()');
   await engine.executeRaw('DROP FUNCTION IF EXISTS d3_test_steal()');
+  await engine.executeRaw('DROP TABLE IF EXISTS d3_test_armed');
   await engine.executeRaw('DELETE FROM gbrain_cycle_locks WHERE id=$1', [cycleLockIdFor(sourceId)]);
 }
 
@@ -272,6 +287,8 @@ test('recompute_emotional_weight: a source above one claim walks bounded windows
     nextAfter: null, evaluated: 1, updated: 1 });
   const b = await bindingOf(second.id);
   expect(await verifyPhase('recompute_emotional_weight', b)).toBe(true);
+  // The first job's walk did not reach the end: its record never proves the phase, even though the state now holds.
+  expect(await verifyPhase('recompute_emotional_weight', await bindingOf(first.id))).toBe(false);
   // The proof covers windows an EARLIER job wrote: drift there is not proven.
   await engine.executeRaw("UPDATE pages SET emotional_weight=0 WHERE source_id=$1 AND slug='notes/w-00000'", [f.sourceId]);
   expect(await verifyPhase('recompute_emotional_weight', b)).toBe(false);
@@ -369,6 +386,8 @@ test('resolve_symbol_edges: a backlog above SYMBOL_CHUNK_LIMIT is bounded per cl
   expect(await outcomeOf(second.id, 'resolve_symbol_edges')).toMatchObject({ disposition: 'complete' });
   expect(await staleChunks('default')).toBe(0);
   expect(await verifyPhase('resolve_symbol_edges', await bindingOf(second.id))).toBe(true);
+  // A backlog record never proves the phase, even once the watermark has drained.
+  expect(await verifyPhase('resolve_symbol_edges', await bindingOf(first.id))).toBe(false);
 }, 300_000);
 
 test('resolve_symbol_edges: a cycle-lock takeover mid-walk refuses every later batch and records nothing', async () => {
