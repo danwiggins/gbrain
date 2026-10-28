@@ -3,5 +3,5 @@
   "compilerOptions": { "noEmit": true },
   "include": [],
   "files": ["./capture.serial.test.ts", "./restore.serial.test.ts", "./restore-postgres.serial.test.ts",
-    "./restore-scenario.ts", "./run-capture.ts", "./run-restore.ts", "../../src/types/image-decoders.d.ts"]
+    "./restore-scenario.ts", "./driver-postgres.serial.test.ts", "./run-capture.ts", "./run-restore.ts", "../../src/types/image-decoders.d.ts"]
 }
