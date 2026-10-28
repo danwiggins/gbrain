@@ -114,17 +114,18 @@ afterAll(async () => {
   for (const [key, value] of Object.entries(priorEnv)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   __setChatTransportForTests(null); __setEmbedTransportForTests(null); restorePacks();
   const step = (name: string) => console.error(`[d4-afterAll] ${new Date().toISOString()} ${name}`);
+  const json = (v: unknown) => JSON.stringify(v, (_k, x) => typeof x === 'bigint' ? String(x) : x);
   // Diagnostics for a shared PostgreSQL database (other suites' rows are visible to this process's consumer).
-  step(`requests ${JSON.stringify(await engine.executeRaw("SELECT state,operation,count(*)::int AS n FROM persistence_requests GROUP BY 1,2 ORDER BY 1,2"))}`);
-  step(`effects ${JSON.stringify(await engine.executeRaw("SELECT kind,state,count(*)::int AS n FROM persistence_effects GROUP BY 1,2 ORDER BY 1,2"))}`);
-  step(`consumer ${JSON.stringify(persistenceConsumerStatus(engine))}`);
+  step(`requests ${json(await engine.executeRaw("SELECT state,operation,count(*)::int AS n FROM persistence_requests GROUP BY 1,2 ORDER BY 1,2"))}`);
+  step(`effects ${json(await engine.executeRaw("SELECT kind,state,count(*)::int AS n FROM persistence_effects GROUP BY 1,2 ORDER BY 1,2"))}`);
+  step(`consumer ${json(persistenceConsumerStatus(engine))}`);
   step('dispose consumer');
   const slow = setInterval(() => { void (async () => {
-    step(`still disposing: consumer ${JSON.stringify(persistenceConsumerStatus(engine))}`);
+    step(`still disposing: consumer ${json(persistenceConsumerStatus(engine))}`);
     try {
-      step(`open effects ${JSON.stringify(await engine.executeRaw("SELECT id,kind,state,updated_at FROM persistence_effects WHERE state IN ('queued','running') ORDER BY id LIMIT 4"))}`);
-      step(`projection jobs ${JSON.stringify(await engine.executeRaw('SELECT count(*)::int AS n FROM page_projection_jobs'))}`);
-      if (BACKEND === 'postgres') step(`activity ${JSON.stringify(await engine.executeRaw(`SELECT state,wait_event_type,wait_event,left(query,160) AS q
+      step(`open effects ${json(await engine.executeRaw("SELECT id,kind,state,updated_at FROM persistence_effects WHERE state IN ('queued','running') ORDER BY id LIMIT 4"))}`);
+      step(`projection jobs ${json(await engine.executeRaw('SELECT count(*)::int AS n FROM page_projection_jobs'))}`);
+      if (BACKEND === 'postgres') step(`activity ${json(await engine.executeRaw(`SELECT state,wait_event_type,wait_event,left(query,160) AS q
         FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid()`))}`);
     } catch (error) { step(`diagnostics failed: ${String(error)}`); }
   })(); }, 15_000);
