@@ -98,7 +98,8 @@ describe('gbrain recovery driver (PGLite)', () => {
     expect(id.code).toBe(0); expect(id.r.status).toBe('identified'); expectFenced(id.r);
     identity = id.r.result;
     expect(identity.schema).toBe('159');
-    expect(id.r.driver).toMatchObject({ executable: process.execPath, executable_sha256: EXE_SHA, basis: 'git-checkout' });
+    expect(id.r.driver).toMatchObject({ executable: process.execPath, executable_sha256: EXE_SHA, basis: 'git-checkout', runtime: 'bun-git-checkout' });
+    expect(id.r.unproven_boundaries).toContain('driver-not-compiled-manifest-bound');
     expect(id.r.driver.source_commit).toMatch(/^[a-f0-9]{40}$/);
     expect(id.r.driver.source_tree).toMatch(/^[a-f0-9]{40}$/);
     expect(typeof id.r.driver.source_tree_clean).toBe('boolean');

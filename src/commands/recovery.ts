@@ -123,7 +123,7 @@ export async function runRecoveryCli(args: string[], write: (text: string) => vo
       : { code: 'error', message: String((error as Error)?.message ?? error).slice(0, 2000) };
   }
   receipt.unproven_boundaries = [...G5_UNPROVEN_BOUNDARIES,
-    ...(receipt.driver?.basis === 'toolchain-manifest' ? [] : ['driver-not-compiled-manifest-bound']),
+    ...(receipt.driver?.runtime === 'bun-compiled' ? [] : ['driver-not-compiled-manifest-bound']),
     ...(receipt.driver?.source_tree_clean === false ? ['driver-source-uncommitted'] : [])];
   let receiptSha: string | null = null;
   if (dir) { try { receiptSha = writeReceipt(dir, receipt); } catch { receipt.status = 'refused'; receipt.refusal ??= { code: 'receipt_write_failed', message: 'Could not write receipt.' }; } }

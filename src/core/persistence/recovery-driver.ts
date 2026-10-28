@@ -106,6 +106,9 @@ export function assertFencedTarget(source: RecoveryLocator, target: RecoveryLoca
 export interface DriverIdentity {
   executable: string; executable_sha256: string; executable_size: number;
   basis: 'toolchain-manifest' | 'git-checkout';
+  /** bun-compiled: the executable IS the artifact. bun-source-archive: the
+   * executable is the bun runtime running an exact staged source archive. */
+  runtime: 'bun-compiled' | 'bun-source-archive' | 'bun-git-checkout';
   source_commit: string; source_tree: string | null; source_tree_clean: boolean | null;
   source_archive_sha256: string | null; manifest: { path: string; sha256: string } | null;
 }
@@ -119,12 +122,13 @@ export function driverIdentity(manifestPath?: string): DriverIdentity {
     let manifest: { build?: Record<string, unknown>; gbrain?: Record<string, unknown> };
     try { manifest = JSON.parse(bytes.toString('utf8')); } catch { refuse('driver_manifest_invalid', 'Driver manifest is not JSON.'); }
     const build = manifest?.build, gbrain = manifest?.gbrain;
-    if (!build || build.runtime !== 'bun-compiled' || typeof gbrain?.source_commit !== 'string' || !/^[a-f0-9]{40}$/.test(gbrain.source_commit)
+    if (!build || (build.runtime !== 'bun-compiled' && build.runtime !== 'bun-source-archive') || typeof gbrain?.source_commit !== 'string' || !/^[a-f0-9]{40}$/.test(gbrain.source_commit)
       || typeof gbrain.source_archive_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(gbrain.source_archive_sha256)) {
       refuse('driver_manifest_invalid', 'Driver manifest lacks compiled build provenance.');
     }
     if (build.artifact_sha256 !== exe.sha256) refuse('driver_artifact_mismatch', 'The executing binary is not the manifest artifact.');
-    return { ...base, basis: 'toolchain-manifest', source_commit: gbrain.source_commit, source_tree: null, source_tree_clean: null,
+    return { ...base, basis: 'toolchain-manifest', runtime: build.runtime as 'bun-compiled' | 'bun-source-archive',
+      source_commit: gbrain.source_commit, source_tree: null, source_tree_clean: null,
       source_archive_sha256: gbrain.source_archive_sha256, manifest: { path: manifestPath, sha256: sha256(bytes) } };
   }
   const root = resolve(import.meta.dir, '..', '..', '..');
@@ -135,7 +139,7 @@ export function driverIdentity(manifestPath?: string): DriverIdentity {
   if (!commit || !/^[a-f0-9]{40}$/.test(commit) || !tree || !/^[a-f0-9]{40}$/.test(tree) || status?.status !== 0) {
     refuse('driver_identity_unknown', 'Executing driver source identity is unknown; pass --driver-manifest <toolchain MANIFEST.json>.');
   }
-  return { ...base, basis: 'git-checkout', source_commit: commit, source_tree: tree, source_tree_clean: status!.stdout.trim() === '',
+  return { ...base, basis: 'git-checkout', runtime: 'bun-git-checkout', source_commit: commit, source_tree: tree, source_tree_clean: status!.stdout.trim() === '',
     source_archive_sha256: null, manifest: null };
 }
 
