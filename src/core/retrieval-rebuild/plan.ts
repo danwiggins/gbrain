@@ -28,7 +28,9 @@ export interface RebuildPlan {
   sources: string[] | null;
   /** assume_old_context_plain: the owner's recorded assertion that pre-migration
    * vectors were built from raw chunk text (no stored column records it). */
-  adoption: { enabled: boolean; assume_old_context_plain: boolean };
+  adoption: { enabled: boolean; assume_old_context_plain: boolean;
+    /** What the assertion covers: every source with a target in this plan (null when adoption is off). */
+    assertion_scope: { sources: string[]; targets: number } | null };
   /** The configured model's resolved price, bound for every window (drift refuses). */
   price: { model: string; usd_per_mtok: number; source: string; chars_per_token: number };
   totals: InventoryTotals; estimates: ModelEstimate[];
@@ -67,7 +69,8 @@ export async function buildRebuildPlan(engine: BrainEngine, opts: { driver: Rebu
   if (!(configured.price_usd_per_mtok > 0)) throw new OperationError('price_zero', `${profile.model} prices at $0; a USD cap cannot bound it.`);
   return { format: PLAN_FORMAT, generated_at: new Date().toISOString(), provider_calls: 0, driver: opts.driver, database, profile,
     sources: opts.sources?.length ? [...opts.sources].sort() : null,
-    adoption: { enabled: opts.adopt, assume_old_context_plain: opts.adopt && opts.assumeOldContextPlain === true },
+    adoption: { enabled: opts.adopt, assume_old_context_plain: opts.adopt && opts.assumeOldContextPlain === true,
+      assertion_scope: opts.adopt ? { sources: [...new Set(inventory.targets.map(t => t[0]))].sort(), targets: inventory.targets.length } : null },
     price: { model: profile.model, usd_per_mtok: configured.price_usd_per_mtok, source: configured.price_source, chars_per_token: configured.chars_per_token },
     totals: inventory.totals, estimates, targets_sha256: digest(inventory.targets), targets: inventory.targets,
     notes: [

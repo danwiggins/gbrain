@@ -15,7 +15,7 @@
  * canonical write then wins the installer CAS and that page is reported
  * paid_not_installed.
  */
-import { closeSync, fsyncSync, openSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, fsyncSync, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import type { BrainEngine } from '../engine.ts';
@@ -46,13 +46,16 @@ export async function liveWriterLocks(engine: BrainEngine, sourceIds: readonly s
   return rows.map(r => r.id);
 }
 
-export interface HeldLocks { handles: DbLockHandle[]; release(): Promise<void>; refresh(signal?: AbortSignal): Promise<boolean> }
+export interface HeldLocks { handles: DbLockHandle[]; release(): Promise<void>; refresh(signal?: AbortSignal): Promise<boolean>;
+  /** Issue time of the first acquisition: the freshness clock starts here, never later. */
+  acquiredAt: number }
 
 export async function acquireRebuildLocks(engine: BrainEngine, sourceIds: readonly string[]): Promise<HeldLocks> {
   const ids = [...new Set(sourceIds)].sort();
   const live = await liveWriterLocks(engine, ids);
   if (live.length) throw new OperationError('writer_lock_held', `A protected writer holds ${live.join(', ')}; wait for it or stop it first.`);
   const handles: DbLockHandle[] = [];
+  const acquiredAt = Date.now();
   const release = async () => { for (const h of handles.splice(0).reverse()) { try { await h.release(); } catch { /* TTL backstop */ } } };
   try {
     for (const id of ids) {
@@ -61,40 +64,63 @@ export async function acquireRebuildLocks(engine: BrainEngine, sourceIds: readon
       handles.push(handle);
     }
   } catch (error) { await release(); throw error; }
-  return { handles, release, refresh: async (signal?: AbortSignal) => {
+  return { handles, release, acquiredAt, refresh: async (signal?: AbortSignal) => {
     for (const h of handles) if (!await h.refresh({ signal })) return false;
     return true;
   } };
 }
 
-export interface LockHeartbeat { readonly signal: AbortSignal; lost(): boolean; lastOk(): number; stop(): void }
+export interface LockHeartbeat { readonly signal: AbortSignal; lost(): boolean;
+  /** Issue time of the last successful refresh (or of the acquisition). */
+  lastOk(): number;
+  /** Clears the interval and awaits an in-flight tick, so locks are released after it. */
+  stop(): Promise<void> }
 
 /** Ref'd interval: the process stays alive while it is armed, like embed.ts's lock heartbeat. */
 export function startLockHeartbeat(locks: HeldLocks, opts: { intervalMs?: number; tickTimeoutMs?: number } = {}): LockHeartbeat {
   const abort = new AbortController();
-  let last = Date.now(), lost = false, inFlight = false;
+  let last = locks.acquiredAt, lost = false, inFlight: Promise<void> | null = null;
   const fail = () => { lost = true; abort.abort(new OperationError('lock_lost', 'A rebuild source lock could not be refreshed.')); };
   const tick = async () => {
-    if (inFlight || lost) return;
-    inFlight = true;
+    const issued = Date.now();
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(), opts.tickTimeoutMs ?? 30_000);
     try {
       const ok = await Promise.race([locks.refresh(timeout.signal),
         new Promise<boolean>(resolve => timeout.signal.addEventListener('abort', () => resolve(false), { once: true }))]);
-      if (ok) last = Date.now(); else fail();
-    } catch { fail(); } finally { clearTimeout(timer); inFlight = false; }
+      if (ok) last = issued; else fail();
+    } catch { fail(); } finally { clearTimeout(timer); }
   };
-  const interval = setInterval(() => { void tick(); }, opts.intervalMs ?? Math.floor(LOCK_TTL_MS / 3));
-  return { signal: abort.signal, lost: () => lost, lastOk: () => last, stop: () => clearInterval(interval) };
+  const interval = setInterval(() => {
+    if (inFlight || lost) return;
+    inFlight = tick().finally(() => { inFlight = null; });
+  }, opts.intervalMs ?? Math.floor(LOCK_TTL_MS / 3));
+  return { signal: abort.signal, lost: () => lost, lastOk: () => last,
+    stop: async () => { clearInterval(interval); if (inFlight) await inFlight; } };
 }
 
-/** O_EXCL run lock on the state directory: one execution per journal. */
+function staleHint(path: string): string {
+  let holder: { pid?: unknown; host?: unknown } = {};
+  try { holder = JSON.parse(readFileSync(path, 'utf8')); } catch { /* unreadable: say so below */ }
+  const base = `${path} exists: another run holds this state directory, or a crashed run left it.`;
+  if (holder.host !== hostname() || !Number.isSafeInteger(holder.pid)) {
+    return `${base} It was written on another host or is unreadable; verify no run is active there, then remove it.`;
+  }
+  try { process.kill(holder.pid as number, 0); return `${base} Its pid ${holder.pid} is alive on this host: a run is active.`; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EPERM') return `${base} Its pid ${holder.pid} exists on this host (another user): treat it as active.`;
+    return `${base} Its pid ${holder.pid} is NOT running on this host: the lock is stale; remove it after checking the journal.`;
+  }
+}
+
+/** O_EXCL run lock on the state directory: one execution per journal. Never
+ * taken over automatically; a stale lock is diagnosed (pid liveness on the
+ * same host) and left for the operator. */
 export function acquireStateLock(dir: string): { release(): void } {
   const path = join(dir, 'run.lock');
   let fd: number;
   try { fd = openSync(path, 'wx', 0o600); }
-  catch { throw new OperationError('state_locked', `${path} exists: another run holds this state directory, or a crashed run left it. Verify no run is active, then remove it.`); }
+  catch { throw new OperationError('state_locked', staleHint(path)); }
   try {
     const bytes = Buffer.from(JSON.stringify({ pid: process.pid, host: hostname(), started_at: new Date().toISOString() }) + '\n');
     writeSync(fd, bytes); fsyncSync(fd);

@@ -57,7 +57,7 @@ export interface RunOptions {
 }
 type Outcome = 'installed' | 'already_ready' | 'superseded' | 'paid_not_installed' | 'ambiguous_attempt';
 interface Counts { installed: number; already_ready: number; superseded: number; paid_not_installed: number; ambiguous_attempt: number;
-  ambiguous_retried: number; adopted_chunks: number; embedded_chunks: number; adoption_refusals: AdoptionRefusals; provider_dispatches: number }
+  ambiguous_retried: number; ambiguous_resolved: number; adopted_chunks: number; embedded_chunks: number; adoption_refusals: AdoptionRefusals; provider_dispatches: number }
 
 const refuse = (code: string, message: string): never => { throw new OperationError(code, message); };
 const finite = (n: unknown, max: number) => typeof n === 'number' && Number.isFinite(n) && n > 0 && n <= max;
@@ -66,13 +66,31 @@ interface Ctx { engine: BrainEngine; plan: RebuildPlan; planSha: string; profile
   tracker: BudgetTracker; cap: number; cpt: number; pacer: DbPacer; opts: RunOptions; counts: Counts;
   heartbeat: LockHeartbeat; signal: AbortSignal; sources: string[]; ambiguous: Map<number, ReturnType<typeof openReservations>> }
 
-/** Re-proven before every paid dispatch: lock freshness, pause switch, no live cycle/sync writer. */
-async function dispatchGate(ctx: Ctx): Promise<StopReason | null> {
-  if (ctx.heartbeat.lost() || Date.now() - ctx.heartbeat.lastOk() >= (ctx.opts.lockTtlMs ?? LOCK_TTL_MS)) return 'lock_lost';
+/** Re-proven before every seal and before EVERY provider send: lock (freshness
+ * only for spend), pause switch, no live cycle/sync writer, operator abort. */
+async function dispatchGate(ctx: Ctx, opts: { freshness?: boolean } = {}): Promise<StopReason | null> {
+  if (ctx.heartbeat.lost()) return 'lock_lost';
+  if (opts.freshness !== false && Date.now() - ctx.heartbeat.lastOk() >= (ctx.opts.lockTtlMs ?? LOCK_TTL_MS)) return 'lock_lost';
   try { assertRebuildPause(ctx.opts.readConfig ? ctx.opts.readConfig() : ctx.opts.config); } catch { return 'autopilot_unpaused'; }
   if ((await liveWriterLocks(ctx.engine, ctx.sources)).length) return 'writer_active';
   if (ctx.opts.signal?.aborted) return 'aborted';
   return null;
+}
+
+/** Thrown by the per-send hook: the gate refused before that send. */
+class GateStop extends Error { constructor(readonly reason: StopReason) { super(`dispatch gate: ${reason}`); } }
+
+/** Settlements never go below the reservation (the policy figure is the floor). */
+const settleUsd = (actual: number, estimate: number) => Math.max(actual, estimate);
+
+/** A page whose open reservation is now moot (installed by any path, superseded
+ * or deleted) retires it at its full estimate, so completion can be proven. */
+function retireOpen(ctx: Ctx, pageId: number, installed: boolean, reason: string): void {
+  const open = ctx.ambiguous.get(pageId);
+  if (!open?.length) return;
+  for (const r of open) appendJournal(ctx.journal, { kind: 'settle', plan_sha256: ctx.planSha, window: ctx.window, reserve_seq: r.seq,
+    actual_usd: r.estimate_usd, installed, error: reason });
+  ctx.ambiguous.delete(pageId); ctx.counts.ambiguous_resolved++;
 }
 
 async function pageRow(engine: BrainEngine, sourceId: string, slug: string) {
@@ -86,7 +104,7 @@ async function pageRow(engine: BrainEngine, sourceId: string, slug: string) {
 }
 
 /** Keyless native projection rebuild of one activation-held page. */
-async function rebuildProjection(ctx: Ctx, target: PlanTarget): Promise<{ adopted: number; chunks: number } | 'superseded'> {
+async function rebuildProjection(ctx: Ctx, target: PlanTarget): Promise<{ adopted: number; chunks: number } | 'superseded' | StopReason> {
   const [sourceId, slug, pageId, revision] = target;
   const prepared = await ctx.engine.transaction(async tx => {
     await tx.lockPageKeys([{ sourceId, slug }]);
@@ -103,6 +121,9 @@ async function rebuildProjection(ctx: Ctx, target: PlanTarget): Promise<{ adopte
     chunks = result.chunks; adopted = result.adopted;
     for (const [field, n] of Object.entries(result.refusals)) ctx.counts.adoption_refusals[field as keyof AdoptionRefusals] += n;
   }
+  // Sealing is free but still a derived write: no seal once the window lost its guard.
+  const gate = await dispatchGate(ctx, { freshness: false });
+  if (gate) return gate;
   try {
     // The installer CAS binds the exact old chunk set (identity, text, embedding
     // completion state) read above, so an adopted vector is the one qualified.
@@ -117,26 +138,31 @@ async function rebuildProjection(ctx: Ctx, target: PlanTarget): Promise<{ adopte
 
 async function rebuildTarget(ctx: Ctx, target: PlanTarget): Promise<Outcome | StopReason> {
   const [sourceId, slug, pageId, revision] = target;
+  const superseded = (): Outcome => { retireOpen(ctx, pageId, false, 'retired_superseded'); return 'superseded'; };
   const row = await pageRow(ctx.engine, sourceId, slug);
-  if (!row || row.deleted || row.id !== pageId || row.rev !== revision) return 'superseded';
+  if (!row || row.deleted || row.id !== pageId || row.rev !== revision) return superseded();
   let projected = false;
   if (row.tpr !== row.rev) {
     const result = await rebuildProjection(ctx, target);
-    if (result === 'superseded') return 'superseded';
+    if (result === 'superseded') return superseded();
+    if (typeof result === 'string') return result;
     projected = true; ctx.counts.adopted_chunks += result.adopted;
     appendJournal(ctx.journal, { kind: 'page', plan_sha256: ctx.planSha, window: ctx.window, page_id: pageId, revision,
       outcome: 'projected', adopted_chunks: result.adopted, chunks: result.chunks });
     await ctx.opts.boundary?.('after_projection');
   }
   const prepared: ProjectionSnapshot | null = await readProjectionSnapshot(ctx.engine, slug, sourceId);
-  if (!prepared || prepared.snapshot.revision !== revision || prepared.snapshot.page.id !== pageId) return 'superseded';
+  if (!prepared || prepared.snapshot.revision !== revision || prepared.snapshot.page.id !== pageId) return superseded();
   const missing = new Set(await unverifiedChunkIndexes(ctx.engine, pageId, ctx.profile));
   const record = (embedded: number) => appendJournal(ctx.journal, { kind: 'page', plan_sha256: ctx.planSha, window: ctx.window,
     page_id: pageId, revision, outcome: 'installed', projected, embedded_chunks: embedded });
   if (!missing.size) {
     const [page] = await ctx.engine.executeRaw<{ sig: string | null }>('SELECT embedding_signature AS sig FROM pages WHERE id=$1', [pageId]);
     if (prepared.chunks.length && page?.sig !== ctx.profile.signature
-      && !await installPageEmbeddings(ctx.engine, prepared, [], ctx.profile.signature)) return 'superseded';
+      && !await installPageEmbeddings(ctx.engine, prepared, [], ctx.profile.signature)) return superseded();
+    // Installed (by an earlier crashed window, adoption or any other path): an
+    // open reservation for it is moot and is retired at its full estimate.
+    retireOpen(ctx, pageId, true, 'retired_installed');
     if (!projected) return 'already_ready';
     record(0);
     return 'installed';
@@ -165,11 +191,19 @@ async function rebuildTarget(ctx: Ctx, target: PlanTarget): Promise<Outcome | St
     chunk_count: chunks.length, policy_tokens: tokens, estimate_usd: estimate });
   await ctx.opts.boundary?.('after_reserve');
   const before = ctx.tracker.totalSpent;
-  let vectors: Float32Array[] | undefined, failure: unknown;
+  let vectors: Float32Array[] | undefined, failure: unknown, sends = 0;
   ctx.counts.provider_dispatches++;
+  // The gate runs before EVERY provider send (each native 100-text group and
+  // each recipe pre-split sub-batch), and each send is journaled first.
+  const beforeSend = async (n: number) => {
+    const stop = await dispatchGate(ctx);
+    if (stop) throw new GateStop(stop);
+    sends++;
+    appendJournal(ctx.journal, { kind: 'send', plan_sha256: ctx.planSha, window: ctx.window, reserve_seq: reserve.seq, page_id: pageId, send: sends, texts: n });
+  };
   try {
     vectors = await withBudgetTracker(ctx.tracker, async () => {
-      const native = nativeMaintenanceEmbedding(prepared);
+      const native = nativeMaintenanceEmbedding(prepared, { beforeSend });
       if (native.signature !== ctx.profile.signature) refuse('embedding_configuration_changed', 'The native route differs from the plan profile.');
       const result = await native.embed(texts, { abortSignal: ctx.signal });
       native.verify();
@@ -179,8 +213,18 @@ async function rebuildTarget(ctx: Ctx, target: PlanTarget): Promise<Outcome | St
   await ctx.opts.boundary?.('after_dispatch');
   const actual = ctx.tracker.totalSpent - before;
   if (failure || !vectors || vectors.length !== chunks.length) {
-    appendJournal(ctx.journal, { kind: 'settle', plan_sha256: ctx.planSha, window: ctx.window, reserve_seq: reserve.seq, actual_usd: actual, installed: false,
-      error: failure instanceof OperationError ? failure.code : failure instanceof BudgetExhausted ? `budget_${failure.reason}` : failure ? 'provider_error' : 'incomplete_batch' });
+    const code = failure instanceof GateStop ? `gate_${failure.reason}` : failure instanceof OperationError ? failure.code
+      : failure instanceof BudgetExhausted ? `budget_${failure.reason}` : failure ? 'provider_error' : 'incomplete_batch';
+    if (sends > 0) {
+      // A request may have reached the vendor: the outcome is unknown. The
+      // reservation stays OPEN (spent, ambiguous); it is never settled here.
+      appendJournal(ctx.journal, { kind: 'open', plan_sha256: ctx.planSha, window: ctx.window, reserve_seq: reserve.seq, page_id: pageId, sends, error: code });
+      ctx.ambiguous.set(pageId, [{ seq: reserve.seq, page_id: pageId, revision, estimate_usd: estimate, window: ctx.window }]);
+    } else {
+      appendJournal(ctx.journal, { kind: 'settle', plan_sha256: ctx.planSha, window: ctx.window, reserve_seq: reserve.seq,
+        actual_usd: settleUsd(actual, estimate), installed: false, error: code, sends: 0 });
+    }
+    if (failure instanceof GateStop) return failure.reason;
     if (failure instanceof BudgetExhausted) return failure.reason === 'runtime' ? 'time_budget' : 'budget_cap';
     if (ctx.heartbeat.lost()) return 'lock_lost';
     if (ctx.opts.signal?.aborted) return 'aborted';
@@ -189,7 +233,8 @@ async function rebuildTarget(ctx: Ctx, target: PlanTarget): Promise<Outcome | St
   const installed = await installPageEmbeddings(ctx.engine, prepared, chunks.map((c, i) => ({ chunk_index: c.chunk_index,
     chunk_text: c.chunk_text, chunk_source: c.chunk_source, embedding: vectors![i], model: ctx.profile.model })), ctx.profile.signature);
   await ctx.opts.boundary?.('after_install');
-  appendJournal(ctx.journal, { kind: 'settle', plan_sha256: ctx.planSha, window: ctx.window, reserve_seq: reserve.seq, actual_usd: actual, installed });
+  appendJournal(ctx.journal, { kind: 'settle', plan_sha256: ctx.planSha, window: ctx.window, reserve_seq: reserve.seq,
+    actual_usd: settleUsd(actual, estimate), installed, sends });
   if (!installed) return 'paid_not_installed';
   record(chunks.length); ctx.counts.embedded_chunks += chunks.length;
   return 'installed';
@@ -218,7 +263,7 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
   if (!isModelPriceable(profile.model, 'embed', opts.pricingOverrides)) refuse('no_pricing', 'The configured embedding model has no price; the cap cannot be enforced.');
   const unit = priceTokens(profile.model, 1_000_000, opts.pricingOverrides);
   if (!(unit !== null && unit > 0)) refuse('price_zero', 'The configured embedding model prices at $0; a USD cap cannot bound it.');
-  if (unit !== plan.price.usd_per_mtok) refuse('price_changed', `The resolved price $${unit}/1M differs from the planned $${plan.price.usd_per_mtok}/1M; re-plan.`);
+  if (Math.abs(unit! - plan.price.usd_per_mtok) > 1e-12 * Math.max(1, Math.abs(plan.price.usd_per_mtok))) refuse('price_changed', `The resolved price $${unit}/1M differs from the planned $${plan.price.usd_per_mtok}/1M; re-plan.`);
   const sources = [...new Set(plan.targets.map(t => t[0]))].sort();
   // Mutual exclusion BEFORE the journal is read: the DB source locks, then the
   // state-directory run lock. A second run on this journal refuses here.
@@ -235,7 +280,7 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
     heartbeat = startLockHeartbeat(locks, { intervalMs: opts.heartbeatMs });
     const signal = opts.signal ? AbortSignal.any([opts.signal, heartbeat.signal]) : heartbeat.signal;
     const window = journal.windows + 1;
-    const counts: Counts = { installed: 0, already_ready: 0, superseded: 0, paid_not_installed: 0, ambiguous_attempt: 0, ambiguous_retried: 0,
+    const counts: Counts = { installed: 0, already_ready: 0, superseded: 0, paid_not_installed: 0, ambiguous_attempt: 0, ambiguous_retried: 0, ambiguous_resolved: 0,
       adopted_chunks: 0, embedded_chunks: 0, adoption_refusals: noRefusals(), provider_dispatches: 0 };
     const tracker = new BudgetTracker({ maxCostUsd: cap, maxRuntimeMs: opts.maxMinutes * 60_000, label: `retrieval-rebuild:${opts.planSha256.slice(0, 12)}`,
       pricingOverrides: opts.pricingOverrides, auditPath: join(dir, 'budget-audit.jsonl') });
@@ -270,7 +315,8 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
     const ambiguousOpen = openReservations(journal);
     appendJournal(journal, { kind: 'window_end', plan_sha256: opts.planSha256, window, stop_reason: stopReason, counts,
       window_spent_usd: tracker.totalSpent, cumulative_after_usd: after });
-    const complete = stopReason === 'targets_exhausted' && counts.paid_not_installed === 0 && counts.ambiguous_attempt === 0;
+    // Completion is proven from the journal, not this window's counters: no open reservation may remain.
+    const complete = stopReason === 'targets_exhausted' && counts.paid_not_installed === 0 && counts.ambiguous_attempt === 0 && ambiguousOpen.length === 0;
     const receipt = { format: WINDOW_FORMAT, plan_sha256: opts.planSha256, window, generated_at: new Date().toISOString(),
       driver: opts.driver, database: plan.database, profile, price: plan.price, adoption: plan.adoption, retry_ambiguous: opts.retryAmbiguous === true,
       started_at: new Date(started).toISOString(), stop_reason: stopReason, targets: plan.targets.length, counts,
@@ -295,7 +341,7 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
       ambiguous_attempts: ambiguousOpen.length });
     return { receipt, receiptPath, receiptSha256, completion, readiness, stopReason };
   } finally {
-    heartbeat?.stop();
+    await heartbeat?.stop();
     if (!opts.pacer) pacer.dispose();
     stateLock?.release();
     await locks.release();

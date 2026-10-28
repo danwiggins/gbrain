@@ -49,7 +49,7 @@ export function readPinned<T>(path: string, expectedSha: unknown, label: string)
   return JSON.parse(bytes.toString('utf8')) as T;
 }
 
-export type JournalKind = 'window_start' | 'reserve' | 'settle' | 'page' | 'window_end';
+export type JournalKind = 'window_start' | 'reserve' | 'send' | 'open' | 'settle' | 'page' | 'window_end';
 export interface JournalRecord {
   seq: number; prev: string; at: string; kind: JournalKind; plan_sha256: string; window: number;
   [field: string]: unknown;
