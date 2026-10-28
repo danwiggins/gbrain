@@ -56,27 +56,44 @@ export interface RecomputeEmotionalWeightResult extends PhaseResult {
   pages_recomputed: number;
 }
 
+/** The raw DB-plane settings the phase reads (a versionable measurement for the protected adapter). */
+export interface EmotionalWeightSettings { highTags: string | null; userHolder: string | null; }
+export async function readEmotionalWeightSettings(engine: Pick<BrainEngine, 'getConfig'>): Promise<EmotionalWeightSettings> {
+  return {
+    highTags: (await engine.getConfig('emotional_weight.high_tags')) ?? null,
+    userHolder: (await engine.getConfig('emotional_weight.user_holder')) ?? null,
+  };
+}
+/**
+ * The phase's interpretation of those settings, shared with the protected
+ * worker adapter (autopilot-service/worker-phase-derived.ts) so both compute
+ * the same weight.
+ */
+export function parseEmotionalWeightSettings(settings: EmotionalWeightSettings): {
+  highEmotionTags: ReadonlySet<string> | undefined; userHolder: string | undefined;
+} {
+  let highEmotionTags: ReadonlySet<string> | undefined;
+  if (settings.highTags) {
+    try {
+      const parsed = JSON.parse(settings.highTags) as unknown;
+      if (Array.isArray(parsed) && parsed.every(t => typeof t === 'string')) {
+        highEmotionTags = new Set(parsed.map(t => t.toLowerCase()));
+      }
+    } catch {
+      // Bad JSON — fall back to default seed list. The doctor check
+      // (added separately) will surface the parse error.
+    }
+  }
+  return { highEmotionTags, userHolder: settings.userHolder ?? undefined };
+}
+
 export async function runPhaseRecomputeEmotionalWeight(
   engine: BrainEngine,
   opts: RecomputeEmotionalWeightOpts,
 ): Promise<RecomputeEmotionalWeightResult> {
   const start = Date.now();
   try {
-    // Resolve override tag list + user-holder from config (optional).
-    const overrideTags = await engine.getConfig('emotional_weight.high_tags');
-    const userHolder = await engine.getConfig('emotional_weight.user_holder');
-    let highEmotionTags: ReadonlySet<string> | undefined;
-    if (overrideTags) {
-      try {
-        const parsed = JSON.parse(overrideTags) as unknown;
-        if (Array.isArray(parsed) && parsed.every(t => typeof t === 'string')) {
-          highEmotionTags = new Set(parsed.map(t => t.toLowerCase()));
-        }
-      } catch {
-        // Bad JSON — fall back to default seed list. The doctor check
-        // (added separately) will surface the parse error.
-      }
-    }
+    const { highEmotionTags, userHolder } = parseEmotionalWeightSettings(await readEmotionalWeightSettings(engine));
 
     // Incremental path: empty array means "no changes touched" — record
     // a zero-work success and return without touching the DB.
@@ -93,7 +110,7 @@ export async function runPhaseRecomputeEmotionalWeight(
       source_id: row.source_id,
       weight: computeEmotionalWeight(
         { tags: row.tags, takes: row.takes },
-        { highEmotionTags, userHolder: userHolder ?? undefined },
+        { highEmotionTags, userHolder },
       ),
     }));
 
