@@ -1,0 +1,10 @@
+{
+  "autopilot": {
+    "pause": {
+      "paused": true,
+      "reason": "engine-cutover-B8",
+      "since": "2026-10-28T00:00:00.000Z",
+      "allow_phases": []
+    }
+  }
+}

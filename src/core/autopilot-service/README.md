@@ -90,3 +90,59 @@ with the original failed-absorb durability semantics. Checkoutless behavior and
 durable backfill, budget retry and stale-checkpoint rules from the production
 fork remain mandatory phase contracts. Registration alone does not mean a task
 was enabled. This library cannot authorize production promotion.
+
+## Autopilot pause switch (cutover control)
+
+`autopilot-pause.ts` is the one explicit, typed pause control. It lives in the
+file plane only, merged into `config.json` (example fragment:
+`examples/config/autopilot-paused.json`):
+
+```json
+{ "autopilot": { "pause": { "paused": true, "reason": "engine-cutover-B8",
+  "since": "2026-10-28T00:00:00.000Z", "allow_phases": [] } } }
+```
+
+- Each process reads it once when it builds its autopilot runtime: the
+  protected worker port (`runtime.ts`), the autopilot scheduler daemon, the
+  supervisor wedge watchdog, and doctor. A change takes effect only after those
+  processes restart. A DB-plane `autopilot.pause*` row is ignored, and doctor
+  says so.
+- If the key is absent, or `paused: false`, autopilot runs as before. If the
+  value is malformed in any way (unknown key, bad timestamp, unknown or
+  duplicate phase, non-printable reason), the control is `invalid`. An invalid
+  control acts as a pause with no phase allowed, and doctor reports `fail`.
+- When paused, the scheduler queue is gated fail-closed. Freshness sync,
+  auto-drain, per-source fanout, global maintenance, connector syncs, targeted
+  remediation steps, the inline cycle and the paid nightly probes enqueue or run
+  only what `allow_phases` admits.
+- When paused, the protected worker does not claim `autopilot-cycle`,
+  `autopilot-global-maintenance`, `embed-backfill`, `extract-atoms-drain` or
+  `realtime-absorb-recovery-v2` unless they are admitted. Those rows stay
+  `waiting` with no status change, no attempt consumed and no lease. The
+  waiting-TTL sweep skips them. The worker stall detector, the supervisor wedge
+  watchdog and doctor `wedged_queue` do not count them as stuck work. Their typed
+  park reason is `autopilot_paused`.
+- A job is admitted only when every phase it can execute is in `allow_phases`.
+  The phase sets are deliberately supersets: a whole cycle needs every cycle
+  phase, and global maintenance needs every non-source phase.
+- Pause does not affect ingestion, capture, HTTP conditional writes and their
+  persistence effects, prepared-fact publication, retrieval reads, lease hygiene
+  (stalled, timeout and delayed promotion), recovery/restore, or operator-run
+  CLI commands.
+- Pause does stop all new paid provider calls that autopilot owns, including
+  embedding installs for already-admitted effects (`embed-backfill`). While
+  `embed` is not allowed, newly written pages have no vectors; keyword search
+  still finds them. `purge` (retention) is a cycle phase, so it is paused too.
+- Fail-loud surfaces: doctor `autopilot_pause` reports
+  `autopilot: PAUSED since <t> reason=<r> allow_phases=[...] parked=N` as `warn`.
+  It is never `ok` while paused, so the doctor report is never `healthy`. The
+  worker logs the same line at startup and on every health tick where the parked
+  count changes. The scheduler adds it to every `[cycle]` line.
+
+Per-phase re-enable (Track D): merge and qualify the phase's own PR first. Then
+append that phase to `allow_phases` and restart the worker, the scheduler and
+the supervisor. Confirm with `gbrain doctor` that `allow_phases` and the parked
+count changed as expected. To unpause, set `paused: false` or remove the key,
+then restart. Parked rows are claimed with their original identity and attempt
+count. A PR that moves a phase onto its own job must update
+`AUTOPILOT_PAUSE_CLAIM_PHASES` and the scheduler mapping in the same change.
