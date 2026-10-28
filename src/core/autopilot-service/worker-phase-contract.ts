@@ -17,9 +17,9 @@ import { MAX_ARTIFACT_BYTES } from './extraction-plan.ts';
 import type { WorkerExecutionBinding, WorkerExecutionPhasePermit } from './worker-extraction-permit.ts';
 
 export const PHASE_ARTIFACT_PREFIX = '.gbrain-autopilot-phase-v1.';
-/** Census phases with a protected adapter, in original cycle order (skip adapters: worker-phase-skips.ts; derived: worker-phase-derived.ts, worker-phase-orphans.ts). */
+/** Census phases with a protected adapter, in original cycle order (skip adapters: worker-phase-skips.ts; derived: worker-phase-derived.ts, worker-phase-orphans.ts; takes: worker-phase-consolidate.ts, worker-phase-propose.ts). */
 export const PROTECTED_PHASES = ['lint', 'backlinks', 'sync', 'synthesize', 'extract', 'extract_facts', 'extract_atoms', 'resolve_symbol_edges',
-  'patterns', 'synthesize_concepts', 'recompute_emotional_weight', 'drift', 'enrich_thin', 'skillopt', 'orphans'] as const;
+  'patterns', 'synthesize_concepts', 'recompute_emotional_weight', 'consolidate', 'propose_takes', 'drift', 'enrich_thin', 'skillopt', 'orphans'] as const;
 export type ProtectedPhase = typeof PROTECTED_PHASES[number];
 
 export class PhaseIntegrityError extends OperationError {

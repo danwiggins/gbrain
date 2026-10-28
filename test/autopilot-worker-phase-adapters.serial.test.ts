@@ -146,6 +146,8 @@ beforeEach(async () => {
   await engine.executeRaw('DELETE FROM minion_jobs');
   chatCalls = 0; embedCalls = 0; delete process.env.GBRAIN_SCHEMA_PACK; onChat = null; chatInputs.length = 0;
   await engine.executeRaw("DELETE FROM config WHERE key='cycle.extract_atoms.budget_usd'");
+  // D4: the default source's plan now also runs propose_takes; keep this suite's provider-call counts about extract_atoms.
+  await engine.setConfig('cycle.propose_takes.enabled', 'false');
 });
 
 let poolNext = 0;

@@ -38,7 +38,8 @@ import { assertHeader, outcomeFile, phaseHeader, PROTECTED_PHASES, readOriginalC
 import type { PhaseRunResult } from './worker-phase-facts.ts';
 
 export type SkipPhase = Exclude<ProtectedPhase, 'extract_facts' | 'extract_atoms'
-  | 'resolve_symbol_edges' | 'recompute_emotional_weight' | 'orphans'>; // D3 derived adapters: worker-phase-derived.ts / worker-phase-orphans.ts
+  | 'resolve_symbol_edges' | 'recompute_emotional_weight' | 'orphans' // D3 derived adapters: worker-phase-derived.ts / worker-phase-orphans.ts
+  | 'consolidate' | 'propose_takes'>; // D4 takes adapters: worker-phase-consolidate.ts / worker-phase-propose.ts
 type Gate = 'checkout' | 'pack' | 'flag';
 const GATES: Readonly<Record<SkipPhase, Gate>> = Object.freeze({
   lint: 'checkout', backlinks: 'checkout', sync: 'checkout', synthesize: 'checkout', extract: 'checkout', patterns: 'checkout',

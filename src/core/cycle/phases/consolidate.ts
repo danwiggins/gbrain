@@ -303,7 +303,7 @@ export async function runPhaseConsolidate(
  * no-embedding singletons sit out the cycle. v0.32+ fact-extraction
  * pipeline ensures embeddings are computed at insertFact time.
  */
-function clusterFacts(facts: FactRow[], threshold: number): FactRow[][] {
+export function clusterFacts(facts: FactRow[], threshold: number): FactRow[][] {
   const sorted = [...facts].sort((a, b) => b.valid_from.getTime() - a.valid_from.getTime());
   const clusters: FactRow[][] = [];
   for (const f of sorted) {
@@ -326,7 +326,7 @@ function clusterFacts(facts: FactRow[], threshold: number): FactRow[][] {
   return clusters;
 }
 
-function clamp01(x: number): number {
+export function clamp01(x: number): number {
   if (!Number.isFinite(x)) return 0.5;
   if (x < 0) return 0;
   if (x > 1) return 1;

@@ -29,6 +29,8 @@ import { plannedSkipRefusal, runProtectedSkip, SKIP_PHASES, verifyProtectedSkip,
 import { runProtectedRecomputeEmotionalWeight, runProtectedResolveSymbolEdges, verifyProtectedRecomputeEmotionalWeight,
   verifyProtectedResolveSymbolEdges } from './worker-phase-derived.ts';
 import { runProtectedOrphans, verifyProtectedOrphans } from './worker-phase-orphans.ts';
+import { runProtectedConsolidate, verifyProtectedConsolidate } from './worker-phase-consolidate.ts';
+import { runProtectedProposeTakes, verifyProtectedProposeTakes } from './worker-phase-propose.ts';
 
 const denied = (): never => { throw new OperationError('permission_denied', 'A current owner-bound native worker execution permit is required.'); };
 
@@ -47,6 +49,8 @@ const ADAPTERS: Readonly<Record<ProtectedPhase, { run: Run; verify: Verify }>> =
     verify: verifyProtectedResolveSymbolEdges },
   recompute_emotional_weight: { run: (raw, permit, _deps, guard, signal, shutdown) => runProtectedRecomputeEmotionalWeight(raw, permit, guard, signal, shutdown),
     verify: verifyProtectedRecomputeEmotionalWeight },
+  consolidate: { run: runProtectedConsolidate, verify: verifyProtectedConsolidate },
+  propose_takes: { run: runProtectedProposeTakes, verify: verifyProtectedProposeTakes },
   orphans: { run: (raw, permit, _deps, guard) => runProtectedOrphans(raw, permit, guard), verify: verifyProtectedOrphans },
 });
 

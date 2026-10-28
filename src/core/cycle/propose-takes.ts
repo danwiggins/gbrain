@@ -247,7 +247,7 @@ interface ProposeTakesPageRow {
  * tiebreak for determinism. (Takeover of PR #1979's projection by
  * @shawnduggan.)
  */
-async function listCandidatePages(
+export async function listCandidatePages(
   engine: BrainEngine,
   scope: ScopedReadOpts,
   limit: number,
