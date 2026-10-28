@@ -1,0 +1,247 @@
+/**
+ * One operator execution window of the budgeted retrieval rebuild.
+ *
+ * Per plan target, in plan order: (1) the keyless native projection rebuild
+ * (installPageProjection, seal) for a page still holding its activation job,
+ * optionally attaching provenance-qualified old vectors; (2) the strict
+ * installed-vector proof; (3) only for chunks that fail the proof, one paid
+ * page dispatch through nativeMaintenanceEmbedding inside this window's
+ * BudgetTracker (hard USD cap + time budget, maxRetries 0, captured route),
+ * then the conditional installer (installPageEmbeddings).
+ *
+ * Every paid dispatch is preceded by an fsync'd journal reservation and
+ * followed by a settlement. A provider error, cap, time budget, abort or lost
+ * source lock ends the window; nothing is retried inside it. A retained
+ * installation always passes the proof on the next window, so it is never paid
+ * for again.
+ */
+import { join } from 'node:path';
+import { existsSync, mkdirSync } from 'node:fs';
+import type { BrainEngine } from '../engine.ts';
+import type { GBrainConfig } from '../config.ts';
+import type { ChunkInput } from '../types.ts';
+import { BudgetExhausted, BudgetTracker, isModelPriceable, type PricingOverrides } from '../budget/budget-tracker.ts';
+import { withBudgetTracker } from '../ai/gateway.ts';
+import { installPageEmbeddings, installPageProjection, projectionChunkInputs, readProjectionSnapshot, type ProjectionSnapshot } from '../page-state/projections.ts';
+import { PageRevisionConflictError } from '../page-state/types.ts';
+import { wrapChunkTextsForStoredMode } from '../embedding-context.ts';
+import { nativeMaintenanceEmbedding } from '../persistence/retrieval-provider.ts';
+import { createNoopPacer, type DbPacer } from '../db-pacer.ts';
+import { digest } from '../persistence/digest.ts';
+import { OperationError } from '../ops/contract.ts';
+import { charsPerToken, configuredProfile, databaseIdentity, policyTokens, priceTokens, REBUILD_STATUS_KEY, sameIdentity, type RebuildProfile } from './profile.ts';
+export { REBUILD_STATUS_KEY };
+import { readReadiness, unverifiedChunkIndexes, type PlanTarget, type Readiness } from './inventory.ts';
+import { applyAdoption, noRefusals, readOldChunks, type AdoptionRefusals } from './adoption.ts';
+import { acquireRebuildLocks, assertRebuildPause } from './preconditions.ts';
+import { appendJournal, COMPLETION_FORMAT, cumulativeUsd, journalDigest, loadJournal, readPinned, stateDir, WINDOW_FORMAT, writeOnce, type JournalState } from './state.ts';
+import type { RebuildDriver, RebuildPlan } from './plan.ts';
+import { PLAN_FORMAT } from './state.ts';
+
+export const UNPROVEN = ['vendor response attestation (route/dimensions are captured, not attested)',
+  'retrieval quality / search behaviour after rebuild', 'production execution'] as const;
+
+export type StopReason = 'targets_exhausted' | 'budget_cap' | 'time_budget' | 'aborted' | 'provider_error' | 'lock_lost';
+export interface RunOptions {
+  stateDir: string; planSha256: string; maxUsd: number; windowMaxUsd?: number; maxMinutes: number;
+  batchSize?: number; driver: RebuildDriver; config: GBrainConfig | null; pricingOverrides?: PricingOverrides;
+  pacer?: DbPacer; signal?: AbortSignal;
+  /** Failure-boundary injection for tests; production never supplies it. */
+  boundary?: (name: 'after_reserve' | 'after_install') => Promise<void> | void;
+}
+type Outcome = 'installed' | 'already_ready' | 'superseded' | 'paid_not_installed';
+interface Counts { installed: number; already_ready: number; superseded: number; paid_not_installed: number;
+  adopted_chunks: number; embedded_chunks: number; adoption_refusals: AdoptionRefusals; provider_dispatches: number }
+
+const refuse = (code: string, message: string): never => { throw new OperationError(code, message); };
+const finite = (n: unknown, max: number) => typeof n === 'number' && Number.isFinite(n) && n > 0 && n <= max;
+
+interface Ctx { engine: BrainEngine; plan: RebuildPlan; planSha: string; profile: RebuildProfile; journal: JournalState; window: number;
+  tracker: BudgetTracker; cap: number; cpt: number; pacer: DbPacer; opts: RunOptions; counts: Counts }
+
+async function pageRow(engine: BrainEngine, sourceId: string, slug: string) {
+  const [row] = await engine.executeRaw<{ id: number; rev: string; tpr: string | null; deleted: boolean; job_reason: string | null; job_revision: string | null }>(
+    `SELECT p.id,p.knowledge_revision::text AS rev,p.text_projection_revision::text AS tpr,(p.deleted_at IS NOT NULL) AS deleted,
+       j.reason AS job_reason,j.revision::text AS job_revision
+     FROM pages p JOIN sources s ON s.id=p.source_id
+     LEFT JOIN page_projection_jobs j ON j.source_incarnation=s.incarnation AND j.slug=p.slug
+     WHERE p.source_id=$1 AND p.slug=$2`, [sourceId, slug]);
+  return row;
+}
+
+/** Keyless native projection rebuild of one activation-held page. */
+async function rebuildProjection(ctx: Ctx, target: PlanTarget): Promise<{ adopted: number; chunks: number } | 'superseded'> {
+  const [sourceId, slug, pageId, revision] = target;
+  const prepared = await ctx.engine.transaction(async tx => {
+    await tx.lockPageKeys([{ sourceId, slug }]);
+    const row = await pageRow(tx, sourceId, slug);
+    if (!row || row.job_reason !== 'protocol_activation' || row.job_revision !== revision) return null;
+    return readProjectionSnapshot(tx, slug, sourceId, { allowUnsealed: true });
+  });
+  if (!prepared || prepared.snapshot.revision !== revision || prepared.snapshot.page.id !== pageId) return 'superseded';
+  if (prepared.maxChunkTokens !== ctx.profile.max_chunk_tokens) refuse('plan_stale', 'The chunk token limit changed after planning.');
+  let chunks: ChunkInput[] = projectionChunkInputs(prepared.snapshot.page, prepared.maxChunkTokens);
+  let adopted = 0;
+  if (ctx.plan.adoption.enabled) {
+    const result = applyAdoption(chunks, await readOldChunks(ctx.engine, pageId, ctx.profile, true), ctx.profile, prepared.snapshot.page.contextual_retrieval_mode);
+    chunks = result.chunks; adopted = result.adopted;
+    for (const [field, n] of Object.entries(result.refusals)) ctx.counts.adoption_refusals[field as keyof AdoptionRefusals] += n;
+  }
+  try {
+    // The installer CAS binds the exact old chunk set (identity, text, embedding
+    // completion state) read above, so an adopted vector is the one qualified.
+    await installPageProjection(ctx.engine, prepared, chunks,
+      { seal: true, ...(chunks.length && adopted === chunks.length ? { signature: ctx.profile.signature } : {}) });
+  } catch (error) {
+    if (error instanceof PageRevisionConflictError) return 'superseded';
+    throw error;
+  }
+  return { adopted, chunks: chunks.length };
+}
+
+async function rebuildTarget(ctx: Ctx, target: PlanTarget): Promise<Outcome | StopReason> {
+  const [sourceId, slug, pageId, revision] = target;
+  const row = await pageRow(ctx.engine, sourceId, slug);
+  if (!row || row.deleted || row.id !== pageId || row.rev !== revision) return 'superseded';
+  let projected = false;
+  if (row.tpr !== row.rev) {
+    const result = await rebuildProjection(ctx, target);
+    if (result === 'superseded') return 'superseded';
+    projected = true; ctx.counts.adopted_chunks += result.adopted;
+    appendJournal(ctx.journal, { kind: 'page', plan_sha256: ctx.planSha, window: ctx.window, page_id: pageId, revision,
+      outcome: 'projected', adopted_chunks: result.adopted, chunks: result.chunks });
+  }
+  const prepared: ProjectionSnapshot | null = await readProjectionSnapshot(ctx.engine, slug, sourceId);
+  if (!prepared || prepared.snapshot.revision !== revision || prepared.snapshot.page.id !== pageId) return 'superseded';
+  const missing = new Set(await unverifiedChunkIndexes(ctx.engine, pageId, ctx.profile));
+  const record = (embedded: number) => appendJournal(ctx.journal, { kind: 'page', plan_sha256: ctx.planSha, window: ctx.window,
+    page_id: pageId, revision, outcome: 'installed', projected, embedded_chunks: embedded });
+  if (!missing.size) {
+    const [page] = await ctx.engine.executeRaw<{ sig: string | null }>('SELECT embedding_signature AS sig FROM pages WHERE id=$1', [pageId]);
+    if (prepared.chunks.length && page?.sig !== ctx.profile.signature
+      && !await installPageEmbeddings(ctx.engine, prepared, [], ctx.profile.signature)) return 'superseded';
+    if (!projected) return 'already_ready';
+    record(0);
+    return 'installed';
+  }
+  const chunks = prepared.chunks.filter(c => missing.has(c.chunk_index));
+  const texts = wrapChunkTextsForStoredMode(prepared.snapshot.page, chunks);
+  const tokens = policyTokens(texts, ctx.cpt);
+  const estimate = priceTokens(ctx.profile.model, tokens, ctx.opts.pricingOverrides);
+  if (estimate === null) return refuse('no_pricing', 'The configured embedding model has no price; the cap cannot be enforced.');
+  // Same admission rule as BudgetTracker.reserve(): never dispatch past the cap.
+  if (ctx.tracker.totalSpent + estimate > ctx.cap) return 'budget_cap';
+  await ctx.pacer.pace(ctx.opts.signal);
+  const reserve = appendJournal(ctx.journal, { kind: 'reserve', plan_sha256: ctx.planSha, window: ctx.window, page_id: pageId, revision,
+    chunk_count: chunks.length, policy_tokens: tokens, estimate_usd: estimate });
+  await ctx.opts.boundary?.('after_reserve');
+  const before = ctx.tracker.totalSpent;
+  let vectors: Float32Array[] | undefined, failure: unknown;
+  ctx.counts.provider_dispatches++;
+  try {
+    vectors = await withBudgetTracker(ctx.tracker, async () => {
+      const native = nativeMaintenanceEmbedding(prepared);
+      if (native.signature !== ctx.profile.signature) refuse('embedding_configuration_changed', 'The native route differs from the plan profile.');
+      const result = await native.embed(texts, { abortSignal: ctx.opts.signal });
+      native.verify();
+      return result;
+    });
+  } catch (error) { failure = error; }
+  const actual = ctx.tracker.totalSpent - before;
+  if (failure || !vectors || vectors.length !== chunks.length) {
+    appendJournal(ctx.journal, { kind: 'settle', plan_sha256: ctx.planSha, window: ctx.window, reserve_seq: reserve.seq, actual_usd: actual, installed: false,
+      error: failure instanceof OperationError ? failure.code : failure instanceof BudgetExhausted ? `budget_${failure.reason}` : failure ? 'provider_error' : 'incomplete_batch' });
+    if (failure instanceof BudgetExhausted) return failure.reason === 'runtime' ? 'time_budget' : 'budget_cap';
+    if (ctx.opts.signal?.aborted) return 'aborted';
+    return 'provider_error';
+  }
+  const installed = await installPageEmbeddings(ctx.engine, prepared, chunks.map((c, i) => ({ chunk_index: c.chunk_index,
+    chunk_text: c.chunk_text, chunk_source: c.chunk_source, embedding: vectors![i], model: ctx.profile.model })), ctx.profile.signature);
+  await ctx.opts.boundary?.('after_install');
+  appendJournal(ctx.journal, { kind: 'settle', plan_sha256: ctx.planSha, window: ctx.window, reserve_seq: reserve.seq, actual_usd: actual, installed });
+  if (!installed) return 'paid_not_installed';
+  record(chunks.length); ctx.counts.embedded_chunks += chunks.length;
+  return 'installed';
+}
+
+export interface WindowResult {
+  receipt: Record<string, unknown>; receiptPath: string; receiptSha256: string;
+  completion: { path: string; sha256: string } | null; readiness: Readiness; stopReason: StopReason;
+}
+
+export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): Promise<WindowResult> {
+  const dir = stateDir(opts.stateDir, false);
+  const plan = readPinned<RebuildPlan>(join(dir, 'plan.json'), opts.planSha256, 'plan');
+  if (plan.format !== PLAN_FORMAT) refuse('plan_invalid', 'Unsupported plan format.');
+  if (!finite(opts.maxUsd, 100_000)) refuse('invalid_params', '--max-usd must be a positive finite USD amount.');
+  if (opts.windowMaxUsd !== undefined && !finite(opts.windowMaxUsd, 100_000)) refuse('invalid_params', '--window-max-usd must be a positive finite USD amount.');
+  if (!finite(opts.maxMinutes, 24 * 60)) refuse('invalid_params', '--max-minutes must be between 0 and 1440.');
+  const batchSize = opts.batchSize ?? 25;
+  if (!Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > 500) refuse('invalid_params', '--batch-size must be 1-500.');
+  if (existsSync(join(dir, 'completion.json'))) refuse('already_complete', 'This plan already has a completion receipt.');
+  assertRebuildPause(opts.config);
+  if (!sameIdentity(plan.database, await databaseIdentity(engine))) refuse('plan_stale', 'The connected database is not the planned database.');
+  const profile = await configuredProfile(engine);
+  if (digest(profile) !== digest(plan.profile)) refuse('plan_stale', 'The embedding model, dimensions, vector column or chunking changed after planning.');
+  if (opts.driver.fingerprint !== plan.driver.fingerprint) refuse('driver_changed', 'A different executable or source produced the plan; re-plan with this one.');
+  if (!isModelPriceable(profile.model, 'embed', opts.pricingOverrides)) refuse('no_pricing', 'The configured embedding model has no price; the cap cannot be enforced.');
+  const journal = loadJournal(dir, opts.planSha256);
+  const before = cumulativeUsd(journal);
+  const cap = Math.min(opts.maxUsd - before, opts.windowMaxUsd ?? Infinity);
+  if (!(cap > 0)) refuse('budget_exhausted', `Cumulative policy spend $${before.toFixed(6)} has reached the $${opts.maxUsd} cap.`);
+  const locks = await acquireRebuildLocks(engine, plan.targets.map(t => t[0]));
+  const window = journal.windows + 1;
+  const counts: Counts = { installed: 0, already_ready: 0, superseded: 0, paid_not_installed: 0, adopted_chunks: 0, embedded_chunks: 0,
+    adoption_refusals: noRefusals(), provider_dispatches: 0 };
+  const tracker = new BudgetTracker({ maxCostUsd: cap, maxRuntimeMs: opts.maxMinutes * 60_000, label: `retrieval-rebuild:${opts.planSha256.slice(0, 12)}`,
+    pricingOverrides: opts.pricingOverrides, auditPath: join(dir, 'budget-audit.jsonl') });
+  const pacer = opts.pacer ?? createNoopPacer();
+  const started = Date.now(), deadline = started + opts.maxMinutes * 60_000;
+  const ctx: Ctx = { engine, plan, planSha: opts.planSha256, profile, journal, window, tracker, cap, cpt: charsPerToken(profile.model), pacer, opts, counts };
+  appendJournal(journal, { kind: 'window_start', plan_sha256: opts.planSha256, window, max_usd: opts.maxUsd, window_cap_usd: cap,
+    cumulative_before_usd: before, max_minutes: opts.maxMinutes, driver_fingerprint: opts.driver.fingerprint, adoption: plan.adoption.enabled,
+    unsettled_reservations: journal.unsettled.length });
+  let stopReason: StopReason = 'targets_exhausted';
+  try {
+    for (let i = 0; i < plan.targets.length; i++) {
+      if (opts.signal?.aborted) { stopReason = 'aborted'; break; }
+      if (Date.now() >= deadline) { stopReason = 'time_budget'; break; }
+      if (i > 0 && i % batchSize === 0 && !await locks.refresh()) { stopReason = 'lock_lost'; break; }
+      const outcome = await rebuildTarget(ctx, plan.targets[i]);
+      if (outcome === 'installed' || outcome === 'already_ready' || outcome === 'superseded' || outcome === 'paid_not_installed') counts[outcome]++;
+      else { stopReason = outcome; break; }
+    }
+  } finally {
+    await locks.release();
+    if (!opts.pacer) pacer.dispose();
+  }
+  const readiness = await readReadiness(engine, profile, { sources: [...new Set(plan.targets.map(t => t[0]))] });
+  const after = cumulativeUsd(journal);
+  appendJournal(journal, { kind: 'window_end', plan_sha256: opts.planSha256, window, stop_reason: stopReason, counts,
+    window_spent_usd: tracker.totalSpent, cumulative_after_usd: after });
+  const complete = stopReason === 'targets_exhausted' && counts.paid_not_installed === 0;
+  const receipt = { format: WINDOW_FORMAT, plan_sha256: opts.planSha256, window, generated_at: new Date().toISOString(),
+    driver: opts.driver, database: plan.database, profile, adoption: plan.adoption,
+    started_at: new Date(started).toISOString(), stop_reason: stopReason, targets: plan.targets.length, counts,
+    spend: { cap_usd: opts.maxUsd, window_cap_usd: cap, window_policy_usd: tracker.totalSpent, cumulative_policy_usd: after,
+      settled_policy_usd: journal.settledUsd, unsettled_reserved_usd: journal.unsettledUsd, unsettled_reservations: journal.unsettled.length },
+    readiness, journal: journalDigest(journal), production_gates_passed: [], unproven: [...UNPROVEN] };
+  mkdirSync(join(dir, 'windows'), { recursive: true, mode: 0o700 });
+  const receiptPath = join(dir, 'windows', `${String(window).padStart(4, '0')}.json`);
+  const receiptSha256 = writeOnce(receiptPath, receipt);
+  let completion: WindowResult['completion'] = null;
+  if (complete) {
+    const path = join(dir, 'completion.json');
+    completion = { path, sha256: writeOnce(path, { format: COMPLETION_FORMAT, plan_sha256: opts.planSha256, generated_at: new Date().toISOString(),
+      driver: opts.driver, database: plan.database, profile, adoption: plan.adoption, targets: plan.targets.length, windows: window,
+      totals: { pages_installed: journal.installedPages, adopted_chunks: journal.adoptedChunks, reembedded_chunks: journal.embeddedChunks,
+        paid_not_installed: journal.paidUninstalled },
+      spend: { cap_usd: opts.maxUsd, cumulative_policy_usd: after, settled_policy_usd: journal.settledUsd, unsettled_reserved_usd: journal.unsettledUsd },
+      last_window_receipt: { path: receiptPath, sha256: receiptSha256 }, retrieval_ready: readiness.ready, readiness,
+      journal: journalDigest(journal), production_gates_passed: [], unproven: [...UNPROVEN] }) };
+  }
+  await engine.setConfig(REBUILD_STATUS_KEY, JSON.stringify({ plan_sha256: opts.planSha256, window, stop_reason: stopReason,
+    adoption_enabled: plan.adoption.enabled, adopted_chunks: journal.adoptedChunks, reembedded_chunks: journal.embeddedChunks,
+    cumulative_policy_usd: after, complete: completion !== null, completion_sha256: completion?.sha256 ?? null, updated_at: new Date().toISOString() }));
+  return { receipt, receiptPath, receiptSha256, completion, readiness, stopReason };
+}
