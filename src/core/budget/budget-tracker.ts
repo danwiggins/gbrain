@@ -374,7 +374,7 @@ export function isModelPriceable(modelId: string, kind: BudgetKind, overrides?: 
   return overrideFor(modelId, overrides) !== null || lookupPricing(modelId, kind) !== null;
 }
 
-function costForUsage(
+export function costForUsage(
   modelId: string,
   inputTokens: number,
   outputTokens: number,

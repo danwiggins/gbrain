@@ -134,6 +134,21 @@ export async function assertWorkerExecutionPhase(tx: BrainEngine, phase: WorkerE
     [b.jobId, b.queue, current.leaseToken, b.generation, b.requestId, b.inputDigest]);
   if (!live?.live) throw new OperationError('worker_deadline', 'The original native worker deadline has elapsed.');
 }
+/**
+ * Holds the claimed job row FOR SHARE for the current claim (lease token and
+ * generation) in a phase-artifact transaction. assertWorkerExecutionPhase reads
+ * the row without locking it; this makes a concurrent re-claim wait for the
+ * artifact write instead of interleaving with it.
+ */
+export async function shareWorkerExecutionJob(tx: BrainEngine, phase: WorkerExecutionPhasePermit): Promise<void> {
+  const value = phases.get(phase);
+  if (!value) return denied();
+  const { permit: current } = value; const b = current.binding;
+  transaction(current.owner, tx);
+  const [row] = await tx.executeRaw<{ id: number }>(`SELECT id FROM minion_jobs WHERE id=$1 AND status='active' AND lock_token=$2
+    AND claim_generation=$3::bigint FOR SHARE`, [b.jobId, current.leaseToken, b.generation]);
+  if (!row) return denied();
+}
 export async function runWorkerExtractionPump(owner: BrainEngine, permit: WorkerExecutionPermit,
   signal?: AbortSignal, shutdownSignal?: AbortSignal): Promise<WorkerExtractionResult> {
   const current = retained(owner, permit);

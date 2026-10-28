@@ -14,7 +14,7 @@ import type { BrainEngine } from '../engine.ts';
 import { OperationError } from '../ops/contract.ts';
 import { digest, sha256, stableJson } from '../persistence/digest.ts';
 import { MAX_ARTIFACT_BYTES } from './extraction-plan.ts';
-import type { WorkerExecutionBinding } from './worker-extraction-permit.ts';
+import type { WorkerExecutionBinding, WorkerExecutionPhasePermit } from './worker-extraction-permit.ts';
 
 export const PHASE_ARTIFACT_PREFIX = '.gbrain-autopilot-phase-v1.';
 /** Census phases with a protected adapter, in original cycle order. */
@@ -25,6 +25,22 @@ export class PhaseIntegrityError extends OperationError {
   constructor() { super('phase_integrity', 'A protected phase artifact no longer matches its original job, claim or native rows.'); }
 }
 const corrupt = (): never => { throw new PhaseIntegrityError(); };
+/** The per-source cycle lock this claim acquired is no longer its own. */
+export class CycleLockLostError extends OperationError {
+  constructor() { super('cycle_lock_lost', 'The per-source cycle lock was taken over; no further phase write is admitted.'); }
+}
+/**
+ * Fencing handed to every adapter by the pump. `fence(tx)` runs inside each
+ * mutation transaction (after the live-permit assertion): it holds the original
+ * cycle-lock acquisition and the claimed job row FOR SHARE, so a lock takeover
+ * or a re-claim cannot interleave with the write. `heartbeat()` refreshes the
+ * lock outside transactions (before provider calls and publications).
+ */
+export interface PhaseFence {
+  /** Live-permit assertion + cycle-lock acquisition + claimed job row, all FOR SHARE in this transaction. */
+  fence(tx: BrainEngine, phase: WorkerExecutionPhasePermit): Promise<void>;
+  heartbeat(): Promise<void>;
+}
 
 /** Binds an artifact to the exact original job, claim generation and source incarnation. */
 export interface PhaseHeader {
@@ -50,16 +66,22 @@ export const artifactFile = (phase: ProtectedPhase, name: string) => {
   return `${PHASE_ARTIFACT_PREFIX}${phase}.${name}.json`;
 };
 
-/** Insert-once canonical JSON; caller's transaction already asserted the live permit phase. */
+/**
+ * Insert-once canonical JSON. The caller's transaction asserted the live permit
+ * and holds the claimed job row FOR SHARE (PhaseFence), so a re-claim cannot
+ * commit concurrently. minion_attachments' UNIQUE(job_id, filename) makes a
+ * duplicate impossible; an identical concurrent write is idempotent and a
+ * different one is an integrity failure.
+ */
 export async function writePhaseArtifact(tx: BrainEngine, jobId: number, filename: string, value: unknown): Promise<string> {
   const encoded = Buffer.from(stableJson(value));
   if (encoded.byteLength > MAX_ARTIFACT_BYTES) throw new OperationError('request_too_large', 'A protected phase artifact exceeds its 4194304-byte budget.');
   const hash = sha256(encoded);
-  const prior = await tx.executeRaw<{ id: number }>('SELECT id FROM minion_attachments WHERE job_id=$1 AND filename=$2 LIMIT 1', [jobId, filename]);
-  if (prior.length) return corrupt();
-  await tx.executeRaw(`INSERT INTO minion_attachments(job_id,filename,content_type,content,size_bytes,sha256)
-    VALUES($1,$2,'application/json',$3,$4,$5)`, [jobId, filename, encoded, encoded.length, hash]);
-  return hash;
+  const inserted = await tx.executeRaw<{ id: number }>(`INSERT INTO minion_attachments(job_id,filename,content_type,content,size_bytes,sha256)
+    VALUES($1,$2,'application/json',$3,$4,$5) ON CONFLICT (job_id,filename) DO NOTHING RETURNING id`, [jobId, filename, encoded, encoded.length, hash]);
+  if (inserted.length) return hash;
+  const [prior] = await tx.executeRaw<{ sha256: string }>('SELECT sha256 FROM minion_attachments WHERE job_id=$1 AND filename=$2', [jobId, filename]);
+  return prior?.sha256 === hash ? hash : corrupt();
 }
 /** null when absent; any malformed, oversized or non-canonical row is an integrity failure. */
 export async function readPhaseArtifact<T>(db: Pick<BrainEngine, 'executeRaw'>, jobId: number, filename: string): Promise<T | null> {

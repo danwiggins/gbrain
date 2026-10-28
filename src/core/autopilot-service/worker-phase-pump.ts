@@ -9,28 +9,30 @@
  * that includes any adapter phase not in `allow_phases` parks the original job
  * before ANY adapter performs a read-write transaction, provider call or
  * publication. A recorded outcome for this claim generation is never re-run.
- * Adapters run under the same per-source cycle lock runCycle takes; a busy or
- * lost lock parks the original job without consuming an attempt.
+ * Adapters run under the same per-source cycle lock runCycle takes; every
+ * adapter mutation transaction re-proves that acquisition (and the claimed job
+ * row) FOR SHARE, and every provider call/publication is preceded by a lock
+ * refresh. A busy or lost lock parks the original job without an attempt.
  */
 import type { BrainEngine } from '../engine.ts';
 import { OperationError } from '../ops/contract.ts';
 import { isDeploymentRuntime } from '../persistence/deployment-runtime.ts';
 import { tryAcquireDbLock } from '../db-lock.ts';
 import type { AutopilotPauseState } from './autopilot-pause.ts';
-import { readWorkerExecutionBinding, type WorkerExecutionBinding, type WorkerExecutionPermit } from './worker-extraction-permit.ts';
-import { assertHeader, outcomeFile, phaseHeader, planProtectedCyclePhases, PROTECTED_PHASES, readOriginalCycleInput,
+import { assertWorkerExecutionPhase, readWorkerExecutionBinding, shareWorkerExecutionJob, type WorkerExecutionBinding,
+  type WorkerExecutionPermit } from './worker-extraction-permit.ts';
+import { assertHeader, CycleLockLostError, outcomeFile, phaseHeader, planProtectedCyclePhases, type PhaseFence, PROTECTED_PHASES, readOriginalCycleInput,
   readPhaseArtifact, type PhaseReport, type ProtectedPhase, type WorkerPhaseResult } from './worker-phase-contract.ts';
 import { runProtectedExtractFacts, verifyProtectedExtractFacts, type PhaseRunResult } from './worker-phase-facts.ts';
 import { runProtectedExtractAtoms, verifyProtectedExtractAtoms, type AtomsDeps } from './worker-phase-atoms.ts';
 
 const denied = (): never => { throw new OperationError('permission_denied', 'A current owner-bound native worker execution permit is required.'); };
-class CycleLockLostError extends Error { constructor() { super('The per-source cycle lock was taken over.'); } }
 
-type Run = (raw: BrainEngine, permit: WorkerExecutionPermit, deps: AtomsDeps, heartbeat: () => Promise<void>,
+type Run = (raw: BrainEngine, permit: WorkerExecutionPermit, deps: AtomsDeps, guard: PhaseFence,
   signal?: AbortSignal, shutdownSignal?: AbortSignal) => Promise<PhaseRunResult>;
 type Verify = (tx: BrainEngine, b: Readonly<WorkerExecutionBinding>) => Promise<boolean>;
 const ADAPTERS: Readonly<Record<ProtectedPhase, { run: Run; verify: Verify }>> = Object.freeze({
-  extract_facts: { run: (raw, permit, _deps, heartbeat, signal, shutdown) => runProtectedExtractFacts(raw, permit, heartbeat, signal, shutdown),
+  extract_facts: { run: (raw, permit, _deps, guard, signal, shutdown) => runProtectedExtractFacts(raw, permit, guard, signal, shutdown),
     verify: verifyProtectedExtractFacts },
   extract_atoms: { run: runProtectedExtractAtoms, verify: verifyProtectedExtractAtoms },
 });
@@ -60,7 +62,16 @@ export function createWorkerPhasePump(raw: BrainEngine, deps: AtomsDeps): Worker
     const { cycleLockIdFor, LOCK_TTL_MINUTES } = await import('../cycle.ts');
     const lock = await tryAcquireDbLock(raw, cycleLockIdFor(b.sourceId), LOCK_TTL_MINUTES);
     if (!lock) return { state: 'parked', phases, reason: 'cycle_already_running' };
-    const heartbeat = async () => { if (!await lock.refresh()) throw new CycleLockLostError(); };
+    const guard: PhaseFence = {
+      heartbeat: async () => { if (!await lock.refresh()) throw new CycleLockLostError(); },
+      fence: async (tx, phase) => {
+        await assertWorkerExecutionPhase(tx, phase);
+        const held = await tx.executeRaw(`SELECT 1 FROM gbrain_cycle_locks WHERE id=$1 AND acquisition_token=$2::uuid
+          AND ttl_expires_at>clock_timestamp() FOR SHARE`, [lock.id, lock.acquisitionToken]);
+        if (!held.length) throw new CycleLockLostError();
+        await shareWorkerExecutionJob(tx, phase);
+      },
+    };
     try {
       for (const phase of selected) {
         signal?.throwIfAborted();
@@ -71,10 +82,10 @@ export function createWorkerPhasePump(raw: BrainEngine, deps: AtomsDeps): Worker
           phases.push({ phase, state: 'replayed', disposition: String(recorded.disposition) });
           continue;
         }
-        const result = await ADAPTERS[phase].run(raw, permit, deps, heartbeat, signal, shutdownSignal);
+        const result = await ADAPTERS[phase].run(raw, permit, deps, guard, signal, shutdownSignal);
         if (result.state === 'parked') return { state: 'parked', phases, reason: result.reason ?? 'native_receipts_pending' };
         phases.push({ phase, state: 'ran', disposition: result.disposition });
-        await heartbeat();
+        await guard.heartbeat();
       }
     } catch (error) {
       if (error instanceof CycleLockLostError) return { state: 'parked', phases, reason: 'cycle_lock_lost' };

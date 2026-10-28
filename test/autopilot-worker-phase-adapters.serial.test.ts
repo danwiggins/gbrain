@@ -62,9 +62,10 @@ let engine: BrainEngine; let provider: GBrainOAuthProvider; let brainId: string;
 const bearers = new Map<string, string>();
 const config = { engine: BACKEND } as unknown as GBrainConfig;
 let chatCalls = 0; let embedCalls = 0; let lastDaemonError: unknown;
+const chatInputs: string[] = []; let onChat: ((content: string) => Promise<void>) | null = null;
 let checkoutDir: string;
 const priorEnv = { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY, GBRAIN_SCHEMA_PACK: process.env.GBRAIN_SCHEMA_PACK };
-const pool = Array.from({ length: 8 }, () => `phase-${randomUUID().replaceAll('-', '').slice(0, 16)}`);
+const pool = Array.from({ length: 16 }, () => `phase-${randomUUID().replaceAll('-', '').slice(0, 16)}`);
 let checkoutSource: string;
 
 function reply(content: string): string {
@@ -88,7 +89,10 @@ beforeAll(async () => {
   process.env.ANTHROPIC_API_KEY = 'synthetic-no-network';
   __setChatTransportForTests(async (opts: ChatOpts): Promise<ChatResult> => {
     chatCalls++;
-    const text = reply(String(opts.messages[0]?.content ?? ''));
+    const content = String(opts.messages[0]?.content ?? '');
+    chatInputs.push(`${opts.system ?? ''}\n${content}`);
+    if (onChat) await onChat(content);
+    const text = reply(content);
     return { text, blocks: [{ type: 'text', text }], stopReason: 'end', model: MODEL, providerId: 'anthropic',
       usage: { input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, cache_creation_tokens: 0 } } as ChatResult;
   });
@@ -124,7 +128,7 @@ afterAll(async () => {
 }, 60_000);
 beforeEach(async () => {
   await engine.executeRaw('DELETE FROM minion_jobs');
-  chatCalls = 0; embedCalls = 0; delete process.env.GBRAIN_SCHEMA_PACK;
+  chatCalls = 0; embedCalls = 0; delete process.env.GBRAIN_SCHEMA_PACK; onChat = null; chatInputs.length = 0;
   await engine.executeRaw("DELETE FROM config WHERE key='cycle.extract_atoms.budget_usd'");
 });
 
@@ -198,17 +202,22 @@ async function bindingOf(jobId: number): Promise<WorkerExecutionBinding> {
 }
 const verifyPhase = (phase: 'extract_facts' | 'extract_atoms', b: WorkerExecutionBinding) => engine.transaction(tx => verifyProtectedPhase(phase, tx, b));
 
-async function seedDriftSource(sourceId: string) {
+async function seedDriftSource(sourceId: string, malformed = true) {
   await seedPage(sourceId, 'people/in-sync', FENCE('| 1 | Synced claim | fact | 1.0 | world | high | 2020-01-01 |  | s |  |'), { project: true });
   await seedPage(sourceId, 'people/missing', FENCE(`| 1 | Missing one | fact | 1.0 | world | high | 2020-01-01 |  | s |  |
 | 2 | Missing two | fact | 0.9 | private | medium | 2020-01-01 |  | s |  |`));
   await seedPage(sourceId, 'people/stale', FENCE('| 1 | Current claim | fact | 1.0 | world | high | 2020-01-01 |  | s |  |'));
   await seedPage(sourceId, 'people/cli', FENCE('| 1 | Fence claim | fact | 1.0 | world | high | 2020-01-01 |  | s |  |'));
-  await seedPage(sourceId, 'people/malformed', FENCE('| 1 | Broken row | fact | not-a-number | world | high | 2020-01-01 |  | s |  |'));
+  if (malformed) await seedPage(sourceId, 'people/malformed', FENCE('| 1 | Broken row | fact | not-a-number | world | high | 2020-01-01 |  | s |  |'));
+  // Index-side bounds at the SAME revision (cross-page supersession, consolidation) are never re-opened.
+  await seedPage(sourceId, 'people/db-bounded', FENCE(`| 1 | Bounded in the index | fact | 1.0 | world | high | 2020-01-01 |  | s |  |
+| 2 | Missing beside it | fact | 1.0 | world | high | 2020-01-01 |  | s |  |`), { project: true });
   await coordinated(sourceId, async tx => {
     await tx.insertFacts([{ fact: 'Old stale claim', source: 's', visibility: 'world', row_num: 2, source_markdown_slug: 'people/stale', entity_slug: 'people/stale' }], { source_id: sourceId });
     await tx.insertFacts([{ fact: 'Conversation claim', source: 'cli:conversation', visibility: 'private', row_num: 5, source_markdown_slug: 'people/cli', entity_slug: 'people/cli' }], { source_id: sourceId });
-    await tx.insertFacts([{ fact: 'Untouched legacy index row', source: 's', visibility: 'world', row_num: 3, source_markdown_slug: 'people/malformed', entity_slug: 'people/malformed' }], { source_id: sourceId });
+    if (malformed) await tx.insertFacts([{ fact: 'Untouched legacy index row', source: 's', visibility: 'world', row_num: 3, source_markdown_slug: 'people/malformed', entity_slug: 'people/malformed' }], { source_id: sourceId });
+    await tx.executeRaw("UPDATE facts SET expired_at=now(),valid_until=now() WHERE source_id=$1 AND source_markdown_slug='people/db-bounded' AND row_num=1", [sourceId]);
+    await tx.executeRaw("DELETE FROM facts WHERE source_id=$1 AND source_markdown_slug='people/db-bounded' AND row_num=2", [sourceId]); // drift: repaired
   });
 }
 
@@ -223,7 +232,7 @@ test('the writer guard refuses the legacy destructive reconcile; the protected a
   expect(row.status).toBe('completed');
   expect(row.result?.phases).toEqual({ state: 'completed', phases: [
     { phase: 'extract_atoms', state: 'excluded' }, // non-default source: implicit plan is the freshness set
-    { phase: 'extract_facts', state: 'ran', disposition: 'complete' },
+    { phase: 'extract_facts', state: 'ran', disposition: 'complete_with_exceptions' }, // the malformed fence
   ] });
   expect(await factsOf(f.sourceId, 'people/missing')).toEqual([
     { row_num: 1, fact: 'Missing one', source: 's', expired: false }, { row_num: 2, fact: 'Missing two', source: 's', expired: false }]);
@@ -239,21 +248,30 @@ test('the writer guard refuses the legacy destructive reconcile; the protected a
   // Phase proof alone never claims the whole configured cycle: no freshness stamp.
   expect(await sourceConfig(f.sourceId)).toEqual(before); expect(await engine.getConfig('autopilot.last_global_at')).toBe(globalBefore);
   expect(chatCalls).toBe(0); expect(embedCalls).toBe(0);
+  // The page is repaired (row 2) without re-opening row 1's index-side bound.
+  expect(await factsOf(f.sourceId, 'people/db-bounded')).toEqual([
+    { row_num: 1, fact: 'Bounded in the index', source: 's', expired: true }, { row_num: 2, fact: 'Missing beside it', source: 's', expired: false }]);
   const b = await bindingOf(job.id);
-  expect(await verifyPhase('extract_facts', b)).toBe(true);
+  // Known exceptions (an unprojectable fence) are never proven complete.
+  expect(await verifyPhase('extract_facts', b)).toBe(false);
   expect(await verifyPhase('extract_atoms', b)).toBe(true); // excluded by the original plan
-  // A forged generation has no recorded outcome: not proven.
-  expect(await verifyPhase('extract_facts', { ...b, generation: String(Number(b.generation) + 1) })).toBe(false);
-  // A second cycle finds nothing to repair and writes no fact row.
+  // Repair the malformed fence through publication's projection; the next cycle is complete.
+  await seedPage(f.sourceId, 'people/malformed', FENCE('| 3 | Untouched legacy index row | fact | 1.0 | world | high | 2020-01-01 |  | s |  |'), { project: true });
   const snapshot = await factsSnapshot(f.sourceId);
-  const second = await runWorker(f.control, (await f.schedule()).id);
-  expect(second.status).toBe('completed');
+  const secondJob = await f.schedule();
+  const second = await runWorker(f.control, secondJob.id);
+  expect(second.result?.phases.phases).toContainEqual({ phase: 'extract_facts', state: 'ran', disposition: 'complete' });
+  // A second cycle finds nothing to repair and writes no fact row; the index-side bound stays.
   expect(await factsSnapshot(f.sourceId)).toEqual(snapshot);
+  const b2 = await bindingOf(secondJob.id);
+  expect(await verifyPhase('extract_facts', b2)).toBe(true);
+  // A forged generation has no recorded outcome: not proven.
+  expect(await verifyPhase('extract_facts', { ...b2, generation: String(Number(b2.generation) + 1) })).toBe(false);
 }, 120_000);
 
 test('the completion verifier re-proves the index natively and refuses a tampered repaired page', async () => {
   const f = await fixture();
-  await seedDriftSource(f.sourceId);
+  await seedDriftSource(f.sourceId, false);
   const job = await f.schedule();
   expect(await f.control.startup({ queue: 'default', registeredNames: ['autopilot-cycle'] })).toMatchObject({ state: 'ready' });
   expect((await f.control.claim('direct-cycle', 60000, 'default', ['autopilot-cycle']))?.id).toBe(job.id);
@@ -308,7 +326,7 @@ test('paused autopilot claims nothing and writes nothing; doctor stays fail-loud
 
 test('the phase pump itself refuses to run any adapter write under a pause snapshot that does not allow it', async () => {
   const f = await fixture();
-  await seedDriftSource(f.sourceId);
+  await seedDriftSource(f.sourceId, false);
   const before = await factsSnapshot(f.sourceId);
   const job = await f.schedule();
   const running = f.control;
@@ -450,17 +468,202 @@ test('extract_facts walks a source larger than one claim in bounded windows and 
       { type: 'note', title: `n${i}`, compiled_truth: 'No facts fence here.', timeline: '', frontmatter: {} }, { sourceId: f.sourceId });
   });
   const outcomes = [];
-  for (let run = 0; run < 3; run++) {
+  for (let run = 0; run < 4; run++) {
     const job = await f.schedule();
     expect((await runWorker(f.control, job.id, 120_000)).status).toBe('completed');
     const b = await bindingOf(job.id);
     outcomes.push(await readPhaseArtifact<Record<string, any>>(engine, job.id, outcomeFile('extract_facts', b.generation)));
     expect(await verifyPhase('extract_facts', b)).toBe(false);
+    // After run 2: corrupt its outcome bytes. That is job 2's integrity problem;
+    // run 3 must restart the walk instead of failing forever.
+    if (run === 1) await engine.executeRaw("UPDATE minion_attachments SET content=convert_to('{}','UTF8'),size_bytes=2 WHERE job_id=$1", [job.id]);
   }
   const last = `notes/n-${String(FACTS_PAGE_LIMIT - 1).padStart(5, '0')}`;
   expect(outcomes.map(o => [o!.disposition, o!.cursorStart, o!.nextAfter, o!.pages.length])).toEqual([
     ['backlog', '', last, FACTS_PAGE_LIMIT],
     ['backlog', last, null, 1], // resumed after the recorded cursor, reached the end
-    ['backlog', '', last, FACTS_PAGE_LIMIT], // a whole walk never fits one claim here
+    ['backlog', '', last, FACTS_PAGE_LIMIT], // corrupt prior ignored (restart); a whole walk never fits one claim here
+    ['backlog', last, null, 1],
   ]);
 }, 300_000);
+
+test('extract_facts: a source of exactly FACTS_PAGE_LIMIT pages completes in one claim (full final window probe)', async () => {
+  const f = await fixture();
+  await coordinated(f.sourceId, async tx => {
+    for (let i = 0; i < FACTS_PAGE_LIMIT; i++) await tx.putPage(`notes/e-${String(i).padStart(5, '0')}`,
+      { type: 'note', title: `e${i}`, compiled_truth: 'No facts fence here.', timeline: '', frontmatter: {} }, { sourceId: f.sourceId });
+  });
+  const job = await f.schedule();
+  const row = await runWorker(f.control, job.id, 120_000);
+  expect(row.result?.phases.phases).toContainEqual({ phase: 'extract_facts', state: 'ran', disposition: 'complete' });
+  expect(await verifyPhase('extract_facts', await bindingOf(job.id))).toBe(true);
+}, 300_000);
+
+// ── Fix round 1 regressions ──────────────────────────────────────────────
+
+const steal = (sourceId: string) => engine.executeRaw('UPDATE gbrain_cycle_locks SET acquisition_token=gen_random_uuid() WHERE id=$1', [cycleLockIdFor(sourceId)]);
+async function directClaim(f: Awaited<ReturnType<typeof fixture>>, token: string) {
+  const job = await f.schedule(f.sourceId === 'default' ? {} : undefined);
+  expect(await f.control.startup({ queue: 'default', registeredNames: ['autopilot-cycle'] })).toMatchObject({ state: 'ready' });
+  expect((await f.control.claim(token, 120000, 'default', ['autopilot-cycle']))?.id).toBe(job.id);
+  return job;
+}
+const outcomeOf = async (jobId: number, phase: 'extract_facts' | 'extract_atoms') =>
+  readPhaseArtifact<Record<string, any>>(engine, jobId, outcomeFile(phase, (await bindingOf(jobId)).generation));
+const prose = (marker: string) => `Synthetic meeting notes ${marker}. ` + 'In the synthetic study, weekly check-ins kept the cohort engaged and the team reviewed pricing. '.repeat(8);
+
+test('extract_facts: a cycle-lock takeover mid-walk refuses every later write and parks the job', async () => {
+  const f = await fixture();
+  for (const slug of ['people/a-drift', 'people/b-drift', 'people/c-drift']) {
+    await seedPage(f.sourceId, slug, FENCE(`| 1 | Claim for ${slug} | fact | 1.0 | world | high | 2020-01-01 |  | s |  |`));
+  }
+  // Takeover lands while repairing people/b-drift (inside its own already-fenced transaction).
+  await engine.executeRaw(`CREATE OR REPLACE FUNCTION d1_test_steal() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN
+    IF NEW.source_markdown_slug='people/b-drift' THEN UPDATE gbrain_cycle_locks SET acquisition_token=gen_random_uuid() WHERE id='gbrain-cycle:'||NEW.source_id; END IF;
+    RETURN NEW; END $fn$`);
+  await engine.executeRaw('CREATE TRIGGER d1_test_steal AFTER INSERT ON facts FOR EACH ROW EXECUTE FUNCTION d1_test_steal()');
+  try {
+    const job = await directClaim(f, 'takeover');
+    expect(await f.control.runPhases(job.id, 'takeover')).toEqual({ state: 'parked', reason: 'cycle_lock_lost',
+      phases: [{ phase: 'extract_atoms', state: 'excluded' }] });
+    expect(await factsOf(f.sourceId, 'people/a-drift')).toHaveLength(1);
+    expect(await factsOf(f.sourceId, 'people/b-drift')).toHaveLength(1); // committed under the lock it held
+    expect(await factsOf(f.sourceId, 'people/c-drift')).toEqual([]); // refused after the takeover
+    expect(await artifacts(job.id)).toEqual([]);
+  } finally {
+    await engine.executeRaw('DROP TRIGGER IF EXISTS d1_test_steal ON facts');
+    await engine.executeRaw('DROP FUNCTION IF EXISTS d1_test_steal()');
+    await engine.executeRaw('DELETE FROM gbrain_cycle_locks WHERE id=$1', [cycleLockIdFor(f.sourceId)]);
+  }
+}, 120_000);
+
+test('extract_facts: revision CAS supersedes a page republished between observation and repair; refusal vs transient contention', async () => {
+  const f = await fixture();
+  await seedPage(f.sourceId, 'people/cas', FENCE('| 1 | Observed claim | fact | 1.0 | world | high | 2020-01-01 |  | s |  |'));
+  await seedPage(f.sourceId, 'people/defer', FENCE('| 1 | Contended claim | fact | 1.0 | world | high | 2020-01-01 |  | s |  |'));
+  await seedPage(f.sourceId, 'people/ok', FENCE('| 1 | Repairable claim | fact | 1.0 | world | high | 2020-01-01 |  | s |  |'));
+  await seedPage(f.sourceId, 'people/refuse', FENCE('| 1 | Refused claim | fact | 1.0 | world | high | 2020-01-01 |  | s |  |'));
+  await engine.executeRaw(`CREATE OR REPLACE FUNCTION d1_test_refuse() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN
+    IF NEW.source_markdown_slug='people/refuse' THEN RAISE EXCEPTION USING ERRCODE='P0001', MESSAGE='synthetic guard refusal'; END IF;
+    IF NEW.source_markdown_slug='people/defer' THEN RAISE EXCEPTION USING ERRCODE='40001', MESSAGE='synthetic serialization failure'; END IF;
+    RETURN NEW; END $fn$`);
+  await engine.executeRaw('CREATE TRIGGER d1_test_refuse BEFORE INSERT ON facts FOR EACH ROW EXECUTE FUNCTION d1_test_refuse()');
+  // Republish people/cas right after the adapter's unlocked observation of it.
+  const original = engine.readPageSnapshot;
+  let bumped = false;
+  (engine as any).readPageSnapshot = async function (this: BrainEngine, slug: string, opts?: any) {
+    const result = await original.call(this, slug, opts);
+    if (!bumped && this === engine && slug === 'people/cas') {
+      bumped = true;
+      await coordinated(f.sourceId, tx => tx.executeRaw("UPDATE pages SET knowledge_revision=gen_random_uuid() WHERE source_id=$1 AND slug='people/cas'", [f.sourceId]));
+    }
+    return result;
+  };
+  try {
+    const job = await directClaim(f, 'cas');
+    expect(await f.control.runPhases(job.id, 'cas')).toMatchObject({ state: 'completed' });
+    const outcome = await outcomeOf(job.id, 'extract_facts');
+    expect(outcome!.disposition).toBe('complete_with_exceptions');
+    expect(Object.fromEntries(outcome!.pages.map((p: { slug: string; d: string }) => [p.slug, p.d]))).toEqual({
+      'people/cas': 'superseded', 'people/defer': 'repair_deferred', 'people/ok': 'repaired', 'people/refuse': 'repair_refused' });
+    expect(await factsOf(f.sourceId, 'people/cas')).toEqual([]);
+    expect(await factsOf(f.sourceId, 'people/ok')).toHaveLength(1);
+    expect(await verifyPhase('extract_facts', await bindingOf(job.id))).toBe(false);
+  } finally {
+    (engine as any).readPageSnapshot = original;
+    await engine.executeRaw('DROP TRIGGER IF EXISTS d1_test_refuse ON facts');
+    await engine.executeRaw('DROP FUNCTION IF EXISTS d1_test_refuse()');
+  }
+  expect(bumped).toBe(true);
+}, 120_000);
+
+test('extract_atoms: non-world fence rows and takes never reach the provider or an atom; private/variant pages are not disclosed', async () => {
+  process.env.GBRAIN_SCHEMA_PACK = 'gbrain-everything';
+  const f = await fixture('default');
+  const fenced = `${prose('ATOMS-TWO fenced-source')}\n\n## Facts\n\n<!--- gbrain:facts:begin -->
+| # | claim | kind | confidence | visibility | notability | valid_from | valid_until | source | context |
+|---|-------|------|------------|------------|------------|------------|-------------|--------|---------|
+| 1 | WORLD-ROW-OK visible claim | fact | 1.0 | world | high | 2020-01-01 |  | s |  |
+| 2 | SECRET-PRIVATE-ROW weekly check-ins kept the cohort engaged | fact | 1.0 | private | high | 2020-01-01 |  | s |  |
+<!--- gbrain:facts:end -->
+
+<!--- gbrain:takes:begin -->
+| # | claim | kind | who | weight | since | source |
+|---|-------|------|-----|--------|-------|--------|
+| 1 | SECRET-TAKE-ROW holder opinion | take | alice-example | 0.5 | 2020-01 | s |
+<!--- gbrain:takes:end -->
+`;
+  await seedPage('default', 'meetings/fenced', fenced, { type: 'meeting' });
+  await seedPage('default', 'meetings/spaced-private', prose('ATOMS-TWO SECRET-SPACED-PRIVATE'), { type: 'meeting', frontmatter: { visibility: ' Private ' } });
+  await seedPage('default', 'meetings/two-fences', `${prose('ATOMS-TWO SECRET-DOUBLE-FENCE')}\n<!--- gbrain:facts:begin -->\n<!--- gbrain:facts:end -->\n<!--- gbrain:facts:begin -->\n<!--- gbrain:facts:end -->\n`, { type: 'meeting' });
+  const job = await f.schedule({});
+  expect((await runWorker(f.control, job.id)).status).toBe('completed');
+  // Page-level privacy is normalized (lower/trim) already at discovery: never even planned.
+  const planned = (await readPhaseArtifact<{ items: Array<{ slug: string }> }>(engine, job.id, `${PHASE_ARTIFACT_PREFIX}extract_atoms.plan.json`))!.items.map(i => i.slug);
+  expect(planned).toContain('meetings/fenced'); expect(planned).not.toContain('meetings/spaced-private');
+  const seen = chatInputs.join('\n');
+  expect(seen).toContain('WORLD-ROW-OK'); // row-level strip, not a whole-page skip
+  for (const secret of ['SECRET-PRIVATE-ROW', 'SECRET-TAKE-ROW', 'SECRET-SPACED-PRIVATE', 'SECRET-DOUBLE-FENCE']) expect(seen).not.toContain(secret);
+  const atoms = await engine.executeRaw<{ compiled_truth: string; fm: Record<string, unknown> }>(
+    "SELECT compiled_truth,frontmatter AS fm FROM pages WHERE source_id='default' AND type='atom'");
+  expect(atoms.some(a => a.fm.source_slug === 'meetings/fenced')).toBe(true);
+  for (const a of atoms) expect(JSON.stringify(a)).not.toMatch(/SECRET-/);
+  // The variant-fence page is withheld and checkpointed (not re-attempted until edited).
+  expect((await engine.executeRaw<{ tombstoned: boolean }>('SELECT tombstoned FROM extract_atoms_transcript_state WHERE file_path=$1',
+    [protectedPageCheckpointKey('meetings/two-fences')]))[0]?.tombstoned).toBe(true);
+}, 180_000);
+
+test('extract_atoms: source made private after disclosure, or republished before publication, is never published', async () => {
+  process.env.GBRAIN_SCHEMA_PACK = 'gbrain-everything';
+  const f = await fixture('default');
+  await seedPage('default', 'meetings/flip-next', prose('ATOMS-TWO flip-next-source'), { type: 'meeting' });
+  await seedPage('default', 'meetings/flip', prose('ATOMS-TWO flip-source'), { type: 'meeting' }); // newest: processed first
+  onChat = async content => {
+    if (!content.includes('flip-source')) return;
+    // Visibility flips while the provider call is in flight (frontmatter only), for this
+    // page AND for an already-planned page not yet disclosed (gate must re-check it).
+    await coordinated('default', tx => tx.executeRaw(`UPDATE pages SET frontmatter=frontmatter||'{"visibility":"private"}'::jsonb
+      WHERE source_id='default' AND slug IN ('meetings/flip','meetings/flip-next')`));
+  };
+  const job = await directClaim(f, 'flip');
+  expect(await f.control.runPhases(job.id, 'flip')).toMatchObject({ state: 'completed' });
+  onChat = null;
+  const receipts = async () => (await engine.executeRaw('SELECT 1 FROM persistence_requests WHERE principal_id=$1', [f.client.clientId])).length;
+  expect(await receipts()).toBe(0);
+  expect((await outcomeOf(job.id, 'extract_atoms'))!.withheldPublications).toBeGreaterThan(0);
+  expect(chatInputs.some(c => c.includes('flip-next-source'))).toBe(false); // re-checked at the disclosure gate
+  // Crash before the outcome, source public again but at a NEW revision: the
+  // recorded item is re-validated on resume and still not published.
+  await coordinated('default', tx => tx.executeRaw(`UPDATE pages SET frontmatter=frontmatter-'visibility',knowledge_revision=gen_random_uuid()
+    WHERE source_id='default' AND slug='meetings/flip'`));
+  await engine.executeRaw('DELETE FROM minion_attachments WHERE job_id=$1 AND filename LIKE $2', [job.id, '%.outcome.%']);
+  const before = chatCalls;
+  expect(await f.control.runPhases(job.id, 'flip')).toMatchObject({ state: 'completed' });
+  expect(chatCalls).toBe(before); expect(await receipts()).toBe(0);
+}, 180_000);
+
+test('extract_atoms: an interrupted provider attempt (lock lost before its record) is never repeated; its estimate is charged', async () => {
+  process.env.GBRAIN_SCHEMA_PACK = 'gbrain-everything';
+  const f = await fixture('default');
+  await seedPage('default', 'meetings/crash', prose('ATOMS-TWO crash-source'), { type: 'meeting' });
+  onChat = async content => { if (content.includes('crash-source')) await steal('default'); };
+  const job = await directClaim(f, 'crash');
+  expect(await f.control.runPhases(job.id, 'crash')).toMatchObject({ state: 'parked', reason: 'cycle_lock_lost' });
+  onChat = null;
+  const files = await artifacts(job.id);
+  const crashOrdinal = (await readPhaseArtifact<{ items: Array<{ ordinal: number; slug: string }> }>(engine, job.id,
+    `${PHASE_ARTIFACT_PREFIX}extract_atoms.plan.json`))!.items.find(i => i.slug === 'meetings/crash')!.ordinal;
+  expect(files).toContain(`${PHASE_ARTIFACT_PREFIX}extract_atoms.attempt-${crashOrdinal}.json`);
+  expect(files).not.toContain(`${PHASE_ARTIFACT_PREFIX}extract_atoms.item-${crashOrdinal}.json`); // refused after takeover
+  expect(chatInputs.filter(c => c.includes('crash-source'))).toHaveLength(1);
+  await engine.executeRaw('DELETE FROM gbrain_cycle_locks WHERE id=$1', [cycleLockIdFor('default')]); // the taker is gone
+  expect(await f.control.runPhases(job.id, 'crash')).toMatchObject({ state: 'completed' });
+  expect(chatInputs.filter(c => c.includes('crash-source'))).toHaveLength(1); // ambiguous: never re-asked
+  const record = await readPhaseArtifact<Record<string, any>>(engine, job.id, `${PHASE_ARTIFACT_PREFIX}extract_atoms.item-${crashOrdinal}.json`);
+  expect(record).toMatchObject({ state: 'ambiguous_attempt', failCount: 1, pages: [] });
+  expect(record!.spendUsd).toBeGreaterThan(0);
+  const [spend] = await engine.executeRaw<{ cents: string | null }>("SELECT sum(spend_cents)::text AS cents FROM mcp_spend_log WHERE client_id=$1 AND operation='extract_atoms'", [f.client.clientId]);
+  expect(Number(spend.cents)).toBeGreaterThan(0);
+  expect((await engine.executeRaw<{ fail_count: number }>('SELECT fail_count FROM extract_atoms_transcript_state WHERE file_path=$1',
+    [protectedPageCheckpointKey('meetings/crash')]))[0].fail_count).toBe(1);
+}, 180_000);

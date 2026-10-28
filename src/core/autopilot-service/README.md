@@ -166,14 +166,26 @@ completion never stamps source-cycle or global freshness.
 - Pause: claim-time parking already keeps a whole cycle `waiting` unless every
   cycle phase is allowed. The pump also parks the job, before any adapter
   write, when its pause snapshot does not allow every planned adapter phase.
+- Fencing: every adapter mutation transaction re-proves the live permit, the
+  per-source cycle-lock acquisition and the claimed job row FOR SHARE; a lock
+  refresh precedes every provider call and publication. A takeover parks the job.
 - `extract_facts` repairs fence/index drift with publication's own canonical
-  projection (expire-and-detach, never delete; `cli:` rows preserved) under
-  the coordinated write capability, page lock and revision CAS. Checkout-backed
+  projection (expire-and-detach, never delete; `cli:` rows preserved; an
+  index-side expiry or validity bound is never re-opened) under the coordinated
+  write capability, page lock and revision CAS. An unprojectable or refused page
+  makes the walk `complete_with_exceptions`, which never verifies. Checkout-backed
   sources are `unmigrated_checkout`: the phantom-redirect pass needs filesystem
   publication that is not migrated. Checkoutless sources (production) have no
   phantom pass by construction.
 - `extract_atoms` freezes its plan and reserved request IDs before any paid
-  call, freezes provider output before publication, publishes atom pages only
+  call. A per-item attempt marker (with its cost estimate) commits in the same
+  transaction as the disclosure check, immediately before the call; an attempt
+  with no frozen result is never repeated in that job (charged at its estimate,
+  counted toward the malformed bound). The provider sees only the body with all
+  takes fences removed and world facts rows kept (fail-closed on variant or
+  multiple fences); quotes verify against that text. Publication re-checks the
+  source revision and page privacy. Spend settles per item inside its record
+  transaction and the cap is per job. It freezes provider output before publication, publishes atom pages only
   as native `put_page` requests under the worker's principal, and keeps its
   zero-yield/malformed checkpoint in `extract_atoms_transcript_state` (no
   source-page edit). `visibility: private` pages are skipped: the adapter has

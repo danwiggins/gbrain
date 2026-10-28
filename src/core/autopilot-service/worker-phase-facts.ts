@@ -30,10 +30,10 @@ import { OperationError } from '../ops/contract.ts';
 import { withCoordinatedWrite } from '../persistence/context.ts';
 import { applyCanonicalFactRows, compileCanonicalFactRows, type CanonicalFactRow } from '../persistence/canonical-projections.ts';
 import { upsertExtractRollup } from '../extract/rollup-writer.ts';
-import { assertWorkerExecutionPhase, prepareWorkerExecutionPhase, readWorkerExecutionBinding,
+import { prepareWorkerExecutionPhase, readWorkerExecutionBinding,
   type WorkerExecutionBinding, type WorkerExecutionPermit, type WorkerExecutionPhasePermit } from './worker-extraction-permit.ts';
-import { assertHeader, outcomeFile, phaseHeader, PhaseIntegrityError, PHASE_ARTIFACT_PREFIX, readPhaseArtifact,
-  writePhaseArtifact, type PhaseHeader } from './worker-phase-contract.ts';
+import { assertHeader, CycleLockLostError, outcomeFile, phaseHeader, PhaseIntegrityError, PHASE_ARTIFACT_PREFIX, readPhaseArtifact,
+  writePhaseArtifact, type PhaseFence, type PhaseHeader } from './worker-phase-contract.ts';
 
 export const FACTS_PAGE_LIMIT = 2000;
 const FACTS_BATCH = 100;
@@ -41,10 +41,11 @@ const DEADLINE_MARGIN_MS = 60_000;
 /** Non-fence origins the legacy reconcile never touched (#1928). */
 const PRESERVED_SOURCE_PREFIXES = ['cli:'] as const;
 
-type PageDisposition = 'in_sync' | 'repaired' | 'non_authoritative' | 'superseded' | 'repair_refused';
+type PageDisposition = 'in_sync' | 'repaired' | 'non_authoritative' | 'superseded' | 'repair_refused' | 'repair_deferred';
 interface PageEntry { slug: string; revision: string | null; d: PageDisposition; }
 export interface FactsOutcome extends PhaseHeader {
-  disposition: 'complete' | 'backlog' | 'unmigrated_checkout';
+  /** complete_with_exceptions: whole walk done, but some page could not be proven or repaired (never verified). */
+  disposition: 'complete' | 'complete_with_exceptions' | 'backlog' | 'unmigrated_checkout';
   walkStartedAt: string; cursorStart: string; nextAfter: string | null; repaired: number; pages: PageEntry[];
 }
 
@@ -59,9 +60,11 @@ const indexedRows = (db: Pick<BrainEngine, 'executeRaw'>, sourceId: string, slug
       valid_from,valid_until,expired_at
     FROM facts WHERE source_id=$1 AND source_markdown_slug=$2 AND row_num IS NOT NULL ORDER BY row_num,id`, [sourceId, slug]);
 
+const STOP_CODES = new Set(['permission_denied', 'worker_deadline', 'worker_control_busy', 'phase_integrity', 'cycle_lock_lost']);
+const TRANSIENT_CODES = new Set(['40001', '40P01', '55P03', '57014']);
 const preserved = (row: IndexedRow) => PRESERVED_SOURCE_PREFIXES.some(p => (row.source ?? '').startsWith(p));
 const time = (value: Date | string | null | undefined) => value == null ? null : new Date(value).getTime();
-/** Same fields publication's projection writes; struck-row dates compare by NULL-ness (they are stamped "today"). */
+/** Same fields publication's projection writes; struck-row dates compare by presence (they are stamped "today"). */
 function sameAttributes(d: CanonicalFactRow, e: IndexedRow): boolean {
   const num = (v: number | string | null | undefined) => v == null ? null : Number(v);
   return d.kind === e.kind && d.notability === e.notability && (d.context ?? null) === (e.context ?? null)
@@ -69,7 +72,9 @@ function sameAttributes(d: CanonicalFactRow, e: IndexedRow): boolean {
     && (typeof d.confidence !== 'number' || e.confidence != null && Math.abs(d.confidence - Number(e.confidence)) <= 1e-6)
     && (d.claim_metric ?? null) === (e.claim_metric ?? null) && num(d.claim_value) === num(e.claim_value)
     && (d.claim_unit ?? null) === (e.claim_unit ?? null) && (d.claim_period ?? null) === (e.claim_period ?? null)
-    && (d.valid_until == null) === (e.valid_until == null) && (d.expired_at == null) === (e.expired_at == null)
+    // One direction only (preserveIndexedExpiry): a struck/bounded fence row must be
+    // bounded in the index; an open fence row never re-opens an indexed bound.
+    && (d.valid_until == null || e.valid_until != null) && (d.expired_at == null || e.expired_at != null)
     && (d.valid_from == null || time(d.valid_from) === time(e.valid_from));
 }
 /** in_sync: the projection would change nothing. blocked: a preserved row holds a fence row position. */
@@ -102,21 +107,34 @@ async function liveSource(db: Pick<BrainEngine, 'executeRaw'>, b: Readonly<Worke
   return source;
 }
 
-/** Resume point: the latest earlier outcome of this client/source/incarnation that stopped on backlog. */
+/**
+ * Resume point: the latest earlier outcome of this client/source/incarnation
+ * that stopped on backlog. A prior artifact that is corrupt or not bound to its
+ * own job is that job's integrity problem: it is ignored here (walk restarts at
+ * the beginning) rather than blocking every later job.
+ */
 async function priorCursor(db: BrainEngine, b: Readonly<WorkerExecutionBinding>): Promise<string> {
+  const pattern = `${PHASE_ARTIFACT_PREFIX}extract_facts.outcome.g`.replace(/[\\%_]/g, '\\$&') + '%';
   const rows = await db.executeRaw<{ job_id: number; filename: string }>(`SELECT a.job_id,a.filename FROM minion_attachments a
       JOIN minion_jobs j ON j.id=a.job_id
      WHERE j.id<$1 AND j.queue=$2 AND j.name='autopilot-cycle' AND j.submission_authority->>'clientId'=$3
        AND j.submission_authority->>'sourceId'=$4 AND j.submission_authority->>'sourceIncarnation'=$5
-       AND a.filename LIKE $6
+       AND a.filename LIKE $6 ESCAPE '\\'
      ORDER BY j.id DESC,a.id DESC LIMIT 1`,
-  [b.jobId, b.queue, b.clientId, b.sourceId, b.sourceIncarnation, `${PHASE_ARTIFACT_PREFIX}extract_facts.outcome.g%`]);
+  [b.jobId, b.queue, b.clientId, b.sourceId, b.sourceIncarnation, pattern]);
   if (!rows.length) return '';
-  const prior = await readPhaseArtifact<FactsOutcome>(db, Number(rows[0].job_id), rows[0].filename);
-  return prior?.disposition === 'backlog' && typeof prior.nextAfter === 'string' ? prior.nextAfter : '';
+  const jobId = Number(rows[0].job_id);
+  try {
+    const prior = await readPhaseArtifact<FactsOutcome>(db, jobId, rows[0].filename);
+    assertHeader(prior, { version: 1, phase: 'extract_facts', jobId, sourceId: b.sourceId, sourceIncarnation: b.sourceIncarnation });
+    return prior?.disposition === 'backlog' && typeof prior.nextAfter === 'string' ? prior.nextAfter : '';
+  } catch (error) {
+    if (error instanceof PhaseIntegrityError) return '';
+    throw error;
+  }
 }
 
-async function reconcilePage(raw: BrainEngine, phase: WorkerExecutionPhasePermit, sourceId: string, slug: string): Promise<PageEntry> {
+async function reconcilePage(raw: BrainEngine, guard: PhaseFence, phase: WorkerExecutionPhasePermit, sourceId: string, slug: string): Promise<PageEntry> {
   const snapshot = await raw.readPageSnapshot(slug, { sourceId });
   if (!snapshot) return { slug, revision: null, d: 'superseded' };
   const desired = compile(snapshot.page, slug, sourceId);
@@ -125,7 +143,7 @@ async function reconcilePage(raw: BrainEngine, phase: WorkerExecutionPhasePermit
   if (drift !== 'drift') return { slug, revision: snapshot.revision, d: drift === 'in_sync' ? 'in_sync' : 'non_authoritative' };
   try {
     const d = await raw.transaction(async (tx): Promise<PageDisposition> => {
-      await assertWorkerExecutionPhase(tx, phase);
+      await guard.fence(tx, phase);
       await tx.lockPageKeys([{ sourceId, slug }]);
       const current = await tx.readPageSnapshot(slug, { sourceId });
       if (!current || current.revision !== snapshot.revision || current.sourceIncarnation !== snapshot.sourceIncarnation) return 'superseded';
@@ -134,24 +152,26 @@ async function reconcilePage(raw: BrainEngine, phase: WorkerExecutionPhasePermit
       const now = factIndexDrift(rows, await indexedRows(tx, sourceId, slug));
       if (now !== 'drift') return now === 'in_sync' ? 'in_sync' : 'non_authoritative';
       await withCoordinatedWrite(tx, [sourceId], () => applyCanonicalFactRows(tx, rows, slug, sourceId,
-        { preserveSourcePrefixes: PRESERVED_SOURCE_PREFIXES }));
+        { preserveSourcePrefixes: PRESERVED_SOURCE_PREFIXES, preserveIndexedExpiry: true }));
       // The projection must leave nothing a re-run would change.
       if (factIndexDrift(rows, await indexedRows(tx, sourceId, slug)) !== 'in_sync') throw new PhaseIntegrityError();
       return 'repaired';
     });
     return { slug, revision: snapshot.revision, d };
   } catch (error) {
-    // Permit, deadline, integrity and abort failures stop the phase; a guarded
-    // database refusal of one page (e.g. a recorded withdrawal) is recorded.
-    if (error instanceof PhaseIntegrityError || error instanceof OperationError
+    // Permit, deadline, lock, integrity and abort failures stop the phase.
+    // Transient contention defers this page (retryable, phase incomplete);
+    // any other refusal of this page's write (guard/trigger) is recorded.
+    const code = String((error as { code?: unknown })?.code ?? '');
+    if (error instanceof PhaseIntegrityError || error instanceof CycleLockLostError || STOP_CODES.has(code)
       || (error as { name?: string })?.name === 'AbortError') throw error;
-    return { slug, revision: snapshot.revision, d: 'repair_refused' };
+    return { slug, revision: snapshot.revision, d: TRANSIENT_CODES.has(code) ? 'repair_deferred' : 'repair_refused' };
   }
 }
 
 export interface PhaseRunResult { state: 'ran' | 'parked'; disposition?: string; reason?: string; }
 
-export async function runProtectedExtractFacts(raw: BrainEngine, permit: WorkerExecutionPermit, heartbeat: () => Promise<void>,
+export async function runProtectedExtractFacts(raw: BrainEngine, permit: WorkerExecutionPermit, guard: PhaseFence,
   signal?: AbortSignal, shutdownSignal?: AbortSignal): Promise<PhaseRunResult> {
   const b = readWorkerExecutionBinding(raw, permit);
   const source = await liveSource(raw, b);
@@ -161,7 +181,7 @@ export async function runProtectedExtractFacts(raw: BrainEngine, permit: WorkerE
   let phase = await prepareWorkerExecutionPhase(raw, permit);
   const finish = async (outcome: FactsOutcome): Promise<PhaseRunResult> => {
     await raw.transaction(async tx => {
-      await assertWorkerExecutionPhase(tx, phase);
+      await guard.fence(tx, phase);
       await writePhaseArtifact(tx, b.jobId, outcomeFile('extract_facts', b.generation), outcome);
     });
     return { state: 'ran', disposition: outcome.disposition };
@@ -182,15 +202,20 @@ export async function runProtectedExtractFacts(raw: BrainEngine, permit: WorkerE
     phase = await prepareWorkerExecutionPhase(raw, permit);
     for (const { slug } of batch) {
       signal?.throwIfAborted();
-      pages.push(await reconcilePage(raw, phase, b.sourceId, slug));
+      pages.push(await reconcilePage(raw, guard, phase, b.sourceId, slug));
       after = slug;
     }
-    await heartbeat();
+    await guard.heartbeat();
     if (batch.length < want) { reachedEnd = true; break; }
   }
-  const complete = reachedEnd && cursorStart === '';
+  // A full final window: probe whether anything is left after it (exactly-limit sources complete).
+  if (!reachedEnd && pages.length >= FACTS_PAGE_LIMIT) {
+    reachedEnd = !(await raw.executeRaw('SELECT 1 FROM pages WHERE source_id=$1 AND deleted_at IS NULL AND slug>$2 LIMIT 1', [b.sourceId, after])).length;
+  }
+  const whole = reachedEnd && cursorStart === '';
+  const exceptions = pages.some(p => p.d === 'non_authoritative' || p.d === 'repair_refused' || p.d === 'repair_deferred');
   const outcome: FactsOutcome = { ...base, cursorStart, pages, repaired: pages.filter(p => p.d === 'repaired').length,
-    disposition: complete ? 'complete' : 'backlog', nextAfter: reachedEnd ? null : after };
+    disposition: !whole ? 'backlog' : exceptions ? 'complete_with_exceptions' : 'complete', nextAfter: reachedEnd ? null : after };
   await upsertExtractRollup(raw, { kind: 'facts.fence', source_id: b.sourceId, cost_delta: 0, round_completed_delta: 1, halt_delta: 0 });
   return finish(outcome);
 }
@@ -211,7 +236,7 @@ export async function verifyProtectedExtractFacts(tx: BrainEngine, b: Readonly<W
   if (outcome.disposition !== 'complete' || !Array.isArray(outcome.pages) || outcome.pages.length > FACTS_PAGE_LIMIT) return false;
   const source = await liveSource(tx, b);
   if (source.local_path) return false;
-  if (outcome.pages.some(p => p.d === 'repair_refused')) return false;
+  if (outcome.pages.some(p => p.d !== 'in_sync' && p.d !== 'repaired' && p.d !== 'superseded')) throw new PhaseIntegrityError(); // 'complete' never carries exceptions
   const walked = outcome.pages.map(p => p.slug);
   if (new Set(walked).size !== walked.length) throw new PhaseIntegrityError();
   const [uncovered] = await tx.executeRaw<{ n: string | number }>(`SELECT count(*) AS n FROM pages
