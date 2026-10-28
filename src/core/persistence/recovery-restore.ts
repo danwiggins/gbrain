@@ -309,6 +309,7 @@ export function parseCurrentAuthOverlay(value: unknown): CurrentAuthOverlay {
  * (it cannot authenticate). Client revocation mirrors oauth-grants.ts
  * revokeClient: mark deleted and remove its codes and tokens (sessions). */
 export async function applyCurrentAuthOverlay(target: BrainEngine, input: unknown) {
+  // Schema-qualified: a session search_path can never redirect a revocation.
   const overlay = parseCurrentAuthOverlay(input);
   return target.transaction(async tx => {
     const result = { accessTokensRevoked: [] as string[], accessTokensAbsent: [] as string[],
@@ -316,25 +317,25 @@ export async function applyCurrentAuthOverlay(target: BrainEngine, input: unknow
       localWritersRevoked: [] as string[], localWritersAbsent: [] as string[], configApplied: [] as string[],
       epoch: overlay.epoch, servingFenced: true as const, production_gates_passed: [] as string[] };
     for (const t of overlay.accessTokens) {
-      const rows = await tx.executeRaw(`UPDATE access_tokens SET revoked_at=COALESCE(revoked_at,$2::timestamptz)
+      const rows = await tx.executeRaw(`UPDATE public.access_tokens SET revoked_at=COALESCE(revoked_at,$2::timestamptz)
         WHERE id=$1::uuid RETURNING id`, [t.id, t.revokedAt]);
       (rows.length ? result.accessTokensRevoked : result.accessTokensAbsent).push(t.id);
     }
     for (const c of overlay.oauthClients) {
-      const rows = await tx.executeRaw(`UPDATE oauth_clients SET deleted_at=COALESCE(deleted_at,$2::timestamptz)
+      const rows = await tx.executeRaw(`UPDATE public.oauth_clients SET deleted_at=COALESCE(deleted_at,$2::timestamptz)
         WHERE client_id=$1 RETURNING client_id`, [c.clientId, c.revokedAt]);
       if (!rows.length) { result.oauthClientsAbsent.push(c.clientId); continue; }
       result.oauthClientsRevoked.push(c.clientId);
-      await tx.executeRaw('DELETE FROM oauth_codes WHERE client_id=$1', [c.clientId]);
-      result.oauthTokensDeleted += (await tx.executeRaw('DELETE FROM oauth_tokens WHERE client_id=$1 RETURNING 1', [c.clientId])).length;
+      await tx.executeRaw('DELETE FROM public.oauth_codes WHERE client_id=$1', [c.clientId]);
+      result.oauthTokensDeleted += (await tx.executeRaw('DELETE FROM public.oauth_tokens WHERE client_id=$1 RETURNING 1', [c.clientId])).length;
     }
     for (const w of overlay.localWriters) {
-      const rows = await tx.executeRaw(`UPDATE persistence_local_writers SET revoked_at=COALESCE(revoked_at,$2::timestamptz)
+      const rows = await tx.executeRaw(`UPDATE public.persistence_local_writers SET revoked_at=COALESCE(revoked_at,$2::timestamptz)
         WHERE id=$1::uuid RETURNING id`, [w.id, w.revokedAt]);
       (rows.length ? result.localWritersRevoked : result.localWritersAbsent).push(w.id);
     }
     for (const c of overlay.config) {
-      await tx.executeRaw(`INSERT INTO config(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`, [c.key, c.value]);
+      await tx.executeRaw(`INSERT INTO public.config(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`, [c.key, c.value]);
       result.configApplied.push(c.key);
     }
     return result;
