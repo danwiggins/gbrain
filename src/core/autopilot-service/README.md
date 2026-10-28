@@ -267,8 +267,10 @@ insert-once as the generation's outcome.
   reason `<phase>_checkout_present`, `<phase>_declared_by_pack`,
   `<phase>_pack_unresolved`, `<phase>_pack_changed_restart_required` or
   `<phase>_enabled`. Nothing is recorded and no attempt is consumed. The job
-  is released `delayed` for 60 s on every claim, and doctor `autopilot_pause`
-  warns with the parked jobs grouped by name and reason. Turning such a phase
+  is released `delayed`: 60 s, doubling for each identical consecutive reason
+  up to 1 h. The park trail in `stacktrace` keeps its newest 20 entries
+  (`minions/park-trail.ts`). Doctor `autopilot_pause` warns with the parked
+  jobs grouped by name and reason. Turning such a phase
   on is a later adapter's job, not a config flip.
 - Liveness compared with the legacy cycle: on a checkout-backed source the
   legacy cycle ran its filesystem phases. Here the job parks at
@@ -284,3 +286,15 @@ insert-once as the generation's outcome.
   adapter would need principal-scoped spend, a frozen candidate plan before any
   paid call, and that page published as a native `put_page` request with a
   reserved request ID. That adapter is not built; enabling drift parks the job.
+
+### D2 follow-ups (known, not fixed)
+
+- The pack's live read is a filesystem read inside the pre-call and publication
+  transactions. Move it to just before each transaction opens, and bind the
+  transaction to that read.
+- The first use after an install can raise a spurious
+  `*_pack_changed_restart_required`. This happens when the pack changes between
+  the baseline's first resolve and the first live read.
+- extract_atoms' park reasons are now prefixed (`extract_atoms_pack_changed_restart_required`,
+  `extract_atoms_pack_unavailable`, `extract_atoms_plan_pending_pack_changed`).
+  Its recorded `pack_unavailable` disposition is unchanged.

@@ -48,7 +48,7 @@ import {
 } from './db-probe.ts';
 import { buildControlledJobContext, buildJobContext } from './job-context.ts';
 import type { WorkerControlPort } from '../autopilot-service/worker-control-contract.ts';
-import { WorkerTaskParkedError } from '../autopilot-service/worker-task-parked.ts';
+import { PARK_BASE_MS, PARK_REPEAT, WorkerTaskParkedError } from '../autopilot-service/worker-task-parked.ts';
 import {
   runJobInChild,
   ChildSpawnInfraError,
@@ -1417,7 +1417,7 @@ export class MinionWorker extends EventEmitter {
       if (err instanceof WorkerTaskParkedError && this.workerControl) {
         // Retained original native work is pending, not a failed provider call.
         // Native release keeps UUID/body/receipt authority and consumes no attempt.
-        await this.queue.releaseLeaseFullJob(job.id, lockToken, err.message, 60_000);
+        await this.queue.releaseLeaseFullJob(job.id, lockToken, err.message, PARK_BASE_MS, PARK_REPEAT);
         return;
       }
 

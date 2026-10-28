@@ -149,6 +149,22 @@ async function liveSource(db: Pick<BrainEngine, 'executeRaw'>, b: Readonly<Worke
 async function packDeclaresStrict(owner: BrainEngine | undefined): Promise<boolean> {
   return (await ownerPackMeasurement(owner)).declared.includes('extract_atoms');
 }
+const packParkReason = (error: unknown) => error instanceof PackChangedError ? 'extract_atoms_pack_changed_restart_required' : 'extract_atoms_pack_unavailable';
+/** A frozen plan still owns spend or publications: an attempt marker without its record, or a record with unfinished receipts. */
+async function planPending(raw: BrainEngine, b: Readonly<WorkerExecutionBinding>): Promise<boolean> {
+  const plan = await readPhaseArtifact<AtomsPlan>(raw, b.jobId, artifactFile('extract_atoms', PLAN));
+  if (!plan) return false;
+  assertHeader(plan, jobHeader('extract_atoms', b));
+  for (const item of plan.items) {
+    const record = await readPhaseArtifact<ItemRecord>(raw, b.jobId, itemFile(item.ordinal));
+    if (!record) { if (await readPhaseArtifact(raw, b.jobId, attemptFile(item.ordinal))) return true; continue; }
+    for (const page of record.pages) {
+      const state = receiptState(await receipt(raw, b, page.requestId), b, page);
+      if (state === 'pending' || state === 'absent') return true; // not yet terminal: unpublished or in flight
+    }
+  }
+  return false;
+}
 const discover = (db: BrainEngine, sourceId: string, limit: number) =>
   discoverExtractablePages(db, sourceId, undefined, limit, { strict: true, protectedCheckpoints: true, excludePrivate: true });
 
@@ -283,10 +299,11 @@ export async function runProtectedExtractAtoms(raw: BrainEngine, permit: WorkerE
   if (b.sourceId === 'default' && source.local_path) return finish('unmigrated_checkout');
   let declared: boolean;
   try { declared = await packDeclaresStrict(raw); } catch (error) {
-    if (error instanceof PackChangedError) return { state: 'parked', reason: 'pack_changed_restart_required' };
+    if (error instanceof PackChangedError) return { state: 'parked', reason: 'extract_atoms_pack_changed_restart_required' };
     return finish('pack_unavailable');
   }
-  if (!declared) return finish('not_in_active_pack');
+  // A frozen plan with an unsettled attempt or an unfinished publication is never abandoned as a pack skip.
+  if (!declared) return await planPending(raw, b) ? { state: 'parked', reason: 'extract_atoms_plan_pending_pack_changed' } : finish('not_in_active_pack');
 
   let plan = await readPhaseArtifact<AtomsPlan>(raw, b.jobId, artifactFile('extract_atoms', PLAN));
   if (plan) assertHeader(plan, jobHeader('extract_atoms', b));
@@ -373,7 +390,7 @@ export async function runProtectedExtractAtoms(raw: BrainEngine, permit: WorkerE
           await guard.fence(tx, phase);
           // The pack that admitted this run must still be the live pack (no paid call on a stale baseline).
           try { await packDeclaresStrict(raw); } catch (error) {
-            return { kind: 'pack' as const, reason: error instanceof PackChangedError ? 'pack_changed_restart_required' : 'pack_unavailable' };
+            return { kind: 'pack' as const, reason: packParkReason(error) };
           }
           const snapshot = await tx.readPageSnapshot(item.slug, { sourceId: b.sourceId });
           if (!snapshot || snapshot.page.content_hash !== item.contentHash) return { kind: 'superseded' as const };
@@ -454,9 +471,12 @@ export async function runProtectedExtractAtoms(raw: BrainEngine, permit: WorkerE
       await guard.heartbeat();
       const current = await raw.transaction(async tx => {
         await guard.fence(tx, phase);
+        // Resumed items skip the pre-call gate: the pack is re-proven here before ANY publication (and its embedding).
+        try { if (!await packDeclaresStrict(raw)) return 'extract_atoms_pack_changed_restart_required'; } catch (error) { return packParkReason(error); }
         const source = await tx.readPageSnapshot(item.slug, { sourceId: b.sourceId });
         return !!source && !isPrivatePage(source.page.frontmatter) && source.revision === done!.sourceRevision;
       });
+      if (typeof current === 'string') return { state: 'parked', reason: current };
       if (!current) { withheld = true; break; }
       auth ??= await workerAuth(raw, deps, b);
       const state = await publish(raw, auth, b, page);

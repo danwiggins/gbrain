@@ -32,6 +32,7 @@ import { createWorkerPhasePump, verifyProtectedPhase } from '../src/core/autopil
 import { PHASE_ARTIFACT_PREFIX, PROTECTED_PHASES, outcomeFile, readPhaseArtifact, type ProtectedPhase } from '../src/core/autopilot-service/worker-phase-contract.ts';
 import { bindProtectedPackSource, ownerPackSource, SKIP_PHASES, skipRefusal, type SkipMeasurement, type SkipOutcome,
   type SkipPhase } from '../src/core/autopilot-service/worker-phase-skips.ts';
+import { PARK_BASE_MS, PARK_REPEAT } from '../src/core/autopilot-service/worker-task-parked.ts';
 import { digest, sha256, stableJson } from '../src/core/persistence/digest.ts';
 import { ALL_PHASES, MAINTENANCE_PHASES, packDeclaresPhase, PHASE_SCOPE, SOURCE_FRESHNESS_PHASES } from '../src/core/cycle.ts';
 import { legacyCycleBrainDir, legacyCycleCheckoutInputs, measureCyclePack, PHASE_ENABLE_GATES,
@@ -48,13 +49,14 @@ import { deploymentRuntime } from '../src/core/persistence/deployment-runtime.ts
 import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
 import { registerLocalWriter } from '../src/core/persistence/identity.ts';
 import { assertSafeE2eDatabaseUrl } from './helpers/db-guard.ts';
-import { ATOMS_ONLY_PACK, installSyntheticPacks } from './helpers/synthetic-schema-pack.ts';
+import { ATOMS_ONLY_PACK, installSyntheticPacks, rewriteSyntheticPack } from './helpers/synthetic-schema-pack.ts';
 import { __setChatTransportForTests, __setEmbedTransportForTests } from '../src/core/ai/gateway.ts';
 
 const BACKEND = process.env.GBRAIN_TEST_PHASE_BACKEND === 'postgres' ? 'postgres' : 'pglite';
 const SINCE = '2026-10-28T00:00:00.000Z';
 const CONCEPTS_PACK = 'synthetic-atoms-and-concepts';
 const NO_LENS_PACK = 'synthetic-no-lens-phases';
+const EDITABLE_PACK = 'synthetic-editable';
 const CHECKOUT = ['lint', 'backlinks', 'sync', 'synthesize', 'extract', 'patterns'] as const;
 const FLAGS = { enrich_thin: 'cycle.enrich_thin.enabled', skillopt: 'cycle.skillopt.enabled', drift: 'dream.drift.enabled' } as const;
 const pauseOf = (allow_phases: string[]) => resolveAutopilotPause({ engine: BACKEND,
@@ -69,6 +71,7 @@ let checkoutDir: string; let checkoutSource: string; let restorePacks: () => voi
 let packHook: (() => Promise<PackMeasurement>) | null = null;
 /** When set, the REAL production owner source (resolved once, frozen) is the bound baseline. */
 let ownerBaseline: (() => Promise<PackMeasurement>) | null = null;
+let chatReply: (() => string) | null = null;
 const priorEnv = { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY, GBRAIN_SCHEMA_PACK: process.env.GBRAIN_SCHEMA_PACK,
   GBRAIN_SKILLS_DIR: process.env.GBRAIN_SKILLS_DIR };
 const pool = Array.from({ length: 6 }, () => `skip-${randomUUID().replaceAll('-', '').slice(0, 16)}`);
@@ -88,9 +91,15 @@ beforeAll(async () => {
   provider = new GBrainOAuthProvider({ sql: sqlQueryForEngine(engine), transaction: fn => engine.transaction(tx => fn(sqlQueryForEngine(tx))) });
   [{ brain_id: brainId }] = await engine.executeRaw<{ brain_id: string }>('SELECT brain_id FROM persistence_brain WHERE singleton=1');
   process.env.ANTHROPIC_API_KEY = 'synthetic-no-network';
-  __setChatTransportForTests(async () => { chatCalls++; throw new Error('no provider call is expected in skip adapters'); });
+  __setChatTransportForTests(async () => {
+    chatCalls++;
+    if (!chatReply) throw new Error('no provider call is expected in skip adapters');
+    const text = chatReply();
+    return { text, blocks: [{ type: 'text', text }], stopReason: 'end', model: 'anthropic:claude-haiku-4-5', providerId: 'anthropic',
+      usage: { input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, cache_creation_tokens: 0 } } as never;
+  });
   __setEmbedTransportForTests(async () => { embedCalls++; throw new Error('no embedding call is expected in skip adapters'); });
-  restorePacks = installSyntheticPacks({ [CONCEPTS_PACK]: ['extract_atoms', 'synthesize_concepts'], [NO_LENS_PACK]: [] });
+  restorePacks = installSyntheticPacks({ [CONCEPTS_PACK]: ['extract_atoms', 'synthesize_concepts'], [NO_LENS_PACK]: [], [EDITABLE_PACK]: ['extract_atoms'] });
   checkoutDir = mkdtempSync(join(tmpdir(), 'gbrain-d2-checkout-'));
   checkoutSource = `skip-co-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
@@ -119,7 +128,7 @@ afterAll(async () => {
 beforeEach(async () => {
   await engine.executeRaw('DELETE FROM minion_jobs');
   await engine.executeRaw('DELETE FROM config WHERE key=ANY($1::text[])', [[...Object.values(FLAGS), 'sync.repo_path']]);
-  chatCalls = 0; embedCalls = 0; process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; packHook = null; ownerBaseline = null;
+  chatCalls = 0; embedCalls = 0; process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; packHook = null; ownerBaseline = null; chatReply = null;
 });
 
 let poolNext = 0;
@@ -523,17 +532,20 @@ test('checkout inputs: the values the shared helper reads differently are unreac
   const handlers = new Map<string, (job: any) => Promise<any>>();
   await registerBuiltinHandlers({ register(name: string, fn: (job: any) => Promise<any>) { handlers.set(name, fn); } } as never, engine, { quiet: true });
   const legacy = handlers.get('autopilot-cycle')!;
-  for (const source_id of ['', 0, false, 'Not A Valid Id!']) {
-    // Validation precedes any use of the checkout inputs: '' / 0 / false never reach legacyCycleBrainDir as "bound".
-    await expect(legacy({ id: 1, data: { source_id }, signal: new AbortController().signal })).rejects.toThrow(/invalid source_id/);
+  // Validation precedes any use of the checkout inputs: '' / 0 / false never reach legacyCycleBrainDir as "bound".
+  for (const [source_id, why] of [['', 'regex'], [0, 'not a string'], [false, 'not a string'], ['Not A Valid Id!', 'regex']] as const) {
+    await expect(legacy({ id: 1, data: { source_id }, signal: new AbortController().signal }))
+      .rejects.toThrow(`autopilot-cycle: invalid source_id (${why}): ${JSON.stringify(source_id)}`);
   }
   const f = await fixture();
+  const outcomes: Record<string, string> = {};
   for (const source_id of [null, '', 0, false]) {
-    const outcome = await f.claim({ source_id }).then(({ job, token, control }) => control.runPhases(job.id, token))
-      .then(() => 'ran', (error: { code?: string }) => error?.code ?? 'refused');
-    expect({ source_id, outcome }).not.toEqual({ source_id, outcome: 'ran' }); // never a source_id the binding did not admit
+    outcomes[JSON.stringify(source_id)] = await f.claim({ source_id }).then(({ job, token, control }) => control.runPhases(job.id, token))
+      .then(() => 'ran', (error: { code?: string; message?: string }) => error?.code ?? `uncoded:${error?.message}`);
     await engine.executeRaw('DELETE FROM minion_jobs');
   }
+  // The protected input binds the approval's source: any other source_id is a contradicted original job.
+  expect(outcomes).toEqual({ null: 'phase_integrity', '""': 'phase_integrity', 0: 'phase_integrity', false: 'phase_integrity' });
 });
 
 test('liveness: a refused job backs off (delayed 60 s, no attempt, no re-claim spin) and doctor reports it by reason', async () => {
@@ -557,6 +569,36 @@ test('liveness: a refused job backs off (delayed 60 s, no attempt, no re-claim s
   expect(check.status).toBe('warn');
   expect(check.message).toContain('Parked protected jobs by reason: autopilot-cycle:lint_checkout_present=1.');
   expect(check.details?.parked_by_reason).toEqual({ 'autopilot-cycle:lint_checkout_present': 1 });
+  // The same reason again (the real worker path): the backoff doubles; the trail grows by one.
+  await engine.executeRaw("UPDATE minion_jobs SET status='waiting', delay_until=NULL WHERE id=$1", [job.id]);
+  expect((await runWorker(f.control, job.id)).status).toBe('delayed');
+  const second = await timing();
+  expect(Number(second.wait_s)).toBeGreaterThan(110); expect(Number(second.wait_s)).toBeLessThanOrEqual(120);
+  expect(Number(second.trail)).toBe(Number(first.trail) + 1);
+}, 120_000);
+
+test('park release policy: identical consecutive reasons back off exponentially to 1 h; a new reason resets; the trail keeps 20', async () => {
+  const f = await fixture();
+  const job = await f.schedule();
+  expect(await f.control.startup({ queue: 'default', registeredNames: ['autopilot-cycle'] })).toMatchObject({ state: 'ready' });
+  const park = async (n: number, reason: string) => {
+    await engine.executeRaw("UPDATE minion_jobs SET status='waiting', delay_until=NULL WHERE id=$1", [job.id]);
+    expect((await f.control.claim(`park-${n}`, 60000, 'default', ['autopilot-cycle']))?.id).toBe(job.id);
+    await f.control.releaseLeaseFullJob(job.id, `park-${n}`, `Protected native task parked: ${reason}`, PARK_BASE_MS, PARK_REPEAT);
+    const [row] = await engine.executeRaw<{ wait_s: number | string; trail: number; last: string; attempts: number }>(
+      `SELECT extract(epoch from delay_until - now()) AS wait_s, jsonb_array_length(stacktrace) AS trail,
+         stacktrace->>(jsonb_array_length(stacktrace)-1) AS last, attempts_made AS attempts FROM minion_jobs WHERE id=$1`, [job.id]);
+    return { wait: Math.round(Number(row.wait_s)), trail: Number(row.trail), last: row.last, attempts: Number(row.attempts) };
+  };
+  const waits: number[] = [];
+  for (let n = 0; n < 9; n++) waits.push((await park(n, 'lint_checkout_present')).wait);
+  expect(waits).toEqual([60, 120, 240, 480, 960, 1920, 3600, 3600, 3600]);
+  const reset = await park(9, 'drift_enabled');
+  expect(reset).toMatchObject({ wait: 60, last: 'Protected native task parked: drift_enabled', attempts: 0 });
+  for (let n = 10; n < 30; n++) await park(n, `reason-${n % 2}`); // alternating: no repeat growth, trail capped
+  const last = await park(30, 'reason-1');
+  expect(last.trail).toBe(PARK_REPEAT.keep); // 31 parks, newest 20 kept
+  expect(last.wait).toBe(120); // n=29 was reason-1 too: one consecutive repeat
 }, 120_000);
 
 test('config equivalence: the proof and the legacy wrapper decide the same for every value, read through engine.getConfig', async () => {
@@ -615,7 +657,7 @@ test('extract_atoms never makes a paid call on a stale baseline: the live pack i
   process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; const A = await measureCyclePack();
   let calls = 0; packHook = async () => { if (++calls === 3) process.env.GBRAIN_SCHEMA_PACK = NO_LENS_PACK; return A; };
   const { job, token, control } = await f.claim({});
-  expect(await control.runPhases(job.id, token)).toMatchObject({ state: 'parked', reason: 'pack_changed_restart_required' });
+  expect(await control.runPhases(job.id, token)).toMatchObject({ state: 'parked', reason: 'extract_atoms_pack_changed_restart_required' });
   expect(calls).toBe(3); expect(chatCalls).toBe(0);
   const files = await artifacts(job.id);
   expect(files.some(n => n.includes('extract_atoms.plan'))).toBe(true); // the plan was frozen before the gate tx
@@ -624,7 +666,7 @@ test('extract_atoms never makes a paid call on a stale baseline: the live pack i
   process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK;
   calls = 0; packHook = async () => { if (++calls === 2) process.env.GBRAIN_SCHEMA_PACK = NO_LENS_PACK; return A; };
   const early = await f.claim({});
-  expect(await early.control.runPhases(early.job.id, early.token)).toMatchObject({ state: 'parked', reason: 'pack_changed_restart_required' });
+  expect(await early.control.runPhases(early.job.id, early.token)).toMatchObject({ state: 'parked', reason: 'extract_atoms_pack_changed_restart_required' });
   expect((await artifacts(early.job.id)).some(n => n.includes('extract_atoms.'))).toBe(false);
   expect(chatCalls).toBe(0);
   } finally {
@@ -633,3 +675,64 @@ test('extract_atoms never makes a paid call on a stale baseline: the live pack i
     await engine.executeRaw("DELETE FROM config WHERE key='models.dream.extract_atoms'");
   }
 }, 120_000);
+
+test('the live pack read bypasses the registry cache: a same-name manifest edit inside the stat TTL is seen at once', async () => {
+  const priorTtl = process.env.GBRAIN_PACK_STAT_TTL_MS; process.env.GBRAIN_PACK_STAT_TTL_MS = '600000';
+  try {
+    process.env.GBRAIN_SCHEMA_PACK = EDITABLE_PACK;
+    const baseline = await measureCyclePack();
+    expect(await packDeclaresPhase(engine, 'extract_atoms')).toBe(true); // warms the stat-TTL cache
+    rewriteSyntheticPack(EDITABLE_PACK, []); // same name, extract_atoms removed, well inside the TTL
+    expect(await packDeclaresPhase(engine, 'extract_atoms')).toBe(true); // witness: the cached legacy read is stale
+    expect((await measureCyclePack()).declared).toEqual([]); // the protected read is not
+    packHook = async () => baseline;
+    const f = await fixture('default');
+    const { job, token, control } = await f.claim({});
+    expect(await control.runPhases(job.id, token)).toMatchObject({ state: 'parked', reason: 'synthesize_concepts_pack_changed_restart_required' });
+    expect(chatCalls).toBe(0);
+  } finally {
+    rewriteSyntheticPack(EDITABLE_PACK, ['extract_atoms']); await measureCyclePack();
+    if (priorTtl === undefined) delete process.env.GBRAIN_PACK_STAT_TTL_MS; else process.env.GBRAIN_PACK_STAT_TTL_MS = priorTtl;
+  }
+}, 120_000);
+
+test('a resumed prepared item re-proves the pack before publication; a restart whose pack drops extract_atoms keeps the pending plan parked', async () => {
+  const f = await fixture('default');
+  const SLUG = 'meetings/d2-resume';
+  await engine.setConfig('models.dream.extract_atoms', 'anthropic:claude-haiku-4-5');
+  const body = 'Synthetic meeting notes. In the synthetic study, weekly check-ins kept the cohort engaged and the team reviewed pricing. '.repeat(8);
+  await engine.transaction(tx => withCoordinatedWrite(tx, ['default'], () => tx.putPage(SLUG,
+    { type: 'meeting', title: 'd2 resume', compiled_truth: body, timeline: '', frontmatter: {} }, { sourceId: 'default' })));
+  chatReply = () => JSON.stringify([{ title: 'Synthetic resume insight', atom_type: 'insight', body: 'Weekly check-ins kept the synthetic cohort engaged.' }]);
+  const requests = async () => (await engine.executeRaw('SELECT 1 FROM persistence_requests WHERE principal_id=$1', [f.client.clientId])).length;
+  const embeddings = async () => (await engine.executeRaw("SELECT 1 FROM persistence_effects WHERE kind='embedding' AND source_id='default'")).length;
+  try {
+    process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; const A = await measureCyclePack();
+    // Run 1, reads: preflight (1), atoms' gate (2), pre-call (3), publication (4) — the live pack changes at 4.
+    let calls = 0; packHook = async () => { if (++calls === 4) process.env.GBRAIN_SCHEMA_PACK = NO_LENS_PACK; return A; };
+    const { job, token, control } = await f.claim({});
+    const before = await embeddings();
+    expect(await control.runPhases(job.id, token)).toMatchObject({ state: 'parked', reason: 'extract_atoms_pack_changed_restart_required' });
+    expect(calls).toBe(4); expect(chatCalls).toBe(1); expect(await requests()).toBe(0);
+    expect((await artifacts(job.id)).filter(n => /extract_atoms\.(attempt|item)-0/.test(n))).toHaveLength(2); // prepared, unpublished
+    // Run 2: the RESUMED item skips the paid gate; the live pack changes at its publication read (3).
+    process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK;
+    calls = 0; packHook = async () => { if (++calls === 3) process.env.GBRAIN_SCHEMA_PACK = NO_LENS_PACK; return A; };
+    expect(await control.runPhases(job.id, token)).toMatchObject({ state: 'parked', reason: 'extract_atoms_pack_changed_restart_required' });
+    expect(calls).toBe(3); expect(chatCalls).toBe(1);
+    expect(await requests()).toBe(0); expect(await embeddings()).toBe(before); // no publication, no embedding queued
+    // A restart whose baseline drops extract_atoms: the pending plan is never abandoned as a pack skip.
+    packHook = null; ownerBaseline = ownerPackSource(); // live = baseline = the no-lens pack
+    expect(await control.runPhases(job.id, token)).toMatchObject({ state: 'parked', reason: 'extract_atoms_plan_pending_pack_changed' });
+    expect((await artifacts(job.id)).some(n => n.includes('extract_atoms.outcome'))).toBe(false);
+    // Back on the admitting pack: the resumed item reaches publication (no second paid call).
+    process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; ownerBaseline = null;
+    await control.runPhases(job.id, token);
+    expect(await requests()).toBeGreaterThan(0); expect(chatCalls).toBe(1);
+  } finally {
+    // A shared PostgreSQL test database outlives this file.
+    await topology(`DELETE FROM pages WHERE source_id='default' AND (slug=$1 OR (type='atom' AND frontmatter->>'source_slug'=$1))`, [SLUG]);
+    await engine.executeRaw('DELETE FROM extract_atoms_transcript_state WHERE file_path LIKE $1', ['%d2-resume%']);
+    await engine.executeRaw("DELETE FROM config WHERE key='models.dream.extract_atoms'");
+  }
+}, 180_000);

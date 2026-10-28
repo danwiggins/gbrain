@@ -1,3 +1,4 @@
+import { parkDelayMsSql, parkTrailSql, type ParkRepeat } from './park-trail.ts';
 import { assertAutomaticRetention, currentRetentionDecision, denyManualPurge } from '../retention-policy.ts';
 import { EXTRACTION_CHILD_QUEUE, EXTRACTION_QUEUE, RESERVED_EXTRACTION_PREFIX } from '../autopilot-service/extraction-contract.ts';
 import { OperationError } from '../ops/contract.ts';
@@ -1854,7 +1855,7 @@ export class MinionQueue {
     id: number,
     lockToken: string,
     errorText: string,
-    backoffMs: number,
+    backoffMs: number, repeat?: ParkRepeat, // parked protected jobs: bounded trail + repeat backoff (park-trail.ts)
   ): Promise<MinionJob | null> {
     return this.fence.controlSingle(id, lockToken, async tx => {
     const original = this.workerScope ? { queue: null, authority: null } : await this.genericMutationSnapshot(id, false, undefined, tx);
@@ -1864,8 +1865,8 @@ export class MinionQueue {
       `UPDATE minion_jobs SET
         status = 'delayed',
         error_text = $1,
-        stacktrace = COALESCE(stacktrace, '[]'::jsonb) || to_jsonb($1::text),
-        delay_until = now() + ($2::double precision * interval '1 millisecond'),
+        stacktrace = ${repeat ? parkTrailSql(repeat) : `COALESCE(stacktrace, '[]'::jsonb) || to_jsonb($1::text)`},
+        delay_until = now() + (${repeat ? parkDelayMsSql(repeat) : '$2::double precision'} * interval '1 millisecond'),
         started_at = NULL,
         lock_token = NULL, lock_until = NULL, updated_at = now()
        WHERE id = $3 AND status = 'active' AND lock_token = $4

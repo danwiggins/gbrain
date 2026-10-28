@@ -30,13 +30,14 @@ export interface PackMeasurement { identity: string; manifestSha8: string; alias
  * it). Throws when the pack cannot be resolved; packDeclaresPhase maps that to
  * "not declared", a protected proof must not.
  */
-export async function resolveCyclePack() {
+export async function resolveCyclePack(fresh = false) {
   const { loadActivePack } = await import('../schema-pack/load-active.ts');
   const { loadConfig } = await import('../config.ts');
-  return loadActivePack({ cfg: loadConfig(), remote: false });
+  return loadActivePack({ cfg: loadConfig(), remote: false, fresh });
 }
+/** Always a fresh read of the manifest bytes (bypasses the registry's stat-TTL cache). */
 export async function measureCyclePack(): Promise<PackMeasurement> {
-  const resolved = await resolveCyclePack();
+  const resolved = await resolveCyclePack(true);
   return { identity: resolved.identity, manifestSha8: resolved.manifest_sha8, aliasClosureHash: resolved.alias_closure_hash,
     declared: [...(resolved.manifest.phases ?? [])].map(String).sort() };
 }

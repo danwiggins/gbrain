@@ -61,6 +61,8 @@ export interface LoadActivePackInput {
   gbrainYml?: string;
   /** Tier-4 brain-wide DB config (overrides tier 6 file-plane). */
   dbConfig?: string;
+  /** Bypass the stat-TTL cache: read the manifest bytes now (protected proofs; never a hot path). */
+  fresh?: boolean;
 }
 
 /**
@@ -155,7 +157,7 @@ export async function loadActivePack(input: LoadActivePackInput): Promise<Resolv
   // v0.40.6.0: TTL-gated cache fast path. Inside STAT_TTL_MS (default 1s)
   // returns immediately (~10ns). Outside the window: stats files in the
   // extends chain; cascade-invalidates and falls through on mtime change.
-  const cached = tryCachedPack(resolution.pack_name);
+  const cached = input.fresh ? null : tryCachedPack(resolution.pack_name);
   if (cached) return cached;
   const manifest = await loadPackManifestByName(resolution.pack_name);
   return await resolveLoadedPack(manifest);
