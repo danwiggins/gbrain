@@ -68,24 +68,18 @@ import { createGlobalLlmHaltTracker, haltedClassOf, type GlobalLlmErrorClass } f
 import { importFromContent } from '../import-file.ts';
 import { serializeMarkdown } from '../markdown.ts';
 import { truncateUtf8 } from '../text-safe.ts';
-import { BudgetExhausted, BudgetTracker, loadPricingOverrides } from '../budget/budget-tracker.ts';
-import { resolveExtractAtomsCostGate, resolveEmbedModelForCostGate } from './extract-atoms-cost-gate.ts';
+import { BudgetExhausted } from '../budget/budget-tracker.ts';
 import { writeReceipt } from '../extract/receipt-writer.ts';
 import { upsertExtractRollup } from '../extract/rollup-writer.ts';
 import { createHash } from 'crypto';
 import { slugifySegment } from '../sync.ts';
-import { resolveTierDefault } from '../model-config.ts';
 import { isUndefinedTableError, warnOncePerProcess } from '../utils.ts';
 import { normalizeForGrounding } from './synthesize-verify.ts';
 import type { TranscriptPageIndex } from '../transcripts/discover.ts';
 
-const DEFAULT_BUDGET_USD = 0.3;
-// #4529 + #4540: per-item extractor caps, overridable via
-// cycle.extract_atoms.* config keys (max_input_chars — with the #4529
-// legacy alias max_source_chars — plus max_output_tokens / pacing_ms).
-// Exported so tests pin the defaults instead of re-hardcoding the literals.
-export const DEFAULT_EXTRACT_MAX_INPUT_CHARS = 50_000;
-export const DEFAULT_EXTRACT_MAX_OUTPUT_TOKENS = 4096;
+import { DEFAULT_BUDGET_USD, resolveExtractAtomsSettings, createExtractAtomsBudgetTracker } from './extract-atoms-settings.ts';
+export { DEFAULT_EXTRACT_MAX_INPUT_CHARS, DEFAULT_EXTRACT_MAX_OUTPUT_TOKENS, resolveExtractAtomsModel,
+  resolveExtractAtomsModelWithSource } from './extract-atoms-settings.ts';
 
 /**
  * gbrain#4148: consecutive same-content failures of a content-deterministic
@@ -208,7 +202,7 @@ export interface ExtractAtomsOpts {
   progress?: ProgressReporter;
 }
 
-interface ExtractedAtom {
+export interface ExtractedAtom {
   title: string;
   atom_type: typeof ATOM_TYPES[number];
   body: string;
@@ -300,7 +294,7 @@ export function locateQuote(
   return valid[0]!;
 }
 
-const EXTRACT_PROMPT = `You extract atomic content nuggets from a transcript.
+export const EXTRACT_PROMPT = `You extract atomic content nuggets from a transcript.
 
 An atom is a single-source, self-contained idea that could become a tweet,
 quote, or short essay angle. Each atom must:
@@ -333,6 +327,30 @@ interface DiscoveredPage {
   contentHash: string;
 }
 
+export interface ExtractAtomsDiscoveryOpts {
+  /** Rethrow query failures instead of failing soft to an empty result. */
+  strict?: boolean;
+  /** Also honour the protected worker adapter's page checkpoints (see below). */
+  protectedCheckpoints?: boolean;
+}
+
+/**
+ * The protected worker adapter cannot stamp `atoms_scan_hash` into a source
+ * page's frontmatter: that is a canonical page edit, refused outside native
+ * publication. Its zero-yield / bounded-failure checkpoint lives in the
+ * existing (source_id, file_path, content_hash)-keyed
+ * extract_atoms_transcript_state table under a reserved key that can never be a
+ * transcript path. Content-hash keyed, so an edit re-eligibilizes the page.
+ */
+export const PROTECTED_PAGE_CHECKPOINT_PREFIX = 'gbrain-protected-page:';
+export function protectedPageCheckpointKey(slug: string): string { return `${PROTECTED_PAGE_CHECKPOINT_PREFIX}${slug}`; }
+const PROTECTED_PAGE_CHECKPOINT_EXCLUSION_SQL = `AND NOT EXISTS (
+        SELECT 1 FROM extract_atoms_transcript_state t
+         WHERE t.source_id = p.source_id
+           AND t.file_path = '${PROTECTED_PAGE_CHECKPOINT_PREFIX}' || p.slug
+           AND t.content_hash = substring(p.content_hash from 1 for 16)
+           AND t.tombstoned)`;
+
 /**
  * v0.41.2.1 (D2) — single-SQL discovery + idempotency filter for brain
  * pages. Discovers extractable pages whose content_hash has no
@@ -359,6 +377,7 @@ export async function discoverExtractablePages(
   sourceId: string,
   affectedSlugs?: string[],
   limit: number = PAGE_DISCOVERY_BUDGET,
+  opts: ExtractAtomsDiscoveryOpts = {},
 ): Promise<DiscoveredPage[]> {
   const hasFilter = Array.isArray(affectedSlugs) && affectedSlugs.length > 0;
   const sql = `
@@ -375,6 +394,7 @@ export async function discoverExtractablePages(
       ${RAW_SOURCE_HOLDER_EXCLUSION_SQL}
       AND length(COALESCE(p.compiled_truth, '')) >= $3
       AND COALESCE(p.frontmatter->>'atoms_scan_hash', '') <> substring(p.content_hash from 1 for 16)
+      ${opts.protectedCheckpoints ? PROTECTED_PAGE_CHECKPOINT_EXCLUSION_SQL : ''}
       ${hasFilter ? "AND p.slug = ANY($5::text[])" : ''}
       AND NOT EXISTS (
         SELECT 1
@@ -407,6 +427,8 @@ export async function discoverExtractablePages(
       contentHash: r.content_hash,
     }));
   } catch (err) {
+    // The protected adapter must never read a failed query as "no work".
+    if (opts.strict) throw err;
     const msg = err instanceof Error ? err.message : String(err);
     console.error(`[extract_atoms] page-discovery query failed: ${msg}`);
     return []; // fail-soft: transcript path still proceeds
@@ -483,7 +505,7 @@ export async function countExtractAtomsBacklog(
   }
 }
 
-async function resolvePageDiscoveryLimit(engine: BrainEngine): Promise<number> {
+export async function resolvePageDiscoveryLimit(engine: BrainEngine): Promise<number> {
   try {
     const configured = await engine.getConfig('cycle.extract_atoms.page_discovery_budget');
     if (configured) {
@@ -587,39 +609,6 @@ export async function tombstonedTranscriptsForHashes(
   }
 }
 
-/**
- * The exact two-step model resolution `runPhaseExtractAtoms` uses:
- * `models.dream.extract_atoms` DB config wins if set (same plain-`||`
- * truthiness as always — a whitespace-only value IS "configured"), else the
- * key-aware `resolveTierDefault('utility')`. Deliberately NOT
- * `resolveModel()`'s fuller chain (which also honors `models.tier.utility`,
- * `models.default`, and an env var) — extract_atoms has never read those, and
- * unifying the two behaviors is a separate, larger change. Exported so
- * `gbrain models` can report the actual routing instead of a generic chain
- * that can diverge from it in partially-configured installs; `source` comes
- * from the SAME call as `model` so the report's attribution can never
- * disagree with the resolved value. Fail-soft: a throwing config read routes
- * to the tier default (the same end state runPhaseExtractAtoms's config-read
- * try/catch has always produced).
- */
-export async function resolveExtractAtomsModelWithSource(
-  engine: BrainEngine,
-): Promise<{ model: string; source: 'config' | 'tier_default' }> {
-  let configuredModel: string | null = null;
-  try {
-    configuredModel = await engine.getConfig('models.dream.extract_atoms');
-  } catch {
-    // Fail-soft — fall through to the tier default.
-  }
-  return configuredModel
-    ? { model: configuredModel, source: 'config' }
-    : { model: resolveTierDefault('utility'), source: 'tier_default' };
-}
-
-/** String-returning wrapper for runtime callers (`runPhaseExtractAtoms`). */
-export async function resolveExtractAtomsModel(engine: BrainEngine): Promise<string> {
-  return (await resolveExtractAtomsModelWithSource(engine)).model;
-}
 
 /**
  * v0.41 minimal extract_atoms body, rebuilt for v0.41.2.1.
@@ -827,109 +816,9 @@ export async function runPhaseExtractAtoms(
   const failures: Array<{ source: string; error: string }> = [];
   let estimatedSpendUsd = 0;
   let budgetExhausted = false;
-  // #3813: key-aware tier default, not a hardcoded Anthropic model — an
-  // OPENAI_API_KEY-only install must not route to an unservable provider.
-  // Pre-computed so a config-read failure inside the try below (caught, see
-  // "Keep safe defaults" comment) still leaves extractModel on this default,
-  // matching the pre-refactor fail-soft behavior exactly.
-  let extractModel = resolveTierDefault('utility');
-  let budgetCap = DEFAULT_BUDGET_USD;
-  let explicitBudget = false; // operator SET cycle.extract_atoms.budget_usd
-  // #4529/#4540: the per-item input/output caps were hardcoded (slice(0, 50_000) +
-  // maxTokens: 4096). Operators on small-context or thinking models need to
-  // shrink/grow both without a code change; defaults are unchanged.
-  let maxInputChars = DEFAULT_EXTRACT_MAX_INPUT_CHARS;
-  let maxOutputTokens = DEFAULT_EXTRACT_MAX_OUTPUT_TOKENS;
-  let pacingMs = 0;
-  try {
-    extractModel = await resolveExtractAtomsModel(engine);
-    const configuredBudget = await engine.getConfig('cycle.extract_atoms.budget_usd');
-    if (configuredBudget) {
-      const n = Number(configuredBudget);
-      if (Number.isFinite(n) && n > 0) { budgetCap = n; explicitBudget = true; }
-    }
-    // #4529: legacy input-cap key (its own floor of 500 chars, as landed).
-    // Read FIRST so the newer #4540 max_input_chars key below wins when
-    // both are set — they name the same knob.
-    const configuredMaxSourceChars = await engine.getConfig('cycle.extract_atoms.max_source_chars');
-    if (configuredMaxSourceChars) {
-      const n = Number(configuredMaxSourceChars);
-      if (Number.isFinite(n) && n >= 500) maxInputChars = Math.floor(n);
-    }
-    const configuredMaxInput = await engine.getConfig('cycle.extract_atoms.max_input_chars');
-    if (configuredMaxInput) {
-      const n = Number(configuredMaxInput);
-      // Floor of 1000 chars: below that the extractor sees a fragment too
-      // small to yield atoms and every page burns budget for nothing.
-      if (Number.isFinite(n) && n >= 1_000) maxInputChars = Math.floor(n);
-    }
-    const configuredMaxOutput = await engine.getConfig('cycle.extract_atoms.max_output_tokens');
-    if (configuredMaxOutput) {
-      const n = Number(configuredMaxOutput);
-      // Floor of 256 tokens mirrors dream.triage.max_tokens: a smaller cap
-      // truncates every response into the malformed-output failure path.
-      if (Number.isFinite(n) && n >= 256) maxOutputTokens = Math.floor(n);
-    }
-    // Optional per-item pacing sleep (ms) so a large backlog doesn't hammer
-    // a local/self-hosted provider back-to-back. 0 (default) = no pacing.
-    const configuredPacing = await engine.getConfig('cycle.extract_atoms.pacing_ms');
-    if (configuredPacing) {
-      const n = Number(configuredPacing);
-      if (Number.isFinite(n) && n > 0) pacingMs = Math.min(60_000, Math.floor(n));
-    }
-  } catch {
-    // Keep safe defaults on any config-read failure: key-aware utility-tier
-    // model, $0.30 cap, default input cap (max_input_chars).
-  }
-  // A cost cap is only meaningful when the tracker can price EVERY call made
-  // under it. BudgetTracker.reserve() hard-fails with
-  // BudgetExhausted(reason:'no_pricing') when a model is absent from the pricing
-  // maps AND a cap is set; with no cap it warns once and proceeds. Because this
-  // phase always set a cap, every non-Anthropic chat model tripped that
-  // hard-fail on the first item, latched `budgetExhausted`, and skipped the
-  // entire workload while reporting ok.
-  //
-  // The chat model is not the only call under this tracker: the atom write
-  // site below goes through importFromContent, which chunks AND embeds inside
-  // the same withBudgetTracker scope. So the embedding model must be priceable
-  // too. Pre-fix, a $0 local chat model (ollama/llama-server) kept the cap on
-  // while an unpriced embedding route (e.g. `litellm:*`, which is deliberately
-  // NOT assumed free because a proxy can front a paid provider) threw
-  // no_pricing on the FIRST atom import — 0 atoms, `budget_exhausted: true`,
-  // $0 spent, on every run. The operator escape hatch the error message
-  // advertises (`pricing.overrides`, #4312) was also never loaded here, unlike
-  // enrich / ingest-facts / extract-conversation-facts.
-  //
-  // Only a DEFAULT cap may be dropped that way. When the operator set
-  // `cycle.extract_atoms.budget_usd` they asked for a ceiling; the gate keeps
-  // it and bills the unpriced embed route at $0 (warned once, below).
-  const pricingOverrides = await loadPricingOverrides(engine);
-  const costGate = resolveExtractAtomsCostGate(
-    extractModel,
-    resolveEmbedModelForCostGate(),
-    pricingOverrides,
-    { explicitBudget },
-  );
-  if (!costGate.enforceCap) {
-    console.error(
-      `[extract_atoms] ${costGate.unpricedKind} model "${costGate.unpricedModel}" is not in the pricing maps; ` +
-        `running without a cost gate (a cap cannot be enforced on an unpriced model). ` +
-        `Declare an operator rate to restore the cap: ` +
-        `gbrain config set pricing.overrides '{"${costGate.unpricedModel}": <usd-per-1M-tokens>}' (0 for local inference).`,
-    );
-  } else if (costGate.zeroPricedEmbedModel) {
-    console.error(
-      `[extract_atoms] embed model "${costGate.zeroPricedEmbedModel}" is not in the pricing maps; ` +
-        `cycle.extract_atoms.budget_usd is set, so the $${budgetCap.toFixed(2)} cap stays enforced and embeds bill at $0 under it. ` +
-        `Declare its real rate to meter them: ` +
-        `gbrain config set pricing.overrides '{"${costGate.zeroPricedEmbedModel}": <usd-per-1M-tokens>}'.`,
-    );
-  }
-  const budgetTracker = new BudgetTracker({
-    maxCostUsd: costGate.enforceCap ? budgetCap : undefined,
-    label: 'cycle.extract_atoms',
-    pricingOverrides: costGate.pricingOverrides ?? pricingOverrides,
-  });
+  const settings = await resolveExtractAtomsSettings(engine);
+  const { model: extractModel, budgetCap, maxInputChars, maxOutputTokens, pacingMs } = settings;
+  const budgetTracker = await createExtractAtomsBudgetTracker(engine, settings);
 
   // v0.41.19.0 (T3): throttled yield helper. Fires `opts.yieldDuringPhase`
   // every 30s. Cycle.ts threads `buildYieldDuringPhase(lock, outer)` so
@@ -1188,65 +1077,13 @@ export async function runPhaseExtractAtoms(
             item.kind === 'page'
               ? await resolvePageAtomSlug(engine, atom.title, item.slug, sourceId)
               : atomSlug(atom.title, srcRef);
-          const originFrontmatter =
-            item.kind === 'transcript'
-              ? { source_path: item.filePath }
-              : { source_slug: item.slug };
           // #4733 fail-closed: never let the upsert repoint an atom that is
           // bound to a DIFFERENT source page (pre-#4733 rows / hash collision).
           if (item.kind === 'page') {
             await assertAtomImportBinding(engine, slug, sourceId, item.slug);
           }
-          // #4706: pin the quote to its origin, or don't claim one. Located:
-          // store the ORIGINAL characters (not the model's rendering, so
-          // typographic drift can't accumulate) + [start, end) offsets into
-          // promptContent — valid against the full item too, because the cut
-          // is a prefix. Not located: the model paraphrased; drop the quote
-          // rather than persist an unverifiable one (an atom without a
-          // quotation is honest; one with a fabricated quote is not, and
-          // body/lesson/concepts stay useful either way). Verified against
-          // ONLY what the model received: searching the whole item would let
-          // a hallucinated quote that happens to appear beyond the input cap
-          // be stamped as verified provenance.
-          const loc = locateQuote(promptContent, atom.source_quote ?? '');
-          const quoteFields = atom.source_quote
-            ? (loc
-                ? {
-                    source_quote: promptContent.slice(loc.start, loc.end),
-                    source_quote_offset: [loc.start, loc.end],
-                    source_quote_verified: true,
-                  }
-                : { quote_unverified: 'model paraphrased; not present in source' })
-            : {};
-          // Serialize to markdown and import via the canonical pipeline so
-          // the atom is chunked (+ embedded when a provider is configured).
-          // engine.putPage is a bare page-row upsert that never chunks, so
-          // atoms written through it never reached content_chunks and were
-          // invisible to search — the same defect #2163 fixed for concept
-          // pages in synthesize-concepts.ts, which was never applied here.
-          //
-          // `type: 'atom'` rides in frontmatter, which parseMarkdown honours
-          // as an explicit override ahead of path inference, so the page type
-          // survives the round-trip. sourceId stays threaded (v0.41.2.1 D9 #1)
-          // so atoms still land in the source they were discovered from.
-          const md = serializeMarkdown(
-            {
-              atom_type: atom.atom_type,
-              ...originFrontmatter,
-              // Provisional until the whole item's atoms persist (see above).
-              source_hash: `pending:${hash16}`,
-              ...quoteFields,
-              ...(atom.lesson && { lesson: atom.lesson }),
-              ...(atom.concepts && atom.concepts.length > 0 && { concepts: atom.concepts }),
-              ...(atom.virality_score !== undefined && { virality_score: atom.virality_score }),
-              ...(atom.emotional_register && { emotional_register: atom.emotional_register }),
-              extracted_at: new Date().toISOString(),
-              extracted_by: 'extract_atoms-v0.41.2.1',
-            },
-            atom.body,
-            '',
-            { type: 'atom', title: atom.title, tags: [] },
-          );
+          // Provisional source_hash until the whole item's atoms persist (see above).
+          const md = renderAtomMarkdown(atom, item, promptContent, `pending:${hash16}`, new Date().toISOString());
           await importFromContent(engine, slug, md, {
             sourceId,
             noEmbed: !isAvailable('embedding'),
@@ -1432,6 +1269,74 @@ export async function runPhaseExtractAtoms(
       dry_run: opts.dryRun ?? false,
     },
   };
+}
+
+/**
+ * The canonical atom page Markdown for one extracted atom. Shared by the cycle
+ * phase (provisional `pending:` source_hash, flipped after the item persists) and
+ * the protected worker adapter (final source_hash: its frozen per-item plan plus
+ * the native journal is the completion receipt). Pure: no IO.
+ */
+export function renderAtomMarkdown(
+  atom: ExtractedAtom,
+  item: { kind: 'transcript'; filePath: string } | { kind: 'page'; slug: string },
+  promptContent: string,
+  sourceHash: string,
+  extractedAt: string,
+): string {
+  const originFrontmatter =
+    item.kind === 'transcript'
+      ? { source_path: item.filePath }
+      : { source_slug: item.slug };
+  // #4706: pin the quote to its origin, or don't claim one. Located:
+  // store the ORIGINAL characters (not the model's rendering, so
+  // typographic drift can't accumulate) + [start, end) offsets into
+  // promptContent — valid against the full item too, because the cut
+  // is a prefix. Not located: the model paraphrased; drop the quote
+  // rather than persist an unverifiable one (an atom without a
+  // quotation is honest; one with a fabricated quote is not, and
+  // body/lesson/concepts stay useful either way). Verified against
+  // ONLY what the model received: searching the whole item would let
+  // a hallucinated quote that happens to appear beyond the input cap
+  // be stamped as verified provenance.
+  const loc = locateQuote(promptContent, atom.source_quote ?? '');
+  const quoteFields = atom.source_quote
+    ? (loc
+        ? {
+            source_quote: promptContent.slice(loc.start, loc.end),
+            source_quote_offset: [loc.start, loc.end],
+            source_quote_verified: true,
+          }
+        : { quote_unverified: 'model paraphrased; not present in source' })
+    : {};
+  // Serialize to markdown and import via the canonical pipeline so
+  // the atom is chunked (+ embedded when a provider is configured).
+  // engine.putPage is a bare page-row upsert that never chunks, so
+  // atoms written through it never reached content_chunks and were
+  // invisible to search — the same defect #2163 fixed for concept
+  // pages in synthesize-concepts.ts, which was never applied here.
+  //
+  // `type: 'atom'` rides in frontmatter, which parseMarkdown honours
+  // as an explicit override ahead of path inference, so the page type
+  // survives the round-trip. sourceId stays threaded (v0.41.2.1 D9 #1)
+  // so atoms still land in the source they were discovered from.
+  return serializeMarkdown(
+    {
+      atom_type: atom.atom_type,
+      ...originFrontmatter,
+      source_hash: sourceHash,
+      ...quoteFields,
+      ...(atom.lesson && { lesson: atom.lesson }),
+      ...(atom.concepts && atom.concepts.length > 0 && { concepts: atom.concepts }),
+      ...(atom.virality_score !== undefined && { virality_score: atom.virality_score }),
+      ...(atom.emotional_register && { emotional_register: atom.emotional_register }),
+      extracted_at: extractedAt,
+      extracted_by: 'extract_atoms-v0.41.2.1',
+    },
+    atom.body,
+    '',
+    { type: 'atom', title: atom.title, tags: [] },
+  );
 }
 
 /**
@@ -1681,7 +1586,7 @@ function atomSlug(title: string, srcRef: string, sourcePageSlug?: string): strin
  *      it — that separation is the whole point of the locator fold.
  * Both reads are scoped to the write's source (unscoped-check/scoped-write).
  */
-async function resolvePageAtomSlug(
+export async function resolvePageAtomSlug(
   engine: BrainEngine,
   title: string,
   sourcePageSlug: string,
@@ -1722,7 +1627,7 @@ function isCompatibleAtomBinding(frontmatter: unknown, sourcePageSlug: string): 
  * flip owns the hash. Everything else throws and leaves the row untouched
  * (the item records a failure and stays discoverable for a human/repair).
  */
-async function assertAtomImportBinding(
+export async function assertAtomImportBinding(
   engine: BrainEngine,
   slug: string,
   sourceId: string,

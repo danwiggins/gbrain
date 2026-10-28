@@ -9,8 +9,9 @@ import { extractTimelineFromContent } from '../timeline-extract.ts';
 import { sanitizeRemoteBody } from '../remote-body.ts';
 import { OperationError } from '../ops/contract.ts';
 
-/** Compile synchronous, provider-free projections before entering publication. */
-export function prepareCanonicalProjections(page: ParsedPage, slug: string, sourceId: string): (tx: BrainEngine) => Promise<void> {
+type CanonicalBodies = Pick<ParsedPage, 'compiled_truth' | 'timeline'>;
+/** Pure, lossless parse of both canonical body sections; the one validity rule set. */
+function parseCanonicalFences(page: CanonicalBodies) {
   const fields=[page.compiled_truth,page.timeline ?? ''];
   for(const field of fields) for(const marker of [FACTS_FENCE_BEGIN,FACTS_FENCE_END,TAKES_FENCE_BEGIN,TAKES_FENCE_END]) {
     if(field.split(marker).length>2) throw new OperationError('invalid_params','Each canonical body section must contain at most one facts fence and one takes fence.');
@@ -21,6 +22,43 @@ export function prepareCanonicalProjections(page: ParsedPage, slug: string, sour
   for(const rows of [facts,takes]) if(new Set(rows.map(row=>row.rowNum)).size!==rows.length) {
     throw new OperationError('invalid_params','Canonical row numbers must be unique across the entire page.');
   }
+  return { fields, facts, takes };
+}
+export type CanonicalFactRow = ReturnType<typeof extractFactsFromFenceText>[number];
+/** The exact fact rows publication projects for these canonical bodies (throws invalid_params like publication). */
+export function compileCanonicalFactRows(page: CanonicalBodies, slug: string, sourceId: string): CanonicalFactRow[] {
+  return extractFactsFromFenceText(parseCanonicalFences(page).facts,slug,sourceId);
+}
+/**
+ * The canonical facts-index projection, shared by publication and the protected
+ * extract_facts adapter. Caller holds the coordinated write capability. Fact IDs in
+ * permanent receipts remain meaningful when a canonical row is removed/replaced:
+ * expire and detach its row position instead of deleting it. `preserveSourcePrefixes`
+ * (adapter only) leaves rows of those non-fence origins untouched.
+ */
+export async function applyCanonicalFactRows(tx: BrainEngine, factRows: readonly CanonicalFactRow[], slug: string, sourceId: string,
+  opts: { preserveSourcePrefixes?: readonly string[] } = {}): Promise<void> {
+  const incoming=JSON.stringify(factRows.map(f=>({row_num:f.row_num,fact:f.fact,visibility:f.visibility})));
+  const preserve=(opts.preserveSourcePrefixes ?? []).map(prefix=>`${prefix.replace(/[\\%_]/g,'\\$&')}%`);
+  await tx.executeRaw(`UPDATE facts f SET expired_at=COALESCE(expired_at,now()),row_num=NULL
+    WHERE source_id=$1 AND source_markdown_slug=$2 AND row_num IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM jsonb_to_recordset($3::text::jsonb) AS n(row_num integer,fact text,visibility text)
+      WHERE n.row_num=f.row_num AND n.fact=f.fact AND n.visibility=f.visibility)${preserve.length ? `
+    AND NOT (COALESCE(f.source,'') LIKE ANY($4::text[]))` : ''}`,preserve.length ? [sourceId,slug,incoming,preserve] : [sourceId,slug,incoming]);
+  if (!factRows.length) return;
+  await tx.insertFacts([...factRows],{source_id:sourceId}); // gbrain-allow-direct-insert: canonical fence projection shares the coordinated write transaction
+  for (const fact of factRows) await tx.executeRaw(`UPDATE facts SET kind=$4,notability=$5,context=$6,
+    valid_from=COALESCE($7::timestamptz,valid_from),valid_until=$8::timestamptz,expired_at=$9::timestamptz,
+    source=$10,confidence=$11,claim_metric=$12,claim_value=$13,claim_unit=$14,claim_period=$15
+    WHERE source_id=$1 AND source_markdown_slug=$2 AND row_num=$3`,
+  [sourceId,slug,fact.row_num,fact.kind,fact.notability,fact.context,fact.valid_from?.toISOString()??null,
+    fact.valid_until?.toISOString()??null,fact.expired_at?.toISOString()??null,fact.source,fact.confidence,
+    fact.claim_metric??null,fact.claim_value??null,fact.claim_unit??null,fact.claim_period??null]);
+}
+
+/** Compile synchronous, provider-free projections before entering publication. */
+export function prepareCanonicalProjections(page: ParsedPage, slug: string, sourceId: string): (tx: BrainEngine) => Promise<void> {
+  const { fields, facts, takes } = parseCanonicalFences(page);
   const body=fields.join('\n');
   const factRows=extractFactsFromFenceText(facts,slug,sourceId);
   const safe=sanitizeRemoteBody(body);
@@ -29,23 +67,7 @@ export function prepareCanonicalProjections(page: ParsedPage, slug: string, sour
   return async tx=>{
     const snapshot=await tx.readPageSnapshot(slug,{sourceId});
     if (!snapshot) return;
-    // Fact IDs in permanent receipts remain meaningful when a canonical row is
-    // removed/replaced. Expire and detach its row position instead of deleting it.
-    const incoming=JSON.stringify(factRows.map(f=>({row_num:f.row_num,fact:f.fact,visibility:f.visibility})));
-    await tx.executeRaw(`UPDATE facts f SET expired_at=COALESCE(expired_at,now()),row_num=NULL
-      WHERE source_id=$1 AND source_markdown_slug=$2 AND row_num IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM jsonb_to_recordset($3::text::jsonb) AS n(row_num integer,fact text,visibility text)
-        WHERE n.row_num=f.row_num AND n.fact=f.fact AND n.visibility=f.visibility)`,[sourceId,slug,incoming]);
-    if (factRows.length) {
-      await tx.insertFacts(factRows,{source_id:sourceId}); // gbrain-allow-direct-insert: canonical fence projection shares the journal publication transaction
-      for (const fact of factRows) await tx.executeRaw(`UPDATE facts SET kind=$4,notability=$5,context=$6,
-        valid_from=COALESCE($7::timestamptz,valid_from),valid_until=$8::timestamptz,expired_at=$9::timestamptz,
-        source=$10,confidence=$11,claim_metric=$12,claim_value=$13,claim_unit=$14,claim_period=$15
-        WHERE source_id=$1 AND source_markdown_slug=$2 AND row_num=$3`,
-      [sourceId,slug,fact.row_num,fact.kind,fact.notability,fact.context,fact.valid_from?.toISOString()??null,
-        fact.valid_until?.toISOString()??null,fact.expired_at?.toISOString()??null,fact.source,fact.confidence,
-        fact.claim_metric??null,fact.claim_value??null,fact.claim_unit??null,fact.claim_period??null]);
-    }
+    await applyCanonicalFactRows(tx,factRows,slug,sourceId);
     const pageId=snapshot.page.id;
     await tx.executeRaw('DELETE FROM takes WHERE page_id=$1 AND NOT(row_num=ANY($2::integer[]))',[pageId,takes.map(t=>t.rowNum)]);
     if (takes.length) await tx.addTakesBatch(takes.map(t=>takesPreparation.toBatchInput(pageId,t,

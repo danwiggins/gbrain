@@ -2623,7 +2623,7 @@ export async function registerBuiltinHandlers(
       // This is phase progress only. Native completeJob separately requires
       // the owner's full configured-phase/receipt proof before any freshness.
       const publication = await job.runProtectedExtraction();
-      return { status: 'native_phase_completed', publication };
+      return { status: 'native_phase_completed', publication, phases: await job.runProtectedPhases?.() };
     }
     const { runCycle } = await import('../core/cycle.ts');
     // v0.41.30 (T2): fall back to null (NOT cwd '.') when no repo is configured.

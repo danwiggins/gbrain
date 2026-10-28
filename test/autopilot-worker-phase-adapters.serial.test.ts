@@ -1,0 +1,456 @@
+/**
+ * Track D1: protected extract_facts + extract_atoms phase adapters behind the
+ * B3 pause switch. Actual MinionWorker loop over the finite protected port, the
+ * REAL jobs.ts handlers, genuine OAuth clients/permits, the deployment writer
+ * guard ENABLED (persistence_brain.enabled), native put_page publication and the
+ * real completion verifier. Only the chat transport is replaced (no network).
+ *
+ * The extraction pump is the real createWorkerExtractionPump: no protected
+ * extraction parent exists here, so it never reaches its owner/facts ports.
+ *
+ * Backend: PGLite by default; GBRAIN_TEST_PHASE_BACKEND=postgres with
+ * DATABASE_URL runs the same file against PostgreSQL (harness only).
+ */
+import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { createOperatorEngine } from '../src/core/engine-factory.ts';
+import type { BrainEngine } from '../src/core/engine.ts';
+import type { GBrainConfig } from '../src/core/config.ts';
+import { GBrainOAuthProvider } from '../src/core/oauth-provider.ts';
+import { sqlQueryForEngine } from '../src/core/sql-query.ts';
+import { createAutopilotControlService } from '../src/core/autopilot-service/queue-control.ts';
+import type { ServiceApproval } from '../src/core/autopilot-service/contracts.ts';
+import type { WorkerControlApproval, WorkerControlPort } from '../src/core/autopilot-service/worker-control-contract.ts';
+import { createWorkerControlPort } from '../src/core/autopilot-service/worker-control.ts';
+import { bindWorkerExtractionPump, bindWorkerPhasePump } from '../src/core/autopilot-service/worker-extraction-permit.ts';
+import { bindWorkerTaskCompletion } from '../src/core/autopilot-service/worker-completion.ts';
+import { createWorkerCompletionVerifier, createWorkerExtractionPump } from '../src/core/autopilot-service/worker-runtime-binding.ts';
+import { createWorkerPhasePump } from '../src/core/autopilot-service/worker-phase-pump.ts';
+import { PHASE_ARTIFACT_PREFIX, outcomeFile, readPhaseArtifact } from '../src/core/autopilot-service/worker-phase-contract.ts';
+import { verifyProtectedPhase } from '../src/core/autopilot-service/worker-phase-pump.ts';
+import { WorkerTaskParkedError } from '../src/core/autopilot-service/worker-task-parked.ts';
+import type { WorkerExecutionBinding } from '../src/core/autopilot-service/worker-extraction-permit.ts';
+import { digest } from '../src/core/persistence/digest.ts';
+import { tryAcquireDbLock } from '../src/core/db-lock.ts';
+import { cycleLockIdFor } from '../src/core/cycle.ts';
+import { resolveAutopilotPause, type AutopilotPauseState } from '../src/core/autopilot-service/autopilot-pause.ts';
+import { computeAutopilotPauseCheck } from '../src/commands/doctor/checks/autopilot-pause.ts';
+import { MinionWorker } from '../src/core/minions/worker.ts';
+import { registerBuiltinHandlers } from '../src/commands/jobs.ts';
+import { deploymentRuntime } from '../src/core/persistence/deployment-runtime.ts';
+import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
+import { withCoordinatedWrite } from '../src/core/persistence/context.ts';
+import { registerLocalWriter } from '../src/core/persistence/identity.ts';
+import { applyCanonicalFactRows, compileCanonicalFactRows } from '../src/core/persistence/canonical-projections.ts';
+import { runExtractFacts } from '../src/core/cycle/extract-facts.ts';
+import { protectedPageCheckpointKey } from '../src/core/cycle/extract-atoms.ts';
+import { FACTS_PAGE_LIMIT } from '../src/core/autopilot-service/worker-phase-facts.ts';
+import { __setChatTransportForTests, __setEmbedTransportForTests, type ChatOpts, type ChatResult } from '../src/core/ai/gateway.ts';
+
+const BACKEND = process.env.GBRAIN_TEST_PHASE_BACKEND === 'postgres' ? 'postgres' : 'pglite';
+const MODEL = 'anthropic:claude-haiku-4-5';
+const SINCE = '2026-10-28T00:00:00.000Z';
+const pauseOf = (allow_phases: string[] | 'invalid') => resolveAutopilotPause({ engine: BACKEND, autopilot: { pause: allow_phases === 'invalid'
+  ? { paused: true, reason: 'engine-cutover', since: 'yesterday', allow_phases: [] }
+  : { paused: true, reason: 'engine-cutover', since: SINCE, allow_phases } } } as unknown as GBrainConfig);
+
+let engine: BrainEngine; let provider: GBrainOAuthProvider; let brainId: string;
+const bearers = new Map<string, string>();
+const config = { engine: BACKEND } as unknown as GBrainConfig;
+let chatCalls = 0; let embedCalls = 0; let lastDaemonError: unknown;
+let checkoutDir: string;
+const priorEnv = { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY, GBRAIN_SCHEMA_PACK: process.env.GBRAIN_SCHEMA_PACK };
+const pool = Array.from({ length: 8 }, () => `phase-${randomUUID().replaceAll('-', '').slice(0, 16)}`);
+let checkoutSource: string;
+
+function reply(content: string): string {
+  if (content.includes('ATOMS-TWO')) return JSON.stringify([
+    { title: 'Synthetic retention insight', atom_type: 'insight', body: 'Weekly check-ins kept the synthetic cohort engaged.',
+      source_quote: 'weekly check-ins kept the cohort engaged', concepts: ['cohort-engagement'] },
+    { title: 'Synthetic pricing statistic', atom_type: 'statistic', body: 'Seventy percent of the synthetic users chose annual plans.' },
+  ]);
+  if (content.includes('ATOMS-NONE')) return '[]';
+  return 'this is not an atoms array';
+}
+
+beforeAll(async () => {
+  engine = await createOperatorEngine({ engine: BACKEND } as never);
+  await engine.connect(BACKEND === 'postgres' ? { engine: 'postgres', database_url: process.env.DATABASE_URL } as never : { engine: 'pglite' } as never);
+  await engine.initSchema();
+  await engine.setConfig('sync.write_through', 'false');
+  provider = new GBrainOAuthProvider({ sql: sqlQueryForEngine(engine), transaction: fn => engine.transaction(tx => fn(sqlQueryForEngine(tx))) });
+  [{ brain_id: brainId }] = await engine.executeRaw<{ brain_id: string }>('SELECT brain_id FROM persistence_brain WHERE singleton=1');
+  process.env.ANTHROPIC_API_KEY = 'synthetic-no-network';
+  __setChatTransportForTests(async (opts: ChatOpts): Promise<ChatResult> => {
+    chatCalls++;
+    const text = reply(String(opts.messages[0]?.content ?? ''));
+    return { text, blocks: [{ type: 'text', text }], stopReason: 'end', model: MODEL, providerId: 'anthropic',
+      usage: { input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, cache_creation_tokens: 0 } } as ChatResult;
+  });
+  __setEmbedTransportForTests(async () => { embedCalls++; throw new Error('no embedding call is expected in these adapters'); });
+  checkoutDir = mkdtempSync(join(tmpdir(), 'gbrain-d1-checkout-'));
+  checkoutSource = `phase-co-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  // Sources are topology; create them before the writer guard is enabled.
+  await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
+  for (const id of pool) await engine.executeRaw('INSERT INTO sources(id,name) VALUES($1,$1)', [id]);
+  await engine.executeRaw('INSERT INTO sources(id,name,local_path) VALUES($1,$1,$2)', [checkoutSource, checkoutDir]);
+  await engine.executeRaw("UPDATE sources SET local_path=NULL WHERE id='default'");
+  await registerLocalWriter(engine, 'cli');
+  await engine.executeRaw('UPDATE persistence_brain SET enabled=true WHERE singleton=1');
+  await engine.setConfig('models.dream.extract_atoms', MODEL);
+  // The REAL owner pumps/verifier, bound once per raw engine.
+  bindWorkerExtractionPump(engine, createWorkerExtractionPump(engine, {} as never, {} as never));
+  bindWorkerPhasePump(engine, createWorkerPhasePump(engine, { config, credential: {
+    async prepare() {}, current: clientId => { const b = bearers.get(clientId); if (!b) throw new Error('unknown client'); return b; } } }));
+  bindWorkerTaskCompletion(engine, createWorkerCompletionVerifier(engine, brainId));
+}, 120_000);
+afterAll(async () => {
+  for (const [key, value] of Object.entries(priorEnv)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  __setChatTransportForTests(null); __setEmbedTransportForTests(null);
+  await disposePersistenceConsumer(engine);
+  await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
+  await engine.disconnect();
+  rmSync(checkoutDir, { recursive: true, force: true });
+}, 60_000);
+beforeEach(async () => {
+  await engine.executeRaw('DELETE FROM minion_jobs');
+  chatCalls = 0; embedCalls = 0; delete process.env.GBRAIN_SCHEMA_PACK;
+  await engine.executeRaw("DELETE FROM config WHERE key='cycle.extract_atoms.budget_usd'");
+});
+
+let poolNext = 0;
+async function fixture(sourceId = pool[poolNext++], pause?: AutopilotPauseState) {
+  const [{ incarnation }] = await engine.executeRaw<{ incarnation: string }>('SELECT incarnation FROM sources WHERE id=$1', [sourceId]);
+  const client = await provider.registerClientManual(`synthetic-phase-${randomUUID().slice(0, 8)}`, ['client_credentials'], 'read write', [], sourceId, [sourceId], 'client_secret_post');
+  const bearer = (await provider.exchangeClientCredentials(client.clientId, client.clientSecret!, 'read write')).access_token;
+  bearers.set(client.clientId, bearer);
+  const tasks = [{ name: 'autopilot-cycle', requiresPublication: false, publicationOperations: [] as string[] }];
+  const approval: ServiceApproval = { clientId: client.clientId, sourceId, roles: ['scheduler', 'worker'], tasks };
+  const workerApproval: WorkerControlApproval = { version: 1, protocol: 'worker-control-v1', clientId: client.clientId, sourceId,
+    sourceIncarnation: incarnation, queues: ['default'], tasks };
+  const port = (state?: AutopilotPauseState) => createWorkerControlPort(engine, { enabled: true, approval: workerApproval,
+    credential: { async prepare() {}, current: () => bearer }, privateDomains: { serviceApprovals: [approval], extractionApprovals: [], ownerDomains: [] },
+    ...(state ? { pause: state } : {}) });
+  const service = createAutopilotControlService(engine, { enabled: true, approvals: [approval], queue: 'default' });
+  const schedule = (input: Record<string, unknown> = { source_id: sourceId }) =>
+    service.schedule(bearer, { requestId: randomUUID(), task: 'autopilot-cycle', input, publications: [] });
+  return { sourceId, incarnation, client, bearer, control: port(pause), port, schedule };
+}
+
+async function runWorker(control: WorkerControlPort, jobId: number, maxMs = 30_000) {
+  const daemon = new MinionWorker(deploymentRuntime(engine), { workerControl: control, queue: 'default', concurrency: 1,
+    pollInterval: 10, healthCheckInterval: 0, stalledInterval: 100000 });
+  await registerBuiltinHandlers(daemon, deploymentRuntime(engine), { quiet: true });
+  let daemonError: unknown; let settled = false;
+  const running = daemon.start().catch(error => { daemonError = error; }).finally(() => { settled = true; });
+  try {
+    for (let waited = 0; waited < maxMs && !settled; waited += 50) {
+      const [row] = await engine.executeRaw<{ status: string }>('SELECT status FROM minion_jobs WHERE id=$1', [jobId]);
+      if (row && !['waiting', 'active'].includes(row.status)) break;
+      await Bun.sleep(50);
+    }
+  } finally { daemon.stop(); await running; }
+  lastDaemonError = daemonError;
+  const [row] = await engine.executeRaw<{ status: string; attempts_made: number; result: Record<string, any> | null; error_text: string | null }>(
+    'SELECT status,attempts_made,result,error_text FROM minion_jobs WHERE id=$1', [jobId]);
+  return row;
+}
+
+const coordinated = <T>(sourceId: string, fn: (tx: BrainEngine) => Promise<T>) =>
+  engine.transaction(tx => withCoordinatedWrite(tx, [sourceId], () => fn(tx)));
+const FENCE = (rows: string) => `# Page\n\nBody.\n\n## Facts\n\n<!--- gbrain:facts:begin -->
+| # | claim | kind | confidence | visibility | notability | valid_from | valid_until | source | context |
+|---|-------|------|------------|------------|------------|------------|-------------|--------|---------|
+${rows}
+<!--- gbrain:facts:end -->
+`;
+async function seedPage(sourceId: string, slug: string, body: string, opts: { project?: boolean; type?: string } = {}) {
+  await coordinated(sourceId, async tx => {
+    await tx.putPage(slug, { type: opts.type ?? 'person', title: slug, compiled_truth: body, timeline: '', frontmatter: {} }, { sourceId });
+    if (opts.project) await applyCanonicalFactRows(tx, compileCanonicalFactRows({ compiled_truth: body, timeline: '' }, slug, sourceId), slug, sourceId);
+  });
+}
+const factsOf = (sourceId: string, slug: string) => engine.executeRaw<{ row_num: number | null; fact: string; source: string; expired: boolean }>(
+  `SELECT row_num,fact,source,expired_at IS NOT NULL AS expired FROM facts WHERE source_id=$1 AND source_markdown_slug=$2 ORDER BY fact`, [sourceId, slug]);
+const artifacts = async (jobId: number) => (await engine.executeRaw<{ filename: string }>(
+  'SELECT filename FROM minion_attachments WHERE job_id=$1 ORDER BY filename', [jobId])).map(r => r.filename);
+const sourceConfig = async (sourceId: string) => (await engine.executeRaw<{ config: Record<string, unknown> }>('SELECT config FROM sources WHERE id=$1', [sourceId]))[0].config;
+const factsSnapshot = (sourceId: string) => engine.executeRaw('SELECT id,row_num,fact,expired_at,source FROM facts WHERE source_id=$1 ORDER BY id', [sourceId]);
+
+
+/** The binding a permit for this job's claim would carry (verifiers read only it, never the permit). */
+async function bindingOf(jobId: number): Promise<WorkerExecutionBinding> {
+  const [row] = await engine.executeRaw<{ id: number; name: string; queue: string; claim_generation: string | number; a: Record<string, any> }>(
+    'SELECT id,name,queue,claim_generation,submission_authority AS a FROM minion_jobs WHERE id=$1', [jobId]);
+  const a = row.a;
+  return { jobId: Number(row.id), requestId: a.requestId, task: row.name, queue: row.queue, clientId: a.clientId, sourceId: a.sourceId,
+    sourceIncarnation: a.sourceIncarnation, inputDigest: a.inputDigest, policyDigest: digest(a.policy), generation: String(row.claim_generation), deadlineAtMs: null };
+}
+const verifyPhase = (phase: 'extract_facts' | 'extract_atoms', b: WorkerExecutionBinding) => engine.transaction(tx => verifyProtectedPhase(phase, tx, b));
+
+async function seedDriftSource(sourceId: string) {
+  await seedPage(sourceId, 'people/in-sync', FENCE('| 1 | Synced claim | fact | 1.0 | world | high | 2020-01-01 |  | s |  |'), { project: true });
+  await seedPage(sourceId, 'people/missing', FENCE(`| 1 | Missing one | fact | 1.0 | world | high | 2020-01-01 |  | s |  |
+| 2 | Missing two | fact | 0.9 | private | medium | 2020-01-01 |  | s |  |`));
+  await seedPage(sourceId, 'people/stale', FENCE('| 1 | Current claim | fact | 1.0 | world | high | 2020-01-01 |  | s |  |'));
+  await seedPage(sourceId, 'people/cli', FENCE('| 1 | Fence claim | fact | 1.0 | world | high | 2020-01-01 |  | s |  |'));
+  await seedPage(sourceId, 'people/malformed', FENCE('| 1 | Broken row | fact | not-a-number | world | high | 2020-01-01 |  | s |  |'));
+  await coordinated(sourceId, async tx => {
+    await tx.insertFacts([{ fact: 'Old stale claim', source: 's', visibility: 'world', row_num: 2, source_markdown_slug: 'people/stale', entity_slug: 'people/stale' }], { source_id: sourceId });
+    await tx.insertFacts([{ fact: 'Conversation claim', source: 'cli:conversation', visibility: 'private', row_num: 5, source_markdown_slug: 'people/cli', entity_slug: 'people/cli' }], { source_id: sourceId });
+    await tx.insertFacts([{ fact: 'Untouched legacy index row', source: 's', visibility: 'world', row_num: 3, source_markdown_slug: 'people/malformed', entity_slug: 'people/malformed' }], { source_id: sourceId });
+  });
+}
+
+test('the writer guard refuses the legacy destructive reconcile; the protected adapter repairs drift through the canonical projection', async () => {
+  const f = await fixture();
+  await seedDriftSource(f.sourceId);
+  await expect(runExtractFacts(engine, { sourceId: f.sourceId, slugs: ['people/missing'] })).rejects.toThrow(/writer_coordinator_required/);
+  const before = await sourceConfig(f.sourceId); const globalBefore = await engine.getConfig('autopilot.last_global_at');
+  const job = await f.schedule();
+  const row = await runWorker(f.control, job.id);
+  expect(lastDaemonError).toBeUndefined();
+  expect(row.status).toBe('completed');
+  expect(row.result?.phases).toEqual({ state: 'completed', phases: [
+    { phase: 'extract_atoms', state: 'excluded' }, // non-default source: implicit plan is the freshness set
+    { phase: 'extract_facts', state: 'ran', disposition: 'complete' },
+  ] });
+  expect(await factsOf(f.sourceId, 'people/missing')).toEqual([
+    { row_num: 1, fact: 'Missing one', source: 's', expired: false }, { row_num: 2, fact: 'Missing two', source: 's', expired: false }]);
+  // Stale row is expired and detached (receipt-stable fact id), never deleted.
+  expect(await factsOf(f.sourceId, 'people/stale')).toEqual([
+    { row_num: 1, fact: 'Current claim', source: 's', expired: false }, { row_num: null, fact: 'Old stale claim', source: 's', expired: true }]);
+  // cli:-origin conversation fact preserved untouched; fence row inserted.
+  expect(await factsOf(f.sourceId, 'people/cli')).toEqual([
+    { row_num: 5, fact: 'Conversation claim', source: 'cli:conversation', expired: false }, { row_num: 1, fact: 'Fence claim', source: 's', expired: false }]);
+  // A fence that cannot be projected losslessly preserves its existing index.
+  expect(await factsOf(f.sourceId, 'people/malformed')).toEqual([{ row_num: 3, fact: 'Untouched legacy index row', source: 's', expired: false }]);
+  expect(await artifacts(job.id)).toEqual([`${PHASE_ARTIFACT_PREFIX}extract_facts.outcome.g1.json`]);
+  // Phase proof alone never claims the whole configured cycle: no freshness stamp.
+  expect(await sourceConfig(f.sourceId)).toEqual(before); expect(await engine.getConfig('autopilot.last_global_at')).toBe(globalBefore);
+  expect(chatCalls).toBe(0); expect(embedCalls).toBe(0);
+  const b = await bindingOf(job.id);
+  expect(await verifyPhase('extract_facts', b)).toBe(true);
+  expect(await verifyPhase('extract_atoms', b)).toBe(true); // excluded by the original plan
+  // A forged generation has no recorded outcome: not proven.
+  expect(await verifyPhase('extract_facts', { ...b, generation: String(Number(b.generation) + 1) })).toBe(false);
+  // A second cycle finds nothing to repair and writes no fact row.
+  const snapshot = await factsSnapshot(f.sourceId);
+  const second = await runWorker(f.control, (await f.schedule()).id);
+  expect(second.status).toBe('completed');
+  expect(await factsSnapshot(f.sourceId)).toEqual(snapshot);
+}, 120_000);
+
+test('the completion verifier re-proves the index natively and refuses a tampered repaired page', async () => {
+  const f = await fixture();
+  await seedDriftSource(f.sourceId);
+  const job = await f.schedule();
+  expect(await f.control.startup({ queue: 'default', registeredNames: ['autopilot-cycle'] })).toMatchObject({ state: 'ready' });
+  expect((await f.control.claim('direct-cycle', 60000, 'default', ['autopilot-cycle']))?.id).toBe(job.id);
+  expect(await f.control.runPhases(job.id, 'direct-cycle')).toMatchObject({ state: 'completed' });
+  // Same claim generation: the recorded outcome is replayed, never re-run.
+  expect(await f.control.runPhases(job.id, 'direct-cycle')).toMatchObject({ state: 'completed',
+    phases: [{ phase: 'extract_atoms', state: 'excluded' }, { phase: 'extract_facts', state: 'replayed', disposition: 'complete' }] });
+  // Drift reintroduced at the SAME page revision contradicts the recorded proof.
+  await coordinated(f.sourceId, tx => tx.executeRaw("DELETE FROM facts WHERE source_id=$1 AND source_markdown_slug='people/missing' AND row_num=2", [f.sourceId]));
+  await expect(f.control.completeJob(job.id, 'direct-cycle', { status: 'native_phase_completed' })).rejects.toMatchObject({ code: 'phase_integrity' });
+  expect((await engine.executeRaw<{ status: string }>('SELECT status FROM minion_jobs WHERE id=$1', [job.id]))[0].status).toBe('active');
+  // A later write at a NEW revision is outside this claim's proof (publication
+  // projects atomically itself); only the revision the adapter observed is vouched for.
+  await seedPage(f.sourceId, 'people/missing', FENCE('| 1 | Rewritten later | fact | 1.0 | world | high | 2020-01-01 |  | s |  |'));
+  expect(await f.control.completeJob(job.id, 'direct-cycle', { status: 'native_phase_completed' })).toMatchObject({ status: 'completed' });
+}, 120_000);
+
+test('a checkout-backed source is an explicit unmigrated disposition with no fact or filesystem write', async () => {
+  const f = await fixture(checkoutSource);
+  await seedPage(f.sourceId, 'people/checkout', FENCE('| 1 | Needs repair | fact | 1.0 | world | high | 2020-01-01 |  | s |  |'));
+  const job = await f.schedule();
+  const row = await runWorker(f.control, job.id);
+  expect(row.status).toBe('completed');
+  expect(row.result?.phases.phases).toContainEqual({ phase: 'extract_facts', state: 'ran', disposition: 'unmigrated_checkout' });
+  expect(await factsOf(f.sourceId, 'people/checkout')).toEqual([]);
+  expect(readdirSync(checkoutDir)).toEqual([]);
+  expect(await verifyPhase('extract_facts', await bindingOf(job.id))).toBe(false);
+}, 120_000);
+
+test('paused autopilot claims nothing and writes nothing; doctor stays fail-loud even with both adapter phases allowed', async () => {
+  for (const allow of [[], ['extract_atoms', 'extract_facts']]) {
+    const f = await fixture(undefined, pauseOf(allow));
+    await seedDriftSource(f.sourceId);
+    const before = await factsSnapshot(f.sourceId);
+    const job = await f.schedule();
+    const row = await runWorker(f.control, job.id, 1500);
+    // A whole cycle needs EVERY cycle phase allowed: two adapters are not enough.
+    expect(row).toMatchObject({ status: 'waiting', attempts_made: 0, result: null });
+    expect(await factsSnapshot(f.sourceId)).toEqual(before);
+    expect(await artifacts(job.id)).toEqual([]);
+    expect(chatCalls).toBe(0);
+    const pausedConfig = { engine: BACKEND, autopilot: { pause: { paused: true, reason: 'engine-cutover', since: SINCE, allow_phases: allow } } } as unknown as GBrainConfig;
+    const check = await computeAutopilotPauseCheck(engine, { config: pausedConfig });
+    expect(check.status).toBe('warn');
+    expect(check.message).toContain(`allow_phases=[${[...allow].sort().join(',')}]`);
+    expect(check.details).toMatchObject({ state: 'paused', parked_by_name: { 'autopilot-cycle': 1 } });
+    await engine.executeRaw('DELETE FROM minion_jobs');
+  }
+  const invalid = await computeAutopilotPauseCheck(engine, { config: { engine: BACKEND, autopilot: { pause: { paused: 'yes' } } } as unknown as GBrainConfig });
+  expect(invalid.status).toBe('fail');
+}, 120_000);
+
+test('the phase pump itself refuses to run any adapter write under a pause snapshot that does not allow it', async () => {
+  const f = await fixture();
+  await seedDriftSource(f.sourceId);
+  const before = await factsSnapshot(f.sourceId);
+  const job = await f.schedule();
+  const running = f.control;
+  expect(await running.startup({ queue: 'default', registeredNames: ['autopilot-cycle'] })).toMatchObject({ state: 'ready' });
+  expect((await running.claim('lease-a', 60000, 'default', ['autopilot-cycle']))?.id).toBe(job.id);
+  for (const state of [pauseOf([]), pauseOf(['extract_atoms']), pauseOf('invalid')]) {
+    const pausedPort = f.port(state);
+    expect(await pausedPort.startup({ queue: 'default', registeredNames: ['autopilot-cycle'] })).toMatchObject({ state: 'ready' });
+    expect(await pausedPort.runPhases(job.id, 'lease-a')).toEqual({ state: 'parked', phases: [], reason: 'autopilot_paused' });
+  }
+  expect(await factsSnapshot(f.sourceId)).toEqual(before); expect(await artifacts(job.id)).toEqual([]);
+  // Per-phase re-enable: the plan's only adapter phase allowed -> it runs.
+  const allowed = f.port(pauseOf(['extract_facts']));
+  expect(await allowed.startup({ queue: 'default', registeredNames: ['autopilot-cycle'] })).toMatchObject({ state: 'ready' });
+  expect(await allowed.runPhases(job.id, 'lease-a')).toMatchObject({ state: 'completed',
+    phases: [{ phase: 'extract_atoms', state: 'excluded' }, { phase: 'extract_facts', state: 'ran', disposition: 'complete' }] });
+  expect(await factsOf(f.sourceId, 'people/missing')).toHaveLength(2);
+}, 120_000);
+
+test('a busy per-source cycle lock parks the original job before any adapter write', async () => {
+  const f = await fixture();
+  await seedDriftSource(f.sourceId);
+  const before = await factsSnapshot(f.sourceId);
+  const held = await tryAcquireDbLock(engine, cycleLockIdFor(f.sourceId), 5);
+  expect(held).not.toBeNull();
+  try {
+    const job = await f.schedule();
+    expect(await f.control.startup({ queue: 'default', registeredNames: ['autopilot-cycle'] })).toMatchObject({ state: 'ready' });
+    expect((await f.control.claim('locked', 60000, 'default', ['autopilot-cycle']))?.id).toBe(job.id);
+    expect(await f.control.runPhases(job.id, 'locked')).toEqual({ state: 'parked', reason: 'cycle_already_running',
+      phases: [{ phase: 'extract_atoms', state: 'excluded' }] });
+    expect(await factsSnapshot(f.sourceId)).toEqual(before); expect(await artifacts(job.id)).toEqual([]);
+  } finally { await held!.release(); }
+}, 120_000);
+
+test('extract_atoms: frozen plan, native put_page receipts, checkpoints, exact replay and bounded malformed tombstone', async () => {
+  process.env.GBRAIN_SCHEMA_PACK = 'gbrain-everything';
+  const f = await fixture('default');
+  const prose = (marker: string) => `Synthetic meeting notes ${marker}. ` + 'In the synthetic study, weekly check-ins kept the cohort engaged and the team reviewed pricing. '.repeat(8);
+  await seedPage('default', 'meetings/two', prose('ATOMS-TWO'), { type: 'meeting' });
+  await seedPage('default', 'meetings/none', prose('ATOMS-NONE'), { type: 'meeting' });
+  await seedPage('default', 'meetings/bad', prose('ATOMS-BAD'), { type: 'meeting' });
+  const job = await f.schedule({});
+  const row = await runWorker(f.control, job.id);
+  expect(lastDaemonError).toBeUndefined();
+  expect(row.status).toBe('completed');
+  expect(row.result?.phases.phases).toEqual([
+    { phase: 'extract_facts', state: 'ran', disposition: 'complete' },
+    { phase: 'extract_atoms', state: 'ran', disposition: 'backlog' }, // malformed item stays work
+  ]);
+  expect(chatCalls).toBe(3);
+  const receipts = await engine.executeRaw<{ state: string; operation: string; slug: string }>(`SELECT state,operation,slug FROM persistence_requests
+    WHERE principal_kind='oauth_client' AND principal_id=$1 ORDER BY slug`, [f.client.clientId]);
+  expect(receipts).toHaveLength(2);
+  for (const r of receipts) expect(r).toMatchObject({ state: 'committed', operation: 'put_page' });
+  const [twoHash] = await engine.executeRaw<{ h: string }>("SELECT substring(content_hash from 1 for 16) AS h FROM pages WHERE source_id='default' AND slug='meetings/two'");
+  const atoms = await engine.executeRaw<{ slug: string; type: string; fm: Record<string, unknown> }>(
+    "SELECT slug,type,frontmatter AS fm FROM pages WHERE source_id='default' AND type='atom' ORDER BY slug");
+  expect(atoms.map(a => a.slug)).toEqual(receipts.map(r => r.slug));
+  for (const a of atoms) expect(a.fm).toMatchObject({ source_slug: 'meetings/two', source_hash: twoHash.h, extracted_by: 'extract_atoms-v0.41.2.1' });
+  const states = await engine.executeRaw<{ file_path: string; fail_count: number; tombstoned: boolean }>(
+    "SELECT file_path,fail_count,tombstoned FROM extract_atoms_transcript_state WHERE source_id='default' ORDER BY file_path");
+  expect(states).toEqual([
+    { file_path: protectedPageCheckpointKey('meetings/bad'), fail_count: 1, tombstoned: false },
+    { file_path: protectedPageCheckpointKey('meetings/none'), fail_count: 0, tombstoned: true },
+  ]);
+  const [spend] = await engine.executeRaw<{ cents: string | null }>("SELECT sum(spend_cents)::text AS cents FROM mcp_spend_log WHERE client_id=$1 AND operation='extract_atoms'", [f.client.clientId]);
+  expect(Number(spend.cents)).toBeGreaterThan(0);
+  // Source pages are never edited by the adapter (no frontmatter stamps).
+  const sources = await engine.executeRaw<{ fm: Record<string, unknown> }>("SELECT frontmatter AS fm FROM pages WHERE source_id='default' AND slug LIKE 'meetings/%'");
+  for (const s of sources) { expect(s.fm.atoms_scan_hash).toBeUndefined(); expect(s.fm.atoms_fail_count).toBeUndefined(); }
+
+  const first = await bindingOf(job.id);
+  expect(await verifyPhase('extract_atoms', first)).toBe(false); // backlog: the malformed item stays discoverable
+  // A frozen publication whose native receipt is not terminal parks completion.
+  // (Simulated inside a rolled-back transaction so no consumer ever observes it.)
+  const [one] = await engine.executeRaw<{ id: string }>("SELECT id FROM persistence_requests WHERE principal_id=$1 ORDER BY slug LIMIT 1", [f.client.clientId]);
+  let parkedError: unknown;
+  await engine.transaction(async tx => {
+    await tx.executeRaw("UPDATE persistence_requests SET state='queued' WHERE id=$1::uuid", [one.id]);
+    parkedError = await verifyProtectedPhase('extract_atoms', tx, first).catch(error => error);
+    throw new Error('rollback-simulation');
+  }).catch(error => { if ((error as Error).message !== 'rollback-simulation') throw error; });
+  expect(parkedError).toBeInstanceOf(WorkerTaskParkedError);
+  expect((parkedError as WorkerTaskParkedError).reason).toBe('native_receipts_pending');
+  expect((await engine.executeRaw<{ state: string }>('SELECT state FROM persistence_requests WHERE id=$1::uuid', [one.id]))[0].state).toBe('committed');
+  // Crash simulation after every item record but before the outcome: the
+  // re-run re-submits the identical frozen intents; no provider call, no new receipt.
+  await seedPage('default', 'meetings/three', prose('ATOMS-TWO second source'), { type: 'meeting' });
+  const replay = await f.schedule({});
+  expect(await f.control.startup({ queue: 'default', registeredNames: ['autopilot-cycle'] })).toMatchObject({ state: 'ready' });
+  expect((await f.control.claim('replay', 60000, 'default', ['autopilot-cycle']))?.id).toBe(replay.id);
+  chatCalls = 0;
+  expect(await f.control.runPhases(replay.id, 'replay')).toMatchObject({ state: 'completed' });
+  expect(chatCalls).toBe(2); // meetings/bad (second strike) + meetings/three; two and none are done
+  const receiptCount = async () => (await engine.executeRaw('SELECT 1 FROM persistence_requests WHERE principal_id=$1', [f.client.clientId])).length;
+  expect(await receiptCount()).toBe(4);
+  await engine.executeRaw('DELETE FROM minion_attachments WHERE job_id=$1 AND filename LIKE $2', [replay.id, '%.outcome.%']);
+  expect(await f.control.runPhases(replay.id, 'replay')).toMatchObject({ state: 'completed' });
+  expect(chatCalls).toBe(2); expect(await receiptCount()).toBe(4);
+  expect(await f.control.completeJob(replay.id, 'replay', { status: 'native_phase_completed' })).toMatchObject({ status: 'completed' });
+  // Third strike on identical content tombstones it; then nothing is left.
+  chatCalls = 0;
+  expect((await runWorker(f.control, (await f.schedule({})).id)).status).toBe('completed');
+  expect(chatCalls).toBe(1);
+  expect((await engine.executeRaw<{ tombstoned: boolean }>("SELECT tombstoned FROM extract_atoms_transcript_state WHERE file_path=$1", [protectedPageCheckpointKey('meetings/bad')]))[0].tombstoned).toBe(true);
+  chatCalls = 0;
+  const idleJob = await f.schedule({});
+  const idle = await runWorker(f.control, idleJob.id);
+  expect(idle.result?.phases.phases).toContainEqual({ phase: 'extract_atoms', state: 'ran', disposition: 'complete' });
+  expect(await verifyPhase('extract_atoms', await bindingOf(idleJob.id))).toBe(true);
+  expect(chatCalls).toBe(0); expect(embedCalls).toBe(0);
+}, 180_000);
+
+test('extract_atoms: pack-gated skip and budget stop make no provider call and publish nothing', async () => {
+  const f = await fixture('default');
+  await seedPage('default', 'meetings/budget', `Synthetic budget meeting ATOMS-TWO. ${'A long enough synthetic paragraph about pricing reviews. '.repeat(12)}`, { type: 'meeting' });
+  const gatedJob = await f.schedule({});
+  const gated = await runWorker(f.control, gatedJob.id);
+  expect(gated.result?.phases.phases).toContainEqual({ phase: 'extract_atoms', state: 'ran', disposition: 'not_in_active_pack' });
+  expect(await verifyPhase('extract_atoms', await bindingOf(gatedJob.id))).toBe(true);
+  process.env.GBRAIN_SCHEMA_PACK = 'gbrain-everything';
+  // The genuine skip is re-checked against the CURRENT pack, not trusted from the record.
+  expect(await verifyPhase('extract_atoms', await bindingOf(gatedJob.id))).toBe(false);
+  await engine.setConfig('cycle.extract_atoms.budget_usd', '0.000001');
+  const capped = await runWorker(f.control, (await f.schedule({})).id);
+  expect(capped.result?.phases.phases).toContainEqual({ phase: 'extract_atoms', state: 'ran', disposition: 'backlog' });
+  expect(chatCalls).toBe(0);
+  expect((await engine.executeRaw('SELECT 1 FROM persistence_requests WHERE principal_id=$1', [f.client.clientId])).length).toBe(0);
+}, 120_000);
+
+test('extract_facts walks a source larger than one claim in bounded windows and never claims completion for it', async () => {
+  const f = await fixture();
+  await coordinated(f.sourceId, async tx => {
+    for (let i = 0; i <= FACTS_PAGE_LIMIT; i++) await tx.putPage(`notes/n-${String(i).padStart(5, '0')}`,
+      { type: 'note', title: `n${i}`, compiled_truth: 'No facts fence here.', timeline: '', frontmatter: {} }, { sourceId: f.sourceId });
+  });
+  const outcomes = [];
+  for (let run = 0; run < 3; run++) {
+    const job = await f.schedule();
+    expect((await runWorker(f.control, job.id, 120_000)).status).toBe('completed');
+    const b = await bindingOf(job.id);
+    outcomes.push(await readPhaseArtifact<Record<string, any>>(engine, job.id, outcomeFile('extract_facts', b.generation)));
+    expect(await verifyPhase('extract_facts', b)).toBe(false);
+  }
+  const last = `notes/n-${String(FACTS_PAGE_LIMIT - 1).padStart(5, '0')}`;
+  expect(outcomes.map(o => [o!.disposition, o!.cursorStart, o!.nextAfter, o!.pages.length])).toEqual([
+    ['backlog', '', last, FACTS_PAGE_LIMIT],
+    ['backlog', last, null, 1], // resumed after the recorded cursor, reached the end
+    ['backlog', '', last, FACTS_PAGE_LIMIT], // a whole walk never fits one claim here
+  ]);
+}, 300_000);

@@ -3,6 +3,7 @@ import type { MinionQueue } from '../minions/queue.ts';
 import type { MinionJob } from '../minions/types.ts';
 import type { runWaitingTtlTick } from '../minions/admission.ts';
 import type { WorkerExtractionResult, WorkerEmbeddingMaintenanceResult } from './worker-extraction-permit.ts';
+import type { WorkerPhaseResult } from './worker-phase-contract.ts';
 import type { DbLockHandle } from '../db-lock.ts';
 import type { AutopilotPauseState } from './autopilot-pause.ts';
 
@@ -56,6 +57,8 @@ export interface WorkerControlPort extends Pick<MinionQueue,
   authorizeExecution(id: number, lockToken: string): Promise<void>;
   runExtraction(id: number, lockToken: string, signal?: AbortSignal, shutdownSignal?: AbortSignal): Promise<WorkerExtractionResult>;
   runEmbeddingMaintenance(id: number, lockToken: string, signal?: AbortSignal, shutdownSignal?: AbortSignal): Promise<WorkerEmbeddingMaintenanceResult>;
+  /** autopilot-cycle only: the protected phase adapters of the job's original plan, under this port's pause snapshot. */
+  runPhases(id: number, lockToken: string, signal?: AbortSignal, shutdownSignal?: AbortSignal): Promise<WorkerPhaseResult>;
   /** embed-backfill only: D2 source lock for the permit's bound source (hint must match). */
   acquireEmbeddingSourceLock(id: number, lockToken: string, sourceId: string): Promise<DbLockHandle | null>;
   /** embed-backfill only: spend settlement attributed to the permit's OAuth principal. */
@@ -72,5 +75,5 @@ export interface WorkerControlPort extends Pick<MinionQueue,
 
 /** All mutable JobContext callbacks use the same finite authenticated port. */
 export type WorkerJobContextControl = Pick<WorkerControlPort,
-  'updateProgress' | 'updateTokens' | 'appendLog' | 'isActive' | 'readInbox' | 'runExtraction' | 'runEmbeddingMaintenance'
+  'updateProgress' | 'updateTokens' | 'appendLog' | 'isActive' | 'readInbox' | 'runExtraction' | 'runEmbeddingMaintenance' | 'runPhases'
   | 'acquireEmbeddingSourceLock' | 'settleEmbeddingSpend'>;

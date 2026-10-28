@@ -32,7 +32,9 @@ import { ExtractionIntegrityError, PLAN_FILE } from './extraction-plan.ts';
 import { drainOriginalExtractionPlan } from './extraction-publication-drain.ts';
 import { WorkerTaskParkedError } from './worker-task-parked.ts';
 import { bindWorkerTaskCompletion, type WorkerCompletionDecision, type WorkerTaskCompletionVerifier } from './worker-completion.ts';
-import { assertWorkerExecutionPhase, bindWorkerEmbeddingMaintenancePump, bindWorkerExtractionPump, prepareWorkerExecutionPhase,
+import { PROTECTED_PHASES } from './worker-phase-contract.ts';
+import { createWorkerPhasePump, verifyProtectedPhase } from './worker-phase-pump.ts';
+import { assertWorkerExecutionPhase, bindWorkerEmbeddingMaintenancePump, bindWorkerExtractionPump, bindWorkerPhasePump, prepareWorkerExecutionPhase,
   readWorkerExecutionBinding, type WorkerEmbeddingMaintenanceResult, type WorkerExecutionBinding, type WorkerExecutionPermit,
   type WorkerExtractionResult } from './worker-extraction-permit.ts';
 
@@ -179,12 +181,16 @@ async function verifyPublishedParent(tx: BrainEngine, parentId: number, planDige
  * Phase-adapter hook point. The original whole-phase plan of a protected cycle
  * or global-maintenance job is its admitted input; until a native outcome
  * verifier exists here for EVERY phase that plan could configure, completion
- * proves only the protected extraction-publication phase and never stamps
- * source-cycle or global freshness. The required set below is deliberately the
- * full superset (never narrower than the original plan's normalized phases).
+ * proves only the protected extraction-publication phase plus the adapter
+ * phases below, and never stamps source-cycle or global freshness. The required
+ * set is deliberately the full superset (never narrower than the original
+ * plan's normalized phases). Every installed verifier runs on every completion,
+ * even when another phase is still unverified, so an adapter's pending receipt
+ * parks the job and a mismatched artifact refuses it.
  */
 export type WorkerPhaseOutcomeVerifier = (tx: BrainEngine, binding: Readonly<WorkerExecutionBinding>) => Promise<boolean>;
-const PHASE_OUTCOME_VERIFIERS: ReadonlyMap<string, WorkerPhaseOutcomeVerifier> = new Map();
+const PHASE_OUTCOME_VERIFIERS: ReadonlyMap<string, WorkerPhaseOutcomeVerifier> = new Map(
+  PROTECTED_PHASES.map(phase => [phase, (tx: BrainEngine, b: Readonly<WorkerExecutionBinding>) => verifyProtectedPhase(phase, tx, b)]));
 async function requiredPhases(task: string): Promise<readonly string[]> {
   const { ALL_PHASES, MAINTENANCE_PHASES } = await import('../cycle.ts');
   return task === 'autopilot-cycle' ? ALL_PHASES : MAINTENANCE_PHASES;
@@ -227,7 +233,8 @@ export function createWorkerCompletionVerifier(raw: BrainEngine, brainId: string
     let complete = phases.length > 0;
     for (const phase of phases) {
       const verify = PHASE_OUTCOME_VERIFIERS.get(phase);
-      if (!verify || !await verify(tx, b)) { complete = false; break; }
+      if (!verify) { complete = false; continue; }
+      if (!await verify(tx, b)) complete = false;
     }
     if (!complete) return { freshness: 'none' };
     return { freshness: b.task === 'autopilot-cycle' ? 'source-cycle' : 'global-maintenance' };
@@ -246,6 +253,8 @@ export function installProtectedWorkerRuntime(raw: BrainEngine, owner: Protected
   }
   bindWorkerExtractionPump(raw, createWorkerExtractionPump(raw, owner, facts));
   bindWorkerEmbeddingMaintenancePump(raw, createWorkerEmbeddingPump(raw, config));
+  bindWorkerPhasePump(raw, createWorkerPhasePump(raw, { config, credential: {
+    prepare: clientId => owner.credentials.prepare(clientId), current: clientId => owner.credentials.current(clientId) } }));
   bindWorkerTaskCompletion(raw, createWorkerCompletionVerifier(raw, owner.files.policy.brainId));
   installed.set(raw, owner);
 }

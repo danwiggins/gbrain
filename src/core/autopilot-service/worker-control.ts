@@ -9,7 +9,7 @@ import { serviceVerifier } from './authority.ts';
 import { createExtractionProducer } from './extraction-producer.ts';
 import { ownerDomainConfig } from './extraction-owner-index.ts';
 import { normalizeServiceControlJson } from './queue-control.ts';
-import { runWorkerExtractionPump, runWorkerEmbeddingMaintenancePump, readWorkerExecutionBinding } from './worker-extraction-permit.ts';
+import { runWorkerExtractionPump, runWorkerEmbeddingMaintenancePump, runWorkerPhasePump, readWorkerExecutionBinding } from './worker-extraction-permit.ts';
 import { tryAcquireDbLock } from '../db-lock.ts';
 import { embedBackfillLockId, EMBED_BACKFILL_LOCK_TTL_MIN } from '../embed-backfill-lock.ts';
 import { recordSpend } from '../spend-log.ts';
@@ -150,6 +150,8 @@ export function createWorkerControlPort(engine: BrainEngine, options: {
       runWorkerExtractionPump(engine, await required().prepareWorkerExtraction(id, token), signal, shutdown)),
     runEmbeddingMaintenance: (id, token, signal, shutdown) => native(async () =>
       runWorkerEmbeddingMaintenancePump(engine, await required().prepareWorkerExtraction(id, token), signal, shutdown)),
+    runPhases: (id, token, signal, shutdown) => native(async () =>
+      runWorkerPhasePump(engine, await required().prepareWorkerExtraction(id, token), pause, signal, shutdown)),
     acquireEmbeddingSourceLock: (id, token, sourceId) => native(async () => {
       const binding = await embeddingBinding(id, token);
       if (sourceId !== binding.sourceId) throw new OperationError('permission_denied', 'The embedding source differs from the original native binding.');

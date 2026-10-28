@@ -29,6 +29,7 @@ test('controlled context binds exact original job/lease/signals and keeps embedd
     async isActive() { return true; }, async readInbox() { return []; },
     async runExtraction(...args) { calls.push(['extract', ...args]); return { state: 'parked', parentCount: 1, committedCount: 0, reason: 'native_work_pending' }; },
     async runEmbeddingMaintenance(...args) { calls.push(['embed', ...args]); return { state: 'completed', requestCount: 2, committedCount: 2 }; },
+    async runPhases() { throw new Error('not exercised by this fixture'); },
     async acquireEmbeddingSourceLock(...args) { calls.push(['lock', ...args]); return null; },
     async settleEmbeddingSpend(...args) { calls.push(['spend', ...args]); },
   };
@@ -51,4 +52,23 @@ test('controlled context binds exact original job/lease/signals and keeps embedd
   ]);
   expect(calls[4]).toEqual(['embed', 71, 'original-lease', combined, shutdown]);
   expect('engine' in ctx).toBe(false); expect('credential' in ctx).toBe(false);
+});
+
+test('controlled context runs protected phases on the exact original job/lease and parks a parked result', async () => {
+  const signal = new AbortController().signal; const shutdown = new AbortController().signal;
+  const calls: unknown[][] = [];
+  let next: Awaited<ReturnType<WorkerJobContextControl['runPhases']>> = { state: 'parked', phases: [], reason: 'autopilot_paused' };
+  const unused = async () => { throw new Error('unused'); };
+  const control: WorkerJobContextControl = {
+    updateProgress: unused, updateTokens: unused, appendLog: unused, isActive: unused, readInbox: unused,
+    runExtraction: unused, runEmbeddingMaintenance: unused, acquireEmbeddingSourceLock: unused, settleEmbeddingSpend: unused,
+    async runPhases(...args) { calls.push(args); return next; },
+  };
+  const job = { id: 72, name: 'autopilot-cycle', data: {}, submission_authority: null, attempts_made: 0, timeout_at: null } as MinionJob;
+  const ctx = buildControlledJobContext(control, job, 'cycle-lease', signal, shutdown);
+  const parked = await ctx.runProtectedPhases!().catch(error => error);
+  expect(parked).toBeInstanceOf(WorkerTaskParkedError); expect((parked as WorkerTaskParkedError).reason).toBe('autopilot_paused');
+  next = { state: 'completed', phases: [{ phase: 'extract_facts', state: 'ran', disposition: 'complete' }] };
+  expect(await ctx.runProtectedPhases!()).toEqual(next);
+  expect(calls).toEqual([[72, 'cycle-lease', signal, shutdown], [72, 'cycle-lease', signal, shutdown]]);
 });

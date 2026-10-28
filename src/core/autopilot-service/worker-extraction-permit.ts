@@ -4,6 +4,8 @@ import { OperationError } from '../ops/contract.ts';
 import { digest } from '../persistence/digest.ts';
 import { isDeploymentRuntime } from '../persistence/deployment-runtime.ts';
 import { normalizeServiceControlJson } from './queue-control.ts';
+import type { AutopilotPauseState } from './autopilot-pause.ts';
+import type { WorkerPhaseResult } from './worker-phase-contract.ts';
 import { assertWorkerQueueOwner, assertWorkerQueueRow, prepareWorkerQueueCall, shareWorkerQueueCall,
   workerQueuePredicate, type WorkerControlRow, type WorkerQueueCall, type WorkerQueueScope } from './worker-control-authority.ts';
 
@@ -28,6 +30,7 @@ export interface WorkerEmbeddingMaintenanceResult {
 }
 type Pump = (permit: WorkerExecutionPermit, signal?: AbortSignal, shutdownSignal?: AbortSignal) => Promise<WorkerExtractionResult>;
 type EmbeddingPump = (permit: WorkerExecutionPermit, signal?: AbortSignal, shutdownSignal?: AbortSignal) => Promise<WorkerEmbeddingMaintenanceResult>;
+type PhasePump = (permit: WorkerExecutionPermit, pause: AutopilotPauseState, signal?: AbortSignal, shutdownSignal?: AbortSignal) => Promise<WorkerPhaseResult>;
 interface PermitState {
   owner: BrainEngine; scope: WorkerQueueScope; binding: Readonly<WorkerExecutionBinding>;
   leaseToken: string; authorityDigest: string;
@@ -38,6 +41,7 @@ const permits = new WeakMap<object, PermitState>();
 const phases = new WeakMap<object, PhaseState>();
 const pumps = new WeakMap<BrainEngine, Pump>();
 const embeddingPumps = new WeakMap<BrainEngine, EmbeddingPump>();
+const phasePumps = new WeakMap<BrainEngine, PhasePump>();
 const denied = (): never => { throw new OperationError('permission_denied', 'A current owner-bound native worker execution permit is required.'); };
 function retained(owner: BrainEngine, permit: WorkerExecutionPermit): PermitState {
   const value = permits.get(permit);
@@ -88,6 +92,13 @@ export function bindWorkerEmbeddingMaintenancePump(owner: BrainEngine, pump: Emb
   const prior = embeddingPumps.get(owner);
   if (prior && prior !== pump) throw new OperationError('worker_binding_changed', 'The native embedding maintenance pump is immutable until engine restart.');
   embeddingPumps.set(owner, pump);
+}
+/** Distinct code-owned entry for the protected cycle phase adapters. */
+export function bindWorkerPhasePump(owner: BrainEngine, pump: PhasePump): void {
+  if (isDeploymentRuntime(owner) || typeof pump !== 'function') return denied();
+  const prior = phasePumps.get(owner);
+  if (prior && prior !== pump) throw new OperationError('worker_binding_changed', 'The native worker phase pump is immutable until engine restart.');
+  phasePumps.set(owner, pump);
 }
 /** Credential refresh/verification happens outside every native transaction. */
 export async function prepareWorkerExecutionPhase(owner: BrainEngine, permit: WorkerExecutionPermit): Promise<WorkerExecutionPhasePermit> {
@@ -157,6 +168,32 @@ export async function runWorkerEmbeddingMaintenancePump(owner: BrainEngine, perm
     || !Number.isSafeInteger(result.committedCount) || result.committedCount < 0
     || result.reason !== undefined && (typeof result.reason !== 'string' || !/^[a-z][a-z0-9_-]{0,79}$/.test(result.reason))) {
     throw new OperationError('worker_result_invalid', 'The protected embedding pump did not return a bounded control result.');
+  }
+  return Object.freeze(result);
+}
+
+const REASON = /^[a-z][a-z0-9_-]{0,79}$/;
+/** autopilot-cycle only. The pause snapshot is the calling port's immutable constructor state. */
+export async function runWorkerPhasePump(owner: BrainEngine, permit: WorkerExecutionPermit, pause: AutopilotPauseState,
+  signal?: AbortSignal, shutdownSignal?: AbortSignal): Promise<WorkerPhaseResult> {
+  if (retained(owner, permit).binding.task !== 'autopilot-cycle') return denied();
+  const pump = phasePumps.get(owner);
+  if (!pump) throw new OperationError('worker_handler_unavailable', 'This native engine has no installed protected phase pump.');
+  signal?.throwIfAborted();
+  if (shutdownSignal?.aborted) return { state: 'parked', phases: [], reason: 'worker_shutdown' };
+  await prepareWorkerExecutionPhase(owner, permit);
+  const result = normalizeServiceControlJson(await pump(permit, pause, signal, shutdownSignal));
+  const reportOk = (r: unknown) => !!r && typeof r === 'object' && !Array.isArray(r)
+    && Object.keys(r).every(key => ['phase', 'state', 'disposition'].includes(key))
+    && typeof (r as { phase?: unknown }).phase === 'string' && REASON.test((r as { phase: string }).phase)
+    && ['ran', 'replayed', 'excluded'].includes(String((r as { state?: unknown }).state))
+    && ((r as { disposition?: unknown }).disposition === undefined || REASON.test(String((r as { disposition?: unknown }).disposition)));
+  if (!result || Object.keys(result).some(key => !['state', 'phases', 'reason'].includes(key))
+    || !['completed', 'parked'].includes(result.state) || !Array.isArray(result.phases) || result.phases.length > 32
+    || !result.phases.every(reportOk)
+    || result.reason !== undefined && (typeof result.reason !== 'string' || !REASON.test(result.reason))
+    || result.state === 'parked' && result.reason === undefined) {
+    throw new OperationError('worker_result_invalid', 'The protected phase pump did not return a bounded control result.');
   }
   return Object.freeze(result);
 }

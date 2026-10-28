@@ -45,6 +45,11 @@ export function buildControlledJobContext(
       if (result.state === 'parked') throw new WorkerTaskParkedError(result.reason);
       return result;
     },
+    runProtectedPhases: async () => {
+      const result = await control.runPhases(job.id, lockToken, signal, shutdownSignal);
+      if (result.state === 'parked') throw new WorkerTaskParkedError(result.reason);
+      return result;
+    },
     runProtectedEmbeddingMaintenance: async (extra?: AbortSignal) => {
       const combined = extra ? AbortSignal.any([signal, extra]) : signal;
       const result = await control.runEmbeddingMaintenance(job.id, lockToken, combined, shutdownSignal);

@@ -1,0 +1,95 @@
+/**
+ * Factory-owned protected phase pump for `autopilot-cycle` (Track D adapters).
+ *
+ * Bound once per private raw engine by installProtectedWorkerRuntime; reached
+ * only through the controlled job context (`runProtectedPhases`) of a job the
+ * protected worker claimed. Runs the adapter phases of the job's ORIGINAL
+ * whole-phase plan, in cycle order, each finite and permit-guarded. The typed
+ * pause control is enforced here as well as at claim time: while paused, a plan
+ * that includes any adapter phase not in `allow_phases` parks the original job
+ * before ANY adapter performs a read-write transaction, provider call or
+ * publication. A recorded outcome for this claim generation is never re-run.
+ * Adapters run under the same per-source cycle lock runCycle takes; a busy or
+ * lost lock parks the original job without consuming an attempt.
+ */
+import type { BrainEngine } from '../engine.ts';
+import { OperationError } from '../ops/contract.ts';
+import { isDeploymentRuntime } from '../persistence/deployment-runtime.ts';
+import { tryAcquireDbLock } from '../db-lock.ts';
+import type { AutopilotPauseState } from './autopilot-pause.ts';
+import { readWorkerExecutionBinding, type WorkerExecutionBinding, type WorkerExecutionPermit } from './worker-extraction-permit.ts';
+import { assertHeader, outcomeFile, phaseHeader, planProtectedCyclePhases, PROTECTED_PHASES, readOriginalCycleInput,
+  readPhaseArtifact, type PhaseReport, type ProtectedPhase, type WorkerPhaseResult } from './worker-phase-contract.ts';
+import { runProtectedExtractFacts, verifyProtectedExtractFacts, type PhaseRunResult } from './worker-phase-facts.ts';
+import { runProtectedExtractAtoms, verifyProtectedExtractAtoms, type AtomsDeps } from './worker-phase-atoms.ts';
+
+const denied = (): never => { throw new OperationError('permission_denied', 'A current owner-bound native worker execution permit is required.'); };
+class CycleLockLostError extends Error { constructor() { super('The per-source cycle lock was taken over.'); } }
+
+type Run = (raw: BrainEngine, permit: WorkerExecutionPermit, deps: AtomsDeps, heartbeat: () => Promise<void>,
+  signal?: AbortSignal, shutdownSignal?: AbortSignal) => Promise<PhaseRunResult>;
+type Verify = (tx: BrainEngine, b: Readonly<WorkerExecutionBinding>) => Promise<boolean>;
+const ADAPTERS: Readonly<Record<ProtectedPhase, { run: Run; verify: Verify }>> = Object.freeze({
+  extract_facts: { run: (raw, permit, _deps, heartbeat, signal, shutdown) => runProtectedExtractFacts(raw, permit, heartbeat, signal, shutdown),
+    verify: verifyProtectedExtractFacts },
+  extract_atoms: { run: runProtectedExtractAtoms, verify: verifyProtectedExtractAtoms },
+});
+
+async function plan(db: BrainEngine, b: Readonly<WorkerExecutionBinding>): Promise<readonly string[]> {
+  if (b.task !== 'autopilot-cycle') return [];
+  return planProtectedCyclePhases(await readOriginalCycleInput(db, b), b.sourceId);
+}
+
+export type WorkerPhasePump = (permit: WorkerExecutionPermit, pause: AutopilotPauseState,
+  signal?: AbortSignal, shutdownSignal?: AbortSignal) => Promise<WorkerPhaseResult>;
+
+export function createWorkerPhasePump(raw: BrainEngine, deps: AtomsDeps): WorkerPhasePump {
+  if (isDeploymentRuntime(raw)) return denied();
+  return async (permit, pause, signal, shutdownSignal) => {
+    const b = readWorkerExecutionBinding(raw, permit);
+    if (b.task !== 'autopilot-cycle') return denied();
+    const planned = await plan(raw, b);
+    const selected = PROTECTED_PHASES.filter(phase => planned.includes(phase));
+    // Defense in depth behind the claim-time park: no adapter write while paused.
+    if (pause.state !== 'running' && selected.some(phase => !pause.allowPhases.includes(phase))) {
+      return { state: 'parked', phases: [], reason: 'autopilot_paused' };
+    }
+    const phases: PhaseReport[] = PROTECTED_PHASES.filter(p => !planned.includes(p)).map(phase => ({ phase, state: 'excluded' as const }));
+    if (!selected.length) return { state: 'completed', phases };
+    // The same per-source cycle lock runCycle takes: one cycle's phases at a time per source.
+    const { cycleLockIdFor, LOCK_TTL_MINUTES } = await import('../cycle.ts');
+    const lock = await tryAcquireDbLock(raw, cycleLockIdFor(b.sourceId), LOCK_TTL_MINUTES);
+    if (!lock) return { state: 'parked', phases, reason: 'cycle_already_running' };
+    const heartbeat = async () => { if (!await lock.refresh()) throw new CycleLockLostError(); };
+    try {
+      for (const phase of selected) {
+        signal?.throwIfAborted();
+        if (shutdownSignal?.aborted) return { state: 'parked', phases, reason: 'worker_shutdown' };
+        const recorded = await readPhaseArtifact<{ disposition?: unknown }>(raw, b.jobId, outcomeFile(phase, b.generation));
+        if (recorded) {
+          assertHeader(recorded, phaseHeader(phase, b));
+          phases.push({ phase, state: 'replayed', disposition: String(recorded.disposition) });
+          continue;
+        }
+        const result = await ADAPTERS[phase].run(raw, permit, deps, heartbeat, signal, shutdownSignal);
+        if (result.state === 'parked') return { state: 'parked', phases, reason: result.reason ?? 'native_receipts_pending' };
+        phases.push({ phase, state: 'ran', disposition: result.disposition });
+        await heartbeat();
+      }
+    } catch (error) {
+      if (error instanceof CycleLockLostError) return { state: 'parked', phases, reason: 'cycle_lock_lost' };
+      throw error;
+    } finally { await lock.release(); }
+    return { state: 'completed', phases };
+  };
+}
+
+/**
+ * Completion-verifier entry for one adapter phase (read-only savepoint). A phase
+ * the original plan excludes is a genuine exclusion; otherwise the adapter's
+ * native proof decides. Integrity and pending-receipt conditions throw.
+ */
+export async function verifyProtectedPhase(phase: ProtectedPhase, tx: BrainEngine, b: Readonly<WorkerExecutionBinding>): Promise<boolean> {
+  if (!(await plan(tx, b)).includes(phase)) return true;
+  return ADAPTERS[phase].verify(tx, b);
+}

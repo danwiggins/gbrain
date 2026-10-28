@@ -295,6 +295,8 @@ export interface MinionJobContext {
   readInbox(): Promise<InboxMessage[]>;
   /** Available only on the authenticated native worker context. No routing/body selectors. */
   runProtectedExtraction?(): Promise<import('../autopilot-service/worker-extraction-permit.ts').WorkerExtractionResult>;
+  /** autopilot-cycle on the authenticated native worker context: the protected phase adapters of the original plan. */
+  runProtectedPhases?(): Promise<import('../autopilot-service/worker-phase-contract.ts').WorkerPhaseResult>;
   /** The optional signal only adds cancellation (e.g. the stall watchdog); it is never authority. */
   runProtectedEmbeddingMaintenance?(signal?: AbortSignal): Promise<import('../autopilot-service/worker-extraction-permit.ts').WorkerEmbeddingMaintenanceResult>;
   /** D2 per-source lock for the job's OWN bound source; the source hint must equal it. */

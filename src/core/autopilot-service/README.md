@@ -146,3 +146,36 @@ count changed as expected. To unpause, set `paused: false` or remove the key,
 then restart. Parked rows are claimed with their original identity and attempt
 count. A PR that moves a phase onto its own job must update
 `AUTOPILOT_PAUSE_CLAIM_PHASES` and the scheduler mapping in the same change.
+
+## Protected cycle phase adapters (Track D)
+
+`worker-phase-pump.ts` runs the protected adapters of an `autopilot-cycle`
+job's original whole-phase plan through the controlled job context
+(`runProtectedPhases`). Adapters exist for `extract_facts` and
+`extract_atoms` only; every other census phase still has no verifier, so
+completion never stamps source-cycle or global freshness.
+
+- The plan is recomputed from the job's original admitted input, bound to the
+  native permit's digests, with the legacy handler's normalization. A phase the
+  plan excludes is a genuine exclusion.
+- Each adapter writes one insert-once outcome per claim generation on the job,
+  under the reserved `.gbrain-autopilot-phase-v1.` prefix. The completion
+  verifier reads it and re-proves it against native rows; the record alone is
+  never authority. A pending native receipt parks the job; a contradicted
+  record refuses completion (`phase_integrity`).
+- Pause: claim-time parking already keeps a whole cycle `waiting` unless every
+  cycle phase is allowed. The pump also parks the job, before any adapter
+  write, when its pause snapshot does not allow every planned adapter phase.
+- `extract_facts` repairs fence/index drift with publication's own canonical
+  projection (expire-and-detach, never delete; `cli:` rows preserved) under
+  the coordinated write capability, page lock and revision CAS. Checkout-backed
+  sources are `unmigrated_checkout`: the phantom-redirect pass needs filesystem
+  publication that is not migrated. Checkoutless sources (production) have no
+  phantom pass by construction.
+- `extract_atoms` freezes its plan and reserved request IDs before any paid
+  call, freezes provider output before publication, publishes atom pages only
+  as native `put_page` requests under the worker's principal, and keeps its
+  zero-yield/malformed checkpoint in `extract_atoms_transcript_state` (no
+  source-page edit). A checkout-backed default source is `unmigrated_checkout`
+  (its transcript corpus is filesystem discovery). Provenance edges and the
+  extract receipt page are not migrated yet.
