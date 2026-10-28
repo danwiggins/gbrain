@@ -26,7 +26,7 @@ import { bindWorkerExtractionPump, bindWorkerPhasePump, type WorkerExecutionBind
 import { bindWorkerTaskCompletion } from '../src/core/autopilot-service/worker-completion.ts';
 import { createWorkerCompletionVerifier, createWorkerExtractionPump } from '../src/core/autopilot-service/worker-runtime-binding.ts';
 import { createWorkerPhasePump, verifyProtectedPhase } from '../src/core/autopilot-service/worker-phase-pump.ts';
-import { artifactFile, jobHeader, outcomeFile, readPhaseArtifact, writePhaseArtifact } from '../src/core/autopilot-service/worker-phase-contract.ts';
+import { artifactFile, jobHeader, outcomeFile, PROTECTED_PHASES, readPhaseArtifact, writePhaseArtifact } from '../src/core/autopilot-service/worker-phase-contract.ts';
 import { WorkerTaskParkedError } from '../src/core/autopilot-service/worker-task-parked.ts';
 import { digest } from '../src/core/persistence/digest.ts';
 import { cycleLockIdFor } from '../src/core/cycle.ts';
@@ -40,6 +40,9 @@ import { registerBuiltinHandlers } from '../src/commands/jobs.ts';
 import { runPhaseConsolidate } from '../src/core/cycle/phases/consolidate.ts';
 import { contentHash, PROPOSE_TAKES_PROMPT_VERSION } from '../src/core/cycle/propose-takes.ts';
 import { assertSafeE2eDatabaseUrl } from './helpers/db-guard.ts';
+import { installSyntheticPacks } from './helpers/synthetic-schema-pack.ts';
+import { bindProtectedPackSource } from '../src/core/autopilot-service/worker-phase-skips.ts';
+import { measureCyclePack } from '../src/core/cycle/phase-gates.ts';
 import { hasAIInvocationGuard } from '../src/core/ai/invocation-guard.ts';
 import { proposeAttemptGuard } from '../src/core/autopilot-service/worker-phase-propose.ts';
 import { costForUsage } from '../src/core/budget/budget-tracker.ts';
@@ -58,6 +61,9 @@ const config = { engine: BACKEND } as unknown as GBrainConfig & Record<string, u
 let chatCalls = 0; let embedCalls = 0; let lastDaemonError: unknown; 
 const guardSeen: boolean[] = []; let truncate = false;
 const chatInputs: string[] = []; let onChat: ((content: string) => Promise<void>) | null = null;
+/** Declares no pack phase: extract_atoms and synthesize_concepts are genuine pack skips (D2 preflight passes). */
+const NO_PACK_PHASES = 'synthetic-no-cycle-phases';
+let restorePacks: () => void = () => {};
 const priorEnv = { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY, GBRAIN_SCHEMA_PACK: process.env.GBRAIN_SCHEMA_PACK };
 
 function reply(content: string): string {
@@ -100,11 +106,13 @@ beforeAll(async () => {
   bindWorkerExtractionPump(engine, createWorkerExtractionPump(engine, {} as never, {} as never));
   bindWorkerPhasePump(engine, createWorkerPhasePump(engine, { config, credential: {
     async prepare() {}, current: clientId => { const b = bearers.get(clientId); if (!b) throw new Error('unknown client'); return b; } } }));
+  restorePacks = installSyntheticPacks({ [NO_PACK_PHASES]: [] });
+  bindProtectedPackSource(engine, measureCyclePack);
   bindWorkerTaskCompletion(engine, createWorkerCompletionVerifier(engine, brainId));
 }, 120_000);
 afterAll(async () => {
   for (const [key, value] of Object.entries(priorEnv)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
-  __setChatTransportForTests(null); __setEmbedTransportForTests(null);
+  __setChatTransportForTests(null); __setEmbedTransportForTests(null); restorePacks();
   await disposePersistenceConsumer(engine);
   await resetDefault();
   await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
@@ -130,7 +138,7 @@ async function resetDefault() {
 }
 beforeEach(async () => {
   await resetDefault();
-  chatCalls = 0; embedCalls = 0; onChat = null; truncate = false; guardSeen.length = 0; chatInputs.length = 0; delete process.env.GBRAIN_SCHEMA_PACK;
+  chatCalls = 0; embedCalls = 0; onChat = null; truncate = false; guardSeen.length = 0; chatInputs.length = 0; process.env.GBRAIN_SCHEMA_PACK = NO_PACK_PHASES;
   delete config['cycle.propose_takes.budget_usd'];
   await engine.executeRaw("DELETE FROM config WHERE key='cycle.propose_takes.enabled'");
 });
@@ -188,7 +196,7 @@ async function bindingOf(jobId: number): Promise<WorkerExecutionBinding> {
     sourceIncarnation: a.sourceIncarnation, inputDigest: a.inputDigest, policyDigest: digest(a.policy), generation: String(row.claim_generation), deadlineAtMs: null };
 }
 type D4Phase = 'consolidate' | 'propose_takes';
-const verifyPhase = (phase: D4Phase, b: WorkerExecutionBinding) => engine.transaction(tx => verifyProtectedPhase(phase, tx, b));
+const verifyPhase = (phase: D4Phase, b: WorkerExecutionBinding) => engine.transaction(tx => verifyProtectedPhase(phase, tx, b, engine));
 const outcomeOf = async (jobId: number, phase: D4Phase) =>
   readPhaseArtifact<Record<string, any>>(engine, jobId, outcomeFile(phase, (await bindingOf(jobId)).generation));
 /** Simulate a native change inside a transaction that is always rolled back. */
@@ -461,7 +469,9 @@ test('pause: the pump parks before any takes write unless both D4 phases are all
   await seedPage('notes/two', '# Two\n\nPROPOSE-TWO prose.');
   const f = await fixture();
   const job = await f.claim('lease-a');
-  for (const allow of [[], ['extract_facts', 'extract_atoms'], ['extract_facts', 'extract_atoms', 'consolidate']]) {
+  // Every other planned adapter phase (D1, D2 skips) allowed; the D4 phases are the missing ones.
+  const others = PROTECTED_PHASES.filter(p => p !== 'consolidate' && p !== 'propose_takes');
+  for (const allow of [[], others, [...others, 'consolidate']]) {
     const paused = f.port(pauseOf(allow));
     expect(await paused.startup({ queue: 'default', registeredNames: ['autopilot-cycle'] })).toMatchObject({ state: 'ready' });
     expect(await paused.runPhases(job.id, 'lease-a')).toEqual({ state: 'parked', phases: [], reason: 'autopilot_paused' });
@@ -470,7 +480,7 @@ test('pause: the pump parks before any takes write unless both D4 phases are all
   expect((await factRows(cluster)).every(r => r.consolidated_into === null)).toBe(true);
   // Every planned adapter phase allowed: consolidate runs; the lock is stolen during propose's provider call.
   onChat = async () => { await engine.executeRaw('UPDATE gbrain_cycle_locks SET acquisition_token=gen_random_uuid() WHERE id=$1', [cycleLockIdFor('default')]); };
-  const allowed = f.port(pauseOf(['extract_facts', 'extract_atoms', 'consolidate', 'propose_takes']));
+  const allowed = f.port(pauseOf([...PROTECTED_PHASES]));
   expect(await allowed.startup({ queue: 'default', registeredNames: ['autopilot-cycle'] })).toMatchObject({ state: 'ready' });
   const res = await allowed.runPhases(job.id, 'lease-a');
   expect(res).toMatchObject({ state: 'parked', reason: 'cycle_lock_lost' });

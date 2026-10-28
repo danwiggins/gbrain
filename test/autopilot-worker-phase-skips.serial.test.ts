@@ -129,6 +129,8 @@ beforeEach(async () => {
   await engine.executeRaw('DELETE FROM minion_jobs');
   await engine.executeRaw('DELETE FROM config WHERE key=ANY($1::text[])', [[...Object.values(FLAGS), 'sync.repo_path']]);
   chatCalls = 0; embedCalls = 0; process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; packHook = null; ownerBaseline = null; chatReply = null;
+  // D4: the default source's plan also runs propose_takes; keep this suite's provider-call counts about extract_atoms.
+  await engine.setConfig('cycle.propose_takes.enabled', 'false');
 });
 
 let poolNext = 0;
