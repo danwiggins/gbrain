@@ -26,6 +26,9 @@ import { assertHeader, CycleLockLostError, outcomeFile, phaseHeader, planProtect
 import { runProtectedExtractFacts, verifyProtectedExtractFacts, type PhaseRunResult } from './worker-phase-facts.ts';
 import { runProtectedExtractAtoms, verifyProtectedExtractAtoms, type AtomsDeps } from './worker-phase-atoms.ts';
 import { plannedSkipRefusal, runProtectedSkip, SKIP_PHASES, verifyProtectedSkip, type SkipPhase } from './worker-phase-skips.ts';
+import { runProtectedRecomputeEmotionalWeight, runProtectedResolveSymbolEdges, verifyProtectedRecomputeEmotionalWeight,
+  verifyProtectedResolveSymbolEdges } from './worker-phase-derived.ts';
+import { runProtectedOrphans, verifyProtectedOrphans } from './worker-phase-orphans.ts';
 
 const denied = (): never => { throw new OperationError('permission_denied', 'A current owner-bound native worker execution permit is required.'); };
 
@@ -40,6 +43,11 @@ const ADAPTERS: Readonly<Record<ProtectedPhase, { run: Run; verify: Verify }>> =
   extract_facts: { run: (raw, permit, _deps, guard, signal, shutdown) => runProtectedExtractFacts(raw, permit, guard, signal, shutdown),
     verify: verifyProtectedExtractFacts },
   extract_atoms: { run: runProtectedExtractAtoms, verify: (tx, b, owner) => verifyProtectedExtractAtoms(tx, b, owner) },
+  resolve_symbol_edges: { run: (raw, permit, _deps, guard, signal, shutdown) => runProtectedResolveSymbolEdges(raw, permit, guard, signal, shutdown),
+    verify: verifyProtectedResolveSymbolEdges },
+  recompute_emotional_weight: { run: (raw, permit, _deps, guard, signal, shutdown) => runProtectedRecomputeEmotionalWeight(raw, permit, guard, signal, shutdown),
+    verify: verifyProtectedRecomputeEmotionalWeight },
+  orphans: { run: (raw, permit, _deps, guard) => runProtectedOrphans(raw, permit, guard), verify: verifyProtectedOrphans },
 });
 
 async function plan(db: BrainEngine, b: Readonly<WorkerExecutionBinding>): Promise<readonly string[]> {

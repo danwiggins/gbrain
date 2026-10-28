@@ -152,12 +152,13 @@ count. A PR that moves a phase onto its own job must update
 `worker-phase-pump.ts` runs the protected adapters of an `autopilot-cycle`
 job's original whole-phase plan through the controlled job context
 (`runProtectedPhases`). Adapters exist for `extract_facts`, `extract_atoms`
-and the genuine-skip phases below; every other census phase still has no
-verifier, so completion never stamps source-cycle or global freshness (doctor
-`autopilot_pause` lists verified vs unverified phases per protected task in
-`details.phase_verifiers`, and in its message while paused). Adapters run only
-inside `autopilot-cycle` jobs: no `autopilot-global-maintenance` phase is
-verified yet.
+the genuine-skip phases below (D2) and the derived-metadata phases below
+(D3: `resolve_symbol_edges`, `recompute_emotional_weight`, `orphans`); every
+other census phase still has no verifier, so completion never stamps
+source-cycle or global freshness (doctor `autopilot_pause` lists verified vs
+unverified phases per protected task in `details.phase_verifiers`, and in its
+message while paused). Adapters run only inside `autopilot-cycle` jobs: no
+`autopilot-global-maintenance` phase is verified yet.
 
 - The plan is recomputed from the job's original admitted input, bound to the
   native permit's digests, with the legacy handler's normalization. A phase the
@@ -298,3 +299,68 @@ insert-once as the generation's outcome.
 - extract_atoms' park reasons are now prefixed (`extract_atoms_pack_changed_restart_required`,
   `extract_atoms_pack_unavailable`, `extract_atoms_plan_pending_pack_changed`).
   Its recorded `pack_unavailable` disposition is unchanged.
+
+### Derived-metadata adapters (Track D3)
+
+`worker-phase-derived.ts` (`resolve_symbol_edges`, `recompute_emotional_weight`)
+and `worker-phase-orphans.ts` (`orphans`). None of the three native routes makes
+a provider call or reads the filesystem, so these adapters make none, and a null
+checkout never suppresses them.
+
+- Scope (OWNER DECISION): the legacy phases sweep every source of the brain
+  (`resolve_symbol_edges` loops over `listSources`; a cycle without `source_id`
+  recomputes every page's weight and counts orphans brain-wide). A protected job
+  is authorized for exactly one source, so each adapter reads and writes only
+  that source. Production's checkoutless default source reaches the two global
+  phases through the default source's implicit plan (the legacy single-source
+  dispatch); a brain with checkout-backed sources dispatches them through
+  `autopilot-global-maintenance`, which has no adapter path (below).
+- `resolve_symbol_edges`: the native derivation and writer
+  (`planChunkBatch` + `applyChunkBatchPlan`, shared with the legacy resolver).
+  Chunks of the source whose watermark is NULL or older than
+  `EDGE_EXTRACTOR_VERSION_TS`, with id at or below the high-water chunk id
+  measured at walk start, keyset by id, `BATCH_SIZE` (200) per transaction and
+  at most `SYMBOL_CHUNK_LIMIT` (2,000, the legacy per-invocation bound) per
+  claim. Each batch locks its chunks `FOR UPDATE`. The watermark is the
+  cross-claim resume point; a walk that leaves stale chunks is `backlog`. The
+  verifier requires a `complete` walk under the current extractor version, no
+  stale chunk of the source at or below the high-water, and every walked chunk
+  that still exists carrying exactly what the derivation computes now.
+- `recompute_emotional_weight`: `computeEmotionalWeight` with the phase's own
+  settings parser (`readEmotionalWeightSettings` / `parseEmotionalWeightSettings`,
+  shared with the legacy phase) over the source's live pages, keyset by slug,
+  250 pages per transaction, at most `EMOTION_PAGE_LIMIT` (2,000) per claim,
+  written by `setEmotionalWeightBatch` (composite key, unchanged rows skipped).
+  A walk that stops early is `backlog`; the next job resumes after its cursor.
+  The verifier re-weighs EVERY live page of the source in the completion
+  transaction (so windows written by earlier jobs are covered) and requires the
+  recorded settings to still be the settings; sources above
+  `EMOTION_VERIFY_LIMIT` (20,000 live pages) never verify.
+- `orphans`: the legacy `findOrphans`, scoped to the bound source and to the
+  remote principal's read projection (`resolveExcludePrivatePages(_, true)`),
+  measured inside the fenced transaction and recorded as counts plus a digest
+  of the orphan slugs (no slug or title in the artifact). No other write. The
+  verifier re-measures and requires the identical record.
+- Every batch transaction runs the pump's `PhaseFence`; a takeover between
+  batches refuses every later batch and records nothing (the job parks
+  `cycle_lock_lost`). Pause: `recompute_emotional_weight` is in the source
+  freshness plan, so a one-phase-at-a-time re-enable of a source cycle must
+  allow it with `extract_facts`; the default source's implicit plan also needs
+  `resolve_symbol_edges` and `orphans`.
+- A verifier that cannot prove its claim returns false (no freshness stamp);
+  only a header that contradicts the job throws `phase_integrity`.
+
+### D3 follow-ups (known, not fixed)
+
+- `autopilot-global-maintenance` has no phase-adapter path: its protected
+  handler runs only extraction publication, and `verifyProtectedPhase` returns
+  false for it. A global path needs an owner decision on brain-wide authority
+  (a job's approval names one source) before it can sweep other sources.
+- Existing native gap: chunk upserts keep the row id and the
+  `edges_backfilled_at` watermark while code-edge writers delete and re-insert
+  the chunk's edges with empty metadata, so a re-synced chunk's edges are never
+  re-resolved by either path. The D3 verifier reports that state as "not
+  proven" only for chunks its own walk covered.
+- Existing native quirk: the resolver merges metadata with `||`, so an edge
+  whose resolution changed keeps both `resolved_chunk_id` and `ambiguous`;
+  `readEdgeResolution` then prefers `resolved_chunk_id`.

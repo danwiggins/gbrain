@@ -363,7 +363,7 @@ test('the phase pump itself refuses to run any adapter write under a pause snaps
   }
   expect(await factsSnapshot(f.sourceId)).toEqual(before); expect(await artifacts(job.id)).toEqual([]);
   // Per-phase re-enable: the plan's only adapter phase allowed -> it runs.
-  const allowed = f.port(pauseOf(['lint', 'backlinks', 'sync', 'extract', 'extract_facts']));
+  const allowed = f.port(pauseOf(['lint', 'backlinks', 'sync', 'extract', 'extract_facts', 'recompute_emotional_weight']));
   expect(await allowed.startup({ queue: 'default', registeredNames: ['autopilot-cycle'] })).toMatchObject({ state: 'ready' });
   expect(d1(await allowed.runPhases(job.id, 'lease-a'))).toMatchObject({ state: 'completed',
     phases: [{ phase: 'extract_atoms', state: 'excluded' }, { phase: 'extract_facts', state: 'ran', disposition: 'complete' }] });
