@@ -520,3 +520,32 @@ test('fencing: a lock takeover after a plan freeze or after the native take comm
   expect(await engine.executeRaw("SELECT 1 FROM take_proposals WHERE source_id='default'")).toEqual([]);
   expect(await verifyPhase('consolidate', await bindingOf(third))).toBe(true);
 }, 180_000);
+
+test('fencing: a takeover right after the pre-call heartbeat is refused by the fenced disclosure gate (no marker, no call)', async () => {
+  await seedPage('notes/two', '# Two\n\nPROPOSE-TWO prose.');
+  const f = await fixture();
+  await engine.executeRaw('CREATE TABLE IF NOT EXISTS d4_test_once(fired int)');
+  await engine.executeRaw('DELETE FROM d4_test_once');
+  // Steal ONCE, inside the first lock refresh after the propose plan exists (the heartbeat itself succeeds).
+  await engine.executeRaw(`CREATE OR REPLACE FUNCTION d4_test_steal_after_refresh() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN
+    IF pg_trigger_depth() > 1 THEN RETURN NEW; END IF;
+    IF EXISTS (SELECT 1 FROM minion_attachments WHERE filename LIKE '%propose_takes.plan.json') AND NOT EXISTS (SELECT 1 FROM d4_test_once) THEN
+      INSERT INTO d4_test_once VALUES (1);
+      UPDATE gbrain_cycle_locks SET acquisition_token=gen_random_uuid() WHERE id=NEW.id;
+    END IF;
+    RETURN NEW; END $fn$`);
+  await engine.executeRaw('CREATE TRIGGER d4_test_steal_after_refresh AFTER UPDATE ON gbrain_cycle_locks FOR EACH ROW EXECUTE FUNCTION d4_test_steal_after_refresh()');
+  try {
+    const job = await f.claim('steal-gate');
+    expect(await f.control.runPhases(job.id, 'steal-gate')).toMatchObject({ state: 'parked', reason: 'cycle_lock_lost' });
+    expect((await engine.executeRaw('SELECT 1 FROM d4_test_once')).length).toBe(1);
+    expect(chatCalls).toBe(0);
+    const files = (await engine.executeRaw<{ filename: string }>('SELECT filename FROM minion_attachments WHERE job_id=$1', [job.id])).map(r => r.filename);
+    expect(files.some(n => n.includes('propose_takes.attempt-'))).toBe(false);
+    expect(await engine.executeRaw("SELECT 1 FROM mcp_spend_log WHERE client_id=$1", [f.client.clientId])).toEqual([]);
+  } finally {
+    await engine.executeRaw('DROP TRIGGER IF EXISTS d4_test_steal_after_refresh ON gbrain_cycle_locks');
+    await engine.executeRaw('DROP FUNCTION IF EXISTS d4_test_steal_after_refresh()');
+    await engine.executeRaw('DROP TABLE IF EXISTS d4_test_once');
+  }
+}, 120_000);
