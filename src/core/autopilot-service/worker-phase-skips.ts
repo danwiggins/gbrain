@@ -7,14 +7,17 @@
  *    legacy handler's effective checkout for this job is null (source-bound
  *    input: the source's local_path; otherwise the input's repoPath, else the
  *    `sync.repo_path` config) AND the bound source has no local_path.
- *  - synthesize_concepts: `not_in_active_pack`. The active pack resolves (a
- *    resolution failure is NOT proof, unlike the legacy gate) and does not
- *    declare the phase.
+ *  - synthesize_concepts: `not_in_active_pack`. The owner-resolved pack
+ *    measurement (identity + manifest digests + declared phases, bound once per
+ *    raw engine by bindProtectedPackSource; the cycle pack gate's resolver) is
+ *    present and does not declare the phase. A resolution failure is NOT proof.
  *  - enrich_thin, skillopt, drift: `disabled`. Their DB-plane enable key reads
  *    as OFF under the phase's own predicate (cycle/phase-gates.ts).
  *
  * The adapter performs no filesystem, provider or page work. It measures the
- * condition inside the transaction that re-asserts the live permit phase and
+ * condition (config through tx.getConfig, the checkout through the handler's
+ * own legacyCycleCheckoutInputs) inside the transaction that re-asserts the
+ * live permit phase and
  * records it insert-once as this generation's outcome. When the condition does
  * NOT hold the phase is real work that is not migrated: the job parks with a
  * bounded `<phase>_<condition>` reason and nothing is recorded (the pump also
@@ -24,7 +27,10 @@
  */
 import type { BrainEngine } from '../engine.ts';
 import { OperationError } from '../ops/contract.ts';
-import { PHASE_ENABLE_GATES, readActivePackPhases, type EnableGatedPhase } from '../cycle/phase-gates.ts';
+import { stableJson } from '../persistence/digest.ts';
+import { isDeploymentRuntime } from '../persistence/deployment-runtime.ts';
+import { legacyCycleBrainDir, legacyCycleCheckoutInputs, measureCyclePack, PHASE_ENABLE_GATES,
+  type EnableGatedPhase, type PackMeasurement } from '../cycle/phase-gates.ts';
 import { prepareWorkerExecutionPhase, readWorkerExecutionBinding,
   type WorkerExecutionBinding, type WorkerExecutionPermit } from './worker-extraction-permit.ts';
 import { assertHeader, outcomeFile, phaseHeader, PROTECTED_PHASES, readOriginalCycleInput, readPhaseArtifact,
@@ -42,34 +48,47 @@ const DISPOSITION = { checkout: 'no_brain_dir', pack: 'not_in_active_pack', flag
 
 export type SkipMeasurement =
   | { gate: 'checkout'; sourceBound: boolean; sourceLocalPath: string | null; inputRepoPath: string | null; configRepoPath: string | null }
-  | { gate: 'pack'; pack: string | null; declared: string[] | null }
+  | { gate: 'pack'; pack: PackMeasurement | null }
   | { gate: 'flag'; key: string; value: string | null };
 export interface SkipOutcome extends PhaseHeader { disposition: string; measured: SkipMeasurement; }
 
-const configValue = async (db: Pick<BrainEngine, 'executeRaw'>, key: string) =>
-  (await db.executeRaw<{ value: string }>('SELECT value FROM config WHERE key=$1', [key]))[0]?.value ?? null;
-
-/** File-plane pack read (outside any transaction); null fields = unresolved, never "not declared". */
-async function measurePack(): Promise<SkipMeasurement> {
-  try { const { identity, phases } = await readActivePackPhases(); return { gate: 'pack', pack: identity, declared: [...phases].sort() }; }
-  catch { return { gate: 'pack', pack: null, declared: null }; }
+type PackSource = () => Promise<PackMeasurement>;
+const packSources = new WeakMap<BrainEngine, PackSource>();
+/** Owner-only, once per raw engine: the pack measurement the protected skip proofs compare against. */
+export function bindProtectedPackSource(raw: BrainEngine, source: PackSource): void {
+  if (isDeploymentRuntime(raw)) throw new OperationError('permission_denied', 'A current owner-bound native worker execution permit is required.');
+  if (packSources.has(raw)) throw new OperationError('worker_binding_changed', 'The protected worker runtime is immutable until engine restart.');
+  packSources.set(raw, source);
+}
+/** Production source: resolved once (manifest files read once), then frozen for the runtime's life; a failure is retried. */
+export function ownerPackSource(): PackSource {
+  let once: Promise<PackMeasurement> | undefined;
+  return () => (once ??= measureCyclePack().then(m => Object.freeze({ ...m, declared: Object.freeze([...m.declared]) as string[] }),
+    (error: unknown) => { once = undefined; throw error; }));
+}
+async function measurePack(owner: BrainEngine | undefined): Promise<SkipMeasurement> {
+  const source = owner && packSources.get(owner);
+  if (!source) return { gate: 'pack', pack: null };
+  try {
+    const m = await source();
+    return { gate: 'pack', pack: { identity: m.identity, manifestSha8: m.manifestSha8, aliasClosureHash: m.aliasClosureHash, declared: [...m.declared].sort() } };
+  } catch { return { gate: 'pack', pack: null }; }
 }
 
-async function measure(phase: SkipPhase, db: Pick<BrainEngine, 'executeRaw'>, b: Readonly<WorkerExecutionBinding>,
-  data: Record<string, unknown>, pack?: SkipMeasurement): Promise<SkipMeasurement> {
+async function measure(phase: SkipPhase, db: BrainEngine, b: Readonly<WorkerExecutionBinding>,
+  data: Record<string, unknown>, owner: BrainEngine | undefined): Promise<SkipMeasurement> {
   const gate = GATES[phase];
-  if (gate === 'pack') return pack ?? measurePack();
+  if (gate === 'pack') return measurePack(owner);
   if (gate === 'flag') {
     const { key } = PHASE_ENABLE_GATES[phase as EnableGatedPhase];
-    return { gate, key, value: await configValue(db, key) };
+    return { gate, key, value: (await db.getConfig(key)) ?? null }; // the call the legacy wrapper makes
   }
   const [source] = await db.executeRaw<{ incarnation: string; archived: boolean; local_path: string | null }>(
     'SELECT incarnation,archived,local_path FROM sources WHERE id=$1', [b.sourceId]);
   if (!source || source.archived || source.incarnation !== b.sourceIncarnation) {
     throw new OperationError('permission_denied', 'The original cycle source is no longer available.');
   }
-  return { gate, sourceBound: data.source_id !== undefined, sourceLocalPath: source.local_path ?? null,
-    inputRepoPath: typeof data.repoPath === 'string' ? data.repoPath : null, configRepoPath: await configValue(db, 'sync.repo_path') };
+  return { gate, ...(await legacyCycleCheckoutInputs(data, db)), sourceLocalPath: source.local_path ?? null };
 }
 
 const exactKeys = (value: object, keys: string[]) => Object.keys(value).sort().join() === [...keys].sort().join();
@@ -80,15 +99,18 @@ export function skipRefusal(phase: SkipPhase, m: SkipMeasurement | null | undefi
   if (!m || typeof m !== 'object' || m.gate !== gate) return malformed;
   if (m.gate === 'checkout') {
     if (!exactKeys(m, ['gate', 'sourceBound', 'sourceLocalPath', 'inputRepoPath', 'configRepoPath'])
-      || typeof m.sourceBound !== 'boolean') return malformed;
+      || typeof m.sourceBound !== 'boolean' || (m.inputRepoPath !== null && m.configRepoPath !== null)) return malformed;
     // The legacy handler's checkout for this job, plus the bound source's own (as extract_facts/atoms gate it).
-    const legacy = m.sourceBound ? (m.sourceLocalPath || null) : (m.inputRepoPath ?? m.configRepoPath);
-    return legacy !== null || m.sourceLocalPath ? `${phase}_checkout_present` : null;
+    return legacyCycleBrainDir(m, m.sourceLocalPath) !== null || m.sourceLocalPath ? `${phase}_checkout_present` : null;
   }
   if (m.gate === 'pack') {
-    if (!exactKeys(m, ['gate', 'pack', 'declared'])) return malformed;
-    if (typeof m.pack !== 'string' || !Array.isArray(m.declared)) return `${phase}_pack_unresolved`;
-    return m.declared.includes(phase) ? `${phase}_declared_by_pack` : null;
+    if (!exactKeys(m, ['gate', 'pack'])) return malformed;
+    if (m.pack === null) return `${phase}_pack_unresolved`;
+    const p = m.pack;
+    if (!p || typeof p !== 'object' || !exactKeys(p, ['identity', 'manifestSha8', 'aliasClosureHash', 'declared'])
+      || typeof p.identity !== 'string' || typeof p.manifestSha8 !== 'string' || typeof p.aliasClosureHash !== 'string'
+      || !Array.isArray(p.declared) || !p.declared.every(d => typeof d === 'string')) return malformed;
+    return p.declared.includes(phase) ? `${phase}_declared_by_pack` : null;
   }
   const spec = PHASE_ENABLE_GATES[phase as EnableGatedPhase];
   if (!exactKeys(m, ['gate', 'key', 'value']) || m.key !== spec.key || (m.value !== null && typeof m.value !== 'string')) return malformed;
@@ -102,7 +124,7 @@ export async function plannedSkipRefusal(raw: BrainEngine, b: Readonly<WorkerExe
   if (!planned.length) return null;
   const data = await readOriginalCycleInput(raw, b);
   for (const phase of planned) {
-    const refusal = skipRefusal(phase, await measure(phase, raw, b, data));
+    const refusal = skipRefusal(phase, await measure(phase, raw, b, data, raw));
     if (refusal) return refusal;
   }
   return null;
@@ -112,11 +134,11 @@ export async function runProtectedSkip(phase: SkipPhase, raw: BrainEngine, permi
   guard: PhaseFence): Promise<PhaseRunResult> {
   const b = readWorkerExecutionBinding(raw, permit);
   const data = await readOriginalCycleInput(raw, b);
-  const pack = GATES[phase] === 'pack' ? await measurePack() : undefined;
   const live = await prepareWorkerExecutionPhase(raw, permit);
   return raw.transaction(async (tx): Promise<PhaseRunResult> => {
     await guard.fence(tx, live); // live permit + this claim's cycle lock + claimed job row, FOR SHARE
-    const measured = await measure(phase, tx, b, data, pack);
+    // Measured HERE, at the permit-checked point; the record is exactly what was measured.
+    const measured = await measure(phase, tx, b, data, raw);
     const refusal = skipRefusal(phase, measured);
     if (refusal) return { state: 'parked', reason: refusal };
     const outcome: SkipOutcome = { ...phaseHeader(phase, b), disposition: DISPOSITION[GATES[phase]], measured };
@@ -129,12 +151,15 @@ export async function runProtectedSkip(phase: SkipPhase, raw: BrainEngine, permi
  * Read-only completion proof: this generation's recorded measurement proves the
  * skip, and a fresh measurement in the completion transaction still does (a
  * checkout, pack declaration or enable key that appeared since is real work).
+ * A pack proof must equal the owner's current pack measurement exactly.
  */
-export async function verifyProtectedSkip(phase: SkipPhase, tx: BrainEngine, b: Readonly<WorkerExecutionBinding>): Promise<boolean> {
+export async function verifyProtectedSkip(phase: SkipPhase, tx: BrainEngine, b: Readonly<WorkerExecutionBinding>,
+  owner?: BrainEngine): Promise<boolean> {
   const outcome = await readPhaseArtifact<SkipOutcome>(tx, b.jobId, outcomeFile(phase, b.generation));
   if (!outcome) return false;
   assertHeader(outcome, phaseHeader(phase, b));
   if (outcome.disposition !== DISPOSITION[GATES[phase]] || skipRefusal(phase, outcome.measured) !== null) return false;
-  const now = await measure(phase, tx, b, await readOriginalCycleInput(tx, b));
+  const now = await measure(phase, tx, b, await readOriginalCycleInput(tx, b), owner);
+  if (now.gate === 'pack' && stableJson(now) !== stableJson(outcome.measured)) return false;
   return skipRefusal(phase, now) === null;
 }

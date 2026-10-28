@@ -15,7 +15,7 @@
  */
 import type { BrainEngine } from '../../../core/engine.ts';
 import { loadConfig, type GBrainConfig } from '../../../core/config.ts';
-import { AUTOPILOT_PAUSE_PARK_REASON, countParkedAutopilotJobs, formatAutopilotPause,
+import { AUTOPILOT_PAUSE_CLAIM_PHASES, AUTOPILOT_PAUSE_PARK_REASON, countParkedAutopilotJobs, formatAutopilotPause,
   resolveAutopilotPause } from '../../../core/autopilot-service/autopilot-pause.ts';
 import type { Check } from '../../doctor.ts';
 
@@ -63,8 +63,13 @@ export async function computeAutopilotPauseCheck(
   const count = parked
     ? ` Parked autopilot jobs: ${parked.total}${parked.total ? ` (${Object.entries(parked.byName).map(([n, c]) => `${n}=${c}`).join(', ')})` : ''}, reason=${AUTOPILOT_PAUSE_PARK_REASON}; waiting rows are untouched and resume on unpause + restart.`
     : engine ? ` Parked job count unavailable (${parkedError ?? 'unknown error'}).` : ' Parked job count unavailable (no database connection).';
+  // The minimum allow list for a cycle job to be claimed (and so run any adapter, skip adapters included).
+  const cycleMissing = (AUTOPILOT_PAUSE_CLAIM_PHASES.get('autopilot-cycle') ?? []).filter(p => !state.allowPhases.includes(p));
+  const cycleNeeds = cycleMissing.length
+    ? ` autopilot-cycle jobs run only when allow_phases covers every cycle phase; missing ${cycleMissing.length}: ${cycleMissing.join(',')}.` : '';
   const details: Record<string, unknown> = {
     state: state.state,
+    cycle_allow_phases_missing: cycleMissing,
     allow_phases: state.allowPhases,
     park_reason: AUTOPILOT_PAUSE_PARK_REASON,
     parked_total: parked?.total ?? null,
@@ -77,7 +82,7 @@ export async function computeAutopilotPauseCheck(
     name: 'autopilot_pause',
     // A paused engine is never "healthy": warn while paused, fail when the control is invalid.
     status: state.state === 'invalid' ? 'fail' : 'warn',
-    message: `${formatAutopilotPause(state, parked?.total)}.${count}${ignored}${readiness.summary}`,
+    message: `${formatAutopilotPause(state, parked?.total)}.${count}${ignored}${cycleNeeds}${readiness.summary}`,
     details,
   };
 }

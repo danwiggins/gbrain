@@ -52,6 +52,8 @@ import { costForUsage } from '../src/core/budget/budget-tracker.ts';
 import { FACTS_PAGE_LIMIT } from '../src/core/autopilot-service/worker-phase-facts.ts';
 import { assertSafeE2eDatabaseUrl } from './helpers/db-guard.ts';
 import { ATOMS_ONLY_PACK, installSyntheticPacks } from './helpers/synthetic-schema-pack.ts';
+import { bindProtectedPackSource } from '../src/core/autopilot-service/worker-phase-skips.ts';
+import { measureCyclePack } from '../src/core/cycle/phase-gates.ts';
 import { __setChatTransportForTests, __setEmbedTransportForTests, type ChatOpts, type ChatResult } from '../src/core/ai/gateway.ts';
 
 const BACKEND = process.env.GBRAIN_TEST_PHASE_BACKEND === 'postgres' ? 'postgres' : 'pglite';
@@ -116,6 +118,7 @@ beforeAll(async () => {
   bindWorkerExtractionPump(engine, createWorkerExtractionPump(engine, {} as never, {} as never));
   bindWorkerPhasePump(engine, createWorkerPhasePump(engine, { config, credential: {
     async prepare() {}, current: clientId => { const b = bearers.get(clientId); if (!b) throw new Error('unknown client'); return b; } } }));
+  bindProtectedPackSource(engine, measureCyclePack); // fresh per call: this suite switches packs by env
   bindWorkerTaskCompletion(engine, createWorkerCompletionVerifier(engine, brainId));
 }, 120_000);
 afterAll(async () => {

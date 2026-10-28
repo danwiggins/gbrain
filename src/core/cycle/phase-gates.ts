@@ -4,9 +4,9 @@
  * The legacy phase wrappers (enrich_thin, skillopt, drift) and the protected
  * worker's genuine-skip proofs (autopilot-service/worker-phase-skips.ts) read
  * the same enable predicates, so a recorded "the phase would have skipped" can
- * never drift from what the phase itself decides. readActivePackPhases mirrors
- * cycle.ts packDeclaresPhase (source-pinned there by test/cycle-pack-gating);
- * test/autopilot-worker-phase-skips.serial.test.ts pins their agreement.
+ * never drift from what the phase itself decides. packDeclaresPhase (cycle.ts)
+ * and the protected pack proof share resolveCyclePack; the autopilot-cycle
+ * handler and the protected checkout proof share legacyCycleCheckoutInputs.
  */
 
 const OFF_SPELLINGS = ['false', '0', 'no', 'off', ''];
@@ -21,15 +21,36 @@ export const PHASE_ENABLE_GATES = Object.freeze({
 });
 export type EnableGatedPhase = keyof typeof PHASE_ENABLE_GATES;
 
+/** The active pack's identity, manifest digests and declared cycle phases (a versioned measurement). */
+export interface PackMeasurement { identity: string; manifestSha8: string; aliasClosureHash: string; declared: string[]; }
+
 /**
- * The active schema pack's identity and declared cycle phases, resolved exactly
- * as packDeclaresPhase resolves it (file-plane config, local trust). Throws
- * when the pack cannot be resolved; the legacy gate maps that to "not
- * declared", a protected proof must not.
+ * The cycle pack gate's resolver: file-plane config + env, local trust. The
+ * DB-plane `schema_pack` key is NOT a tier here (packDeclaresPhase never passed
+ * it). Throws when the pack cannot be resolved; packDeclaresPhase maps that to
+ * "not declared", a protected proof must not.
  */
-export async function readActivePackPhases(): Promise<{ identity: string; phases: string[] }> {
+export async function resolveCyclePack() {
   const { loadActivePack } = await import('../schema-pack/load-active.ts');
   const { loadConfig } = await import('../config.ts');
-  const resolved = await loadActivePack({ cfg: loadConfig(), remote: false });
-  return { identity: resolved.identity, phases: [...(resolved.manifest.phases ?? [])].map(String) };
+  return loadActivePack({ cfg: loadConfig(), remote: false });
+}
+export async function measureCyclePack(): Promise<PackMeasurement> {
+  const resolved = await resolveCyclePack();
+  return { identity: resolved.identity, manifestSha8: resolved.manifest_sha8, aliasClosureHash: resolved.alias_closure_hash,
+    declared: [...(resolved.manifest.phases ?? [])].map(String).sort() };
+}
+
+/** What the legacy autopilot-cycle handler reads to choose its checkout (jobs.ts). */
+export interface CycleCheckoutInputs { sourceBound: boolean; inputRepoPath: string | null; configRepoPath: string | null; }
+/** `sync.repo_path` is consulted only when the input carries no string repoPath, exactly as the handler does. */
+export async function legacyCycleCheckoutInputs(data: Record<string, unknown>,
+  config: { getConfig(key: string): Promise<string | null> }): Promise<CycleCheckoutInputs> {
+  const inputRepoPath = typeof data.repoPath === 'string' ? data.repoPath : null;
+  return { sourceBound: data.source_id !== undefined && data.source_id !== null, inputRepoPath,
+    configRepoPath: inputRepoPath === null ? (await config.getConfig('sync.repo_path')) ?? null : null };
+}
+/** The handler's effective checkout: a bound source's own non-empty local_path, else the global repo path. */
+export function legacyCycleBrainDir(inputs: CycleCheckoutInputs, sourceLocalPath: string | null): string | null {
+  return inputs.sourceBound ? (sourceLocalPath || null) : (inputs.inputRepoPath ?? inputs.configRepoPath);
 }

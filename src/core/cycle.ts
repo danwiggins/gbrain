@@ -1242,10 +1242,9 @@ export async function packDeclaresPhase(
   phase: CyclePhase,
 ): Promise<boolean> {
   try {
-    const { loadActivePack } = await import('./schema-pack/load-active.ts');
-    const { loadConfig } = await import('./config.ts');
-    const cfg = loadConfig();
-    const resolved = await loadActivePack({ cfg, remote: false });
+    // Shared with the protected skip proof (autopilot-service/worker-phase-skips.ts).
+    const { resolveCyclePack } = await import('./cycle/phase-gates.ts');
+    const resolved = await resolveCyclePack();
     const phases = resolved.manifest.phases ?? [];
     return phases.includes(phase);
   } catch {

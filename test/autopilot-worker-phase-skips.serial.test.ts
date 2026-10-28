@@ -30,10 +30,15 @@ import { bindWorkerTaskCompletion } from '../src/core/autopilot-service/worker-c
 import { createWorkerCompletionVerifier, createWorkerExtractionPump, protectedPhaseVerifierCoverage } from '../src/core/autopilot-service/worker-runtime-binding.ts';
 import { createWorkerPhasePump, verifyProtectedPhase } from '../src/core/autopilot-service/worker-phase-pump.ts';
 import { PHASE_ARTIFACT_PREFIX, PROTECTED_PHASES, outcomeFile, readPhaseArtifact, type ProtectedPhase } from '../src/core/autopilot-service/worker-phase-contract.ts';
-import { SKIP_PHASES, skipRefusal, type SkipMeasurement, type SkipOutcome, type SkipPhase } from '../src/core/autopilot-service/worker-phase-skips.ts';
+import { bindProtectedPackSource, ownerPackSource, SKIP_PHASES, skipRefusal, type SkipMeasurement, type SkipOutcome,
+  type SkipPhase } from '../src/core/autopilot-service/worker-phase-skips.ts';
 import { digest, sha256, stableJson } from '../src/core/persistence/digest.ts';
-import { ALL_PHASES, MAINTENANCE_PHASES, packDeclaresPhase, SOURCE_FRESHNESS_PHASES } from '../src/core/cycle.ts';
-import { PHASE_ENABLE_GATES, readActivePackPhases } from '../src/core/cycle/phase-gates.ts';
+import { ALL_PHASES, MAINTENANCE_PHASES, packDeclaresPhase, PHASE_SCOPE, SOURCE_FRESHNESS_PHASES } from '../src/core/cycle.ts';
+import { legacyCycleBrainDir, legacyCycleCheckoutInputs, measureCyclePack, PHASE_ENABLE_GATES,
+  type PackMeasurement } from '../src/core/cycle/phase-gates.ts';
+import { runPhaseDrift } from '../src/core/cycle/drift.ts';
+import { runPhaseEnrichThin } from '../src/core/cycle/enrich-thin.ts';
+import { runPhaseSkillopt } from '../src/core/skillopt/cycle-phase.ts';
 import { resolveAutopilotPause, type AutopilotPauseState } from '../src/core/autopilot-service/autopilot-pause.ts';
 import { computeAutopilotPauseCheck } from '../src/commands/doctor/checks/autopilot-pause.ts';
 import { MinionWorker } from '../src/core/minions/worker.ts';
@@ -58,7 +63,10 @@ const bearers = new Map<string, string>();
 const config = { engine: BACKEND } as unknown as GBrainConfig;
 let chatCalls = 0; let embedCalls = 0;
 let checkoutDir: string; let checkoutSource: string; let restorePacks: () => void;
-const priorEnv = { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY, GBRAIN_SCHEMA_PACK: process.env.GBRAIN_SCHEMA_PACK };
+/** Test seam over the owner pack source: null = resolve fresh per call (packs switch by env here). */
+let packHook: (() => Promise<PackMeasurement>) | null = null;
+const priorEnv = { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY, GBRAIN_SCHEMA_PACK: process.env.GBRAIN_SCHEMA_PACK,
+  GBRAIN_SKILLS_DIR: process.env.GBRAIN_SKILLS_DIR };
 const pool = Array.from({ length: 6 }, () => `skip-${randomUUID().replaceAll('-', '').slice(0, 16)}`);
 
 /** Sources are topology: change them with the writer guard off, as the fixtures create them. */
@@ -90,6 +98,7 @@ beforeAll(async () => {
   bindWorkerExtractionPump(engine, createWorkerExtractionPump(engine, {} as never, {} as never));
   bindWorkerPhasePump(engine, createWorkerPhasePump(engine, { config, credential: {
     async prepare() {}, current: clientId => { const b = bearers.get(clientId); if (!b) throw new Error('unknown client'); return b; } } }));
+  bindProtectedPackSource(engine, () => packHook ? packHook() : measureCyclePack());
   bindWorkerTaskCompletion(engine, createWorkerCompletionVerifier(engine, brainId));
 }, 120_000);
 afterAll(async () => {
@@ -106,7 +115,7 @@ afterAll(async () => {
 beforeEach(async () => {
   await engine.executeRaw('DELETE FROM minion_jobs');
   await engine.executeRaw('DELETE FROM config WHERE key=ANY($1::text[])', [[...Object.values(FLAGS), 'sync.repo_path']]);
-  chatCalls = 0; embedCalls = 0; process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK;
+  chatCalls = 0; embedCalls = 0; process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; packHook = null;
 });
 
 let poolNext = 0;
@@ -160,7 +169,8 @@ async function bindingOf(jobId: number): Promise<WorkerExecutionBinding> {
   return { jobId: Number(row.id), requestId: a.requestId, task: row.name, queue: row.queue, clientId: a.clientId, sourceId: a.sourceId,
     sourceIncarnation: a.sourceIncarnation, inputDigest: a.inputDigest, policyDigest: digest(a.policy), generation: String(row.claim_generation), deadlineAtMs: null };
 }
-const verify = (phase: ProtectedPhase, b: WorkerExecutionBinding) => engine.transaction(tx => verifyProtectedPhase(phase, tx, b));
+const verify = (phase: ProtectedPhase, b: WorkerExecutionBinding, owner: BrainEngine | null = engine) =>
+  engine.transaction(tx => verifyProtectedPhase(phase, tx, b, owner ?? undefined));
 const artifacts = async (jobId: number) => (await engine.executeRaw<{ filename: string }>(
   'SELECT filename FROM minion_attachments WHERE job_id=$1 ORDER BY filename', [jobId])).map(r => r.filename);
 const outcomeOf = (jobId: number, phase: SkipPhase, generation: string) => readPhaseArtifact<SkipOutcome>(engine, jobId, outcomeFile(phase, generation));
@@ -188,19 +198,57 @@ test('registry: skip adapters are ten census phases in original cycle order; leg
     expect(PHASE_ENABLE_GATES[p].enabled('true')).toBe(true);
     for (const off of [null, 'TRUE', 'yes', '1']) expect(PHASE_ENABLE_GATES[p].enabled(off)).toBe(false);
   }
-  // Pack resolution: the legacy gate maps an unresolvable pack to "not declared"; the strict read throws.
+  // Pack resolution: one resolver. The legacy gate maps an unresolvable pack to "not declared"; the strict read throws.
   process.env.GBRAIN_SCHEMA_PACK = 'synthetic-missing-pack';
-  await expect(readActivePackPhases()).rejects.toThrow();
+  await expect(measureCyclePack()).rejects.toThrow();
   expect(await packDeclaresPhase(engine, 'synthesize_concepts')).toBe(false);
-  process.env.GBRAIN_SCHEMA_PACK = CONCEPTS_PACK;
-  expect(await packDeclaresPhase(engine, 'synthesize_concepts')).toBe(true);
+  for (const [pack, declares] of [[CONCEPTS_PACK, true], [ATOMS_ONLY_PACK, false]] as const) {
+    process.env.GBRAIN_SCHEMA_PACK = pack;
+    expect(await packDeclaresPhase(engine, 'synthesize_concepts')).toBe(declares);
+    const m = await measureCyclePack();
+    expect(m.declared.includes('synthesize_concepts')).toBe(declares);
+    expect(m.identity).toStartWith(`${pack}@`); expect(m.manifestSha8).toMatch(/^[0-9a-f]{8}$/);
+  }
+  // DB-plane `schema_pack` is not a tier of the cycle gate: both ignore it, so they agree.
+  delete process.env.GBRAIN_SCHEMA_PACK;
+  const fileOnly = await measureCyclePack();
+  await engine.setConfig('schema_pack', CONCEPTS_PACK);
+  try {
+    expect(await packDeclaresPhase(engine, 'synthesize_concepts')).toBe(false);
+    expect(await measureCyclePack()).toEqual(fileOnly);
+    expect(fileOnly.declared).not.toContain('synthesize_concepts');
+  } finally { await engine.executeRaw("DELETE FROM config WHERE key='schema_pack'"); }
+  // The owner source resolves once and is then frozen (no manifest re-read per adapter/verify).
   process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK;
-  expect(await readActivePackPhases()).toMatchObject({ phases: ['extract_atoms'] });
-  expect(await packDeclaresPhase(engine, 'synthesize_concepts')).toBe(false);
+  const owner = ownerPackSource(); const first = await owner();
+  process.env.GBRAIN_SCHEMA_PACK = CONCEPTS_PACK;
+  expect(await owner()).toBe(first);
+  expect(first.declared).toEqual(['extract_atoms']);
+});
+
+test('the checkout inputs are the legacy handler\'s own: null/empty source_id and repoPath, sync.repo_path only when consulted', async () => {
+  const reads: string[] = [];
+  const config = { async getConfig(key: string) { reads.push(key); return key === 'sync.repo_path' ? '/configured' : null; } };
+  expect(await legacyCycleCheckoutInputs({}, config)).toEqual({ sourceBound: false, inputRepoPath: null, configRepoPath: '/configured' });
+  expect(await legacyCycleCheckoutInputs({ source_id: null, repoPath: null }, config))
+    .toEqual({ sourceBound: false, inputRepoPath: null, configRepoPath: '/configured' }); // null source_id is unbound in the handler
+  expect(await legacyCycleCheckoutInputs({ source_id: '', repoPath: '' }, config))
+    .toEqual({ sourceBound: true, inputRepoPath: '', configRepoPath: null }); // '' is "set" (the handler then dead-letters it)
+  expect(await legacyCycleCheckoutInputs({ repo_path: '/x', brainDir: '/y' }, config))
+    .toEqual({ sourceBound: false, inputRepoPath: null, configRepoPath: '/configured' }); // other spellings are not read
+  expect(reads).toEqual(['sync.repo_path', 'sync.repo_path', 'sync.repo_path']);
+  expect(legacyCycleBrainDir({ sourceBound: false, inputRepoPath: '', configRepoPath: null }, null)).toBe('');
+  expect(legacyCycleBrainDir({ sourceBound: true, inputRepoPath: '/in', configRepoPath: null }, '')).toBeNull();
+  expect(legacyCycleBrainDir({ sourceBound: true, inputRepoPath: null, configRepoPath: '/c' }, '/src')).toBe('/src');
+  // jobs.ts routes the autopilot-cycle handler through the same two helpers.
+  const jobsSrc = await Bun.file(join(import.meta.dir, '../src/commands/jobs.ts')).text();
+  expect(jobsSrc).toContain('const checkoutInputs = await legacyCycleCheckoutInputs(job.data, engine);');
+  expect(jobsSrc).toContain('const effectiveBrainDir: string | null = legacyCycleBrainDir(checkoutInputs, sourceLocalPath);');
 });
 
 test('refusal predicate: every gate refuses a flipped or malformed measurement (no skip without its condition)', () => {
   const checkout = { gate: 'checkout', sourceBound: true, sourceLocalPath: null, inputRepoPath: null, configRepoPath: '/ignored/for/bound' } as SkipMeasurement;
+  expect(skipRefusal('lint', { ...checkout, inputRepoPath: '/in' } as SkipMeasurement)).toBe('lint_measurement_invalid'); // config is not read when input has one
   expect(skipRefusal('lint', checkout)).toBeNull(); // source-bound input: legacy ignores sync.repo_path
   expect(skipRefusal('lint', { ...checkout, sourceLocalPath: '/x' } as SkipMeasurement)).toBe('lint_checkout_present');
   const unbound = { gate: 'checkout', sourceBound: false, sourceLocalPath: null, inputRepoPath: null, configRepoPath: null } as SkipMeasurement;
@@ -211,10 +259,12 @@ test('refusal predicate: every gate refuses a flipped or malformed measurement (
   expect(skipRefusal('sync', { ...unbound, extra: 1 } as unknown as SkipMeasurement)).toBe('sync_measurement_invalid');
   expect(skipRefusal('sync', { gate: 'flag', key: FLAGS.drift, value: null })).toBe('sync_measurement_invalid');
   expect(skipRefusal('patterns', null)).toBe('patterns_measurement_invalid');
-  const pack = { gate: 'pack', pack: 'p@1+x', declared: ['extract_atoms'] } as SkipMeasurement;
-  expect(skipRefusal('synthesize_concepts', pack)).toBeNull();
-  expect(skipRefusal('synthesize_concepts', { ...pack, declared: ['synthesize_concepts'] } as SkipMeasurement)).toBe('synthesize_concepts_declared_by_pack');
-  expect(skipRefusal('synthesize_concepts', { gate: 'pack', pack: null, declared: null })).toBe('synthesize_concepts_pack_unresolved');
+  const m = { identity: 'p@1+x', manifestSha8: '0badc0de', aliasClosureHash: 'h', declared: ['extract_atoms'] };
+  expect(skipRefusal('synthesize_concepts', { gate: 'pack', pack: m })).toBeNull();
+  expect(skipRefusal('synthesize_concepts', { gate: 'pack', pack: { ...m, declared: ['synthesize_concepts'] } })).toBe('synthesize_concepts_declared_by_pack');
+  expect(skipRefusal('synthesize_concepts', { gate: 'pack', pack: null })).toBe('synthesize_concepts_pack_unresolved');
+  expect(skipRefusal('synthesize_concepts', { gate: 'pack', pack: { ...m, extra: 1 } } as unknown as SkipMeasurement)).toBe('synthesize_concepts_measurement_invalid');
+  expect(skipRefusal('synthesize_concepts', { gate: 'pack', pack: { ...m, declared: [1] } } as unknown as SkipMeasurement)).toBe('synthesize_concepts_measurement_invalid');
   for (const [phase, key] of Object.entries(FLAGS) as [SkipPhase, string][]) {
     expect(skipRefusal(phase, { gate: 'flag', key, value: null })).toBeNull();
     expect(skipRefusal(phase, { gate: 'flag', key, value: 'true' })).toBe(`${phase}_enabled`);
@@ -267,12 +317,14 @@ test('default source, whole plan: all ten skips recorded and proven; replay neve
       { gate: 'checkout', sourceBound: false, sourceLocalPath: null, inputRepoPath: null, configRepoPath: null });
   }
   const pack = (await outcomeOf(job.id, 'synthesize_concepts', b.generation))!.measured;
-  expect(pack).toMatchObject({ gate: 'pack', declared: ['extract_atoms'] });
-  expect((pack as { pack: string }).pack).toStartWith(`${ATOMS_ONLY_PACK}@`);
+  expect(pack).toEqual({ gate: 'pack', pack: await measureCyclePack() });
+  expect((pack as { pack: PackMeasurement }).pack).toMatchObject({ declared: ['extract_atoms'] });
+  expect((pack as { pack: PackMeasurement }).pack.identity).toStartWith(`${ATOMS_ONLY_PACK}@`);
   for (const [phase, key] of Object.entries(FLAGS) as [SkipPhase, string][]) {
     expect((await outcomeOf(job.id, phase, b.generation))?.measured).toEqual({ gate: 'flag', key, value: null });
   }
   for (const phase of SKIP_PHASES) expect(await verify(phase, b)).toBe(true);
+  expect(await verify('synthesize_concepts', b, null)).toBe(false); // no owner pack measurement: unproven
   // Same generation: replayed from the record, nothing re-written.
   const files = await artifacts(job.id);
   const again = await control.runPhases(job.id, token);
@@ -319,7 +371,7 @@ test('mutation: flipping each measured condition (live or recorded) makes its ve
   const recorded: Record<SkipPhase, (m: any) => any> = {
     lint: m => ({ ...m, configRepoPath: '/repo' }), backlinks: m => ({ ...m, inputRepoPath: '/repo' }), sync: m => ({ ...m, sourceLocalPath: '/repo' }),
     synthesize: m => ({ ...m, sourceBound: 'yes' }), extract: m => ({ ...m, extra: true }), patterns: m => ({ ...m, gate: 'flag' }),
-    synthesize_concepts: m => ({ ...m, declared: [...m.declared, 'synthesize_concepts'] }),
+    synthesize_concepts: m => ({ ...m, pack: { ...m.pack, declared: [...m.pack.declared, 'synthesize_concepts'] } }),
     drift: m => ({ ...m, value: 'true' }), enrich_thin: m => ({ ...m, value: 'on' }), skillopt: m => ({ ...m, key: 'cycle.other.enabled' }),
   };
   for (const phase of SKIP_PHASES) {
@@ -330,6 +382,11 @@ test('mutation: flipping each measured condition (live or recorded) makes its ve
   }
   const restore = await rewriteOutcome(job.id, 'lint', b.generation, o => ({ ...o, disposition: 'disabled' }));
   expect(await verify('lint', b)).toBe(false); await restore();
+  // A pack record must equal the owner's CURRENT measurement exactly (another manifest version is not this proof).
+  const digestFlip = await rewriteOutcome(job.id, 'synthesize_concepts', b.generation, o => ({ ...o,
+    measured: { gate: 'pack', pack: { ...(o.measured as { pack: PackMeasurement }).pack, manifestSha8: 'ffffffff' } } }));
+  expect(await verify('synthesize_concepts', b)).toBe(false); await digestFlip();
+  expect(await verify('synthesize_concepts', b)).toBe(true);
   // A header bound to another job/claim is an integrity failure, not a quiet false.
   const forged = await rewriteOutcome(job.id, 'lint', b.generation, o => ({ ...o, inputDigest: '0'.repeat(64) }));
   await expect(verify('lint', b)).rejects.toMatchObject({ code: 'phase_integrity' }); await forged();
@@ -398,4 +455,76 @@ test('doctor: phase readiness lists verified vs unverified phases per protected 
   expect(paused.status).toBe('warn');
   expect(paused.message).toContain(`Protected phase verifiers: autopilot-cycle ${PROTECTED_PHASES.length}/${ALL_PHASES.length}, `
     + `autopilot-global-maintenance 0/${MAINTENANCE_PHASES.length}; protected completion never stamps freshness`);
+});
+
+test('interleaving: a pack switch between the preflight and the permit-checked measurement parks; a later switch voids the proof', async () => {
+  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; const A = await measureCyclePack();
+  process.env.GBRAIN_SCHEMA_PACK = CONCEPTS_PACK; const B = await measureCyclePack();
+  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK;
+  expect(A.declared).toEqual(['extract_atoms']); expect(B.declared).toContain('synthesize_concepts');
+  const f = await fixture('default');
+  // Preflight sees A (skip holds); the adapter's in-transaction measurement sees B.
+  let calls = 0; packHook = async () => (calls++ === 0 ? A : B);
+  const { job, token, control } = await f.claim({});
+  expect(await control.runPhases(job.id, token)).toMatchObject({ state: 'parked', reason: 'synthesize_concepts_declared_by_pack' });
+  expect(calls).toBe(2);
+  const b = await bindingOf(job.id);
+  expect(await outcomeOf(job.id, 'synthesize_concepts', b.generation)).toBeNull(); // A's skip was never recorded
+  // Recorded under A, then the owner's measurement changes (B, or A at another manifest version): not proven.
+  packHook = async () => A;
+  const second = await f.claim({});
+  expect((await second.control.runPhases(second.job.id, second.token)).state).toBe('completed');
+  const b2 = await bindingOf(second.job.id);
+  expect((await outcomeOf(second.job.id, 'synthesize_concepts', b2.generation))?.measured).toEqual({ gate: 'pack', pack: A });
+  packHook = async () => B;
+  expect(await verify('synthesize_concepts', b2)).toBe(false);
+  packHook = async () => ({ ...A, manifestSha8: 'ffffffff' });
+  expect(await verify('synthesize_concepts', b2)).toBe(false);
+  packHook = async () => A;
+  expect(await verify('synthesize_concepts', b2)).toBe(true);
+}, 120_000);
+
+test('config equivalence: the proof and the legacy wrapper decide the same for every value, read through engine.getConfig', async () => {
+  // engine.getConfig is a plain `SELECT value FROM config WHERE key=$1` on both engines (no env, file-plane,
+  // source or default layer), so the DB config table is the only layer to drive.
+  const skillsDir = mkdtempSync(join(tmpdir(), 'gbrain-d2-noskills-'));
+  process.env.GBRAIN_SKILLS_DIR = skillsDir; // skillopt enabled then stops at no_skills_dir (no skill work)
+  const aborted = AbortSignal.abort();
+  const legacyDisabled: Record<'drift' | 'enrich_thin' | 'skillopt', () => Promise<boolean>> = {
+    drift: async () => (await runPhaseDrift(engine, { dryRun: true })).detail === 'dream.drift.enabled is false',
+    enrich_thin: async () => (await runPhaseEnrichThin(engine, { dryRun: true, signal: aborted })
+      .catch(() => ({ details: { reason: 'ran' } })) as { details?: { reason?: string } }).details?.reason === 'disabled',
+    skillopt: async () => (await runPhaseSkillopt({ engine, dryRun: true }) as { details?: { reason?: string } }).details?.reason === 'feature_flag_off',
+  };
+  const f = await fixture('default');
+  try {
+    for (const [phase, key] of Object.entries(FLAGS) as ['drift' | 'enrich_thin' | 'skillopt', string][]) {
+      for (const value of [null, 'false', 'true', 'TRUE', 'yes', '', ' off ', '0']) {
+        await engine.executeRaw('DELETE FROM minion_jobs');
+        if (value === null) await engine.executeRaw('DELETE FROM config WHERE key=$1', [key]); else await engine.setConfig(key, value);
+        const disabled = await legacyDisabled[phase]();
+        const { job, token, control } = await f.claim({});
+        const result = await control.runPhases(job.id, token);
+        const b = await bindingOf(job.id);
+        if (disabled) {
+          expect({ phase, value, state: result.state }).toEqual({ phase, value, state: 'completed' });
+          expect((await outcomeOf(job.id, phase, b.generation))?.measured).toEqual({ gate: 'flag', key, value });
+        } else {
+          expect({ phase, value, result }).toEqual({ phase, value, result: { state: 'parked', phases: expect.any(Array), reason: `${phase}_enabled` } });
+        }
+      }
+      await engine.executeRaw('DELETE FROM config WHERE key=$1', [key]);
+    }
+  } finally {
+    rmSync(skillsDir, { recursive: true, force: true });
+    if (priorEnv.GBRAIN_SKILLS_DIR === undefined) delete process.env.GBRAIN_SKILLS_DIR; else process.env.GBRAIN_SKILLS_DIR = priorEnv.GBRAIN_SKILLS_DIR;
+  }
+}, 240_000);
+
+test('doctor: a paused message names the allow_phases a cycle job needs to run at all', async () => {
+  const paused = await computeAutopilotPauseCheck(engine, { config: { engine: BACKEND, autopilot: { pause: {
+    paused: true, reason: 'engine-cutover', since: SINCE, allow_phases: ['extract_facts'] } } } as unknown as GBrainConfig });
+  const missing = Object.keys(PHASE_SCOPE).filter(p => p !== 'extract_facts');
+  expect(paused.message).toContain(`autopilot-cycle jobs run only when allow_phases covers every cycle phase; missing ${missing.length}: ${missing.join(',')}.`);
+  expect(paused.details?.cycle_allow_phases_missing).toEqual(missing);
 });

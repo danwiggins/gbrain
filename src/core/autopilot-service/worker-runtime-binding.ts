@@ -34,6 +34,7 @@ import { WorkerTaskParkedError } from './worker-task-parked.ts';
 import { bindWorkerTaskCompletion, type WorkerCompletionDecision, type WorkerTaskCompletionVerifier } from './worker-completion.ts';
 import { PROTECTED_PHASES } from './worker-phase-contract.ts';
 import { createWorkerPhasePump, verifyProtectedPhase } from './worker-phase-pump.ts';
+import { bindProtectedPackSource, ownerPackSource } from './worker-phase-skips.ts';
 import { assertWorkerExecutionPhase, bindWorkerEmbeddingMaintenancePump, bindWorkerExtractionPump, bindWorkerPhasePump, prepareWorkerExecutionPhase,
   readWorkerExecutionBinding, type WorkerEmbeddingMaintenanceResult, type WorkerExecutionBinding, type WorkerExecutionPermit,
   type WorkerExtractionResult } from './worker-extraction-permit.ts';
@@ -188,9 +189,9 @@ async function verifyPublishedParent(tx: BrainEngine, parentId: number, planDige
  * even when another phase is still unverified, so an adapter's pending receipt
  * parks the job and a mismatched artifact refuses it.
  */
-export type WorkerPhaseOutcomeVerifier = (tx: BrainEngine, binding: Readonly<WorkerExecutionBinding>) => Promise<boolean>;
-const PHASE_OUTCOME_VERIFIERS: ReadonlyMap<string, WorkerPhaseOutcomeVerifier> = new Map(
-  PROTECTED_PHASES.map(phase => [phase, (tx: BrainEngine, b: Readonly<WorkerExecutionBinding>) => verifyProtectedPhase(phase, tx, b)]));
+export type WorkerPhaseOutcomeVerifier = (tx: BrainEngine, binding: Readonly<WorkerExecutionBinding>, owner: BrainEngine) => Promise<boolean>;
+const PHASE_OUTCOME_VERIFIERS: ReadonlyMap<string, WorkerPhaseOutcomeVerifier> = new Map(PROTECTED_PHASES.map(phase =>
+  [phase, (tx: BrainEngine, b: Readonly<WorkerExecutionBinding>, owner: BrainEngine) => verifyProtectedPhase(phase, tx, b, owner)]));
 async function requiredPhases(task: string): Promise<readonly string[]> {
   const { ALL_PHASES, MAINTENANCE_PHASES } = await import('../cycle.ts');
   return task === 'autopilot-cycle' ? ALL_PHASES : MAINTENANCE_PHASES;
@@ -251,7 +252,7 @@ export function createWorkerCompletionVerifier(raw: BrainEngine, brainId: string
     for (const phase of phases) {
       const verify = PHASE_OUTCOME_VERIFIERS.get(phase);
       if (!verify) { complete = false; continue; }
-      if (!await verify(tx, b)) complete = false;
+      if (!await verify(tx, b, raw)) complete = false;
     }
     if (!complete) return { freshness: 'none' };
     return { freshness: b.task === 'autopilot-cycle' ? 'source-cycle' : 'global-maintenance' };
@@ -272,6 +273,7 @@ export function installProtectedWorkerRuntime(raw: BrainEngine, owner: Protected
   bindWorkerEmbeddingMaintenancePump(raw, createWorkerEmbeddingPump(raw, config));
   bindWorkerPhasePump(raw, createWorkerPhasePump(raw, { config, credential: {
     prepare: clientId => owner.credentials.prepare(clientId), current: clientId => owner.credentials.current(clientId) } }));
+  bindProtectedPackSource(raw, ownerPackSource());
   bindWorkerTaskCompletion(raw, createWorkerCompletionVerifier(raw, owner.files.policy.brainId));
   installed.set(raw, owner);
 }

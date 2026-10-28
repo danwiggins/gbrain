@@ -80,7 +80,7 @@ async function loadCfg(engine: BrainEngine): Promise<ResolvedConfig> {
   const get = (k: string) => engine.getConfig(`${CFG_PREFIX}.${k}`);
   const [enabled, maxCost, maxTotalCost, maxTotalWall, maxPages, typesRaw, orderRaw, workersRaw, model] =
     await Promise.all([
-      engine.getConfig(PHASE_ENABLE_GATES.enrich_thin.key),
+      get('enabled'),
       get('max_cost_usd'),
       get('max_total_cost_usd'),
       get('max_total_walltime_min'),

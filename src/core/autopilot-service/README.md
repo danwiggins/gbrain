@@ -244,12 +244,19 @@ insert-once as the generation's outcome.
 
 | Phases | Disposition | Measured condition |
 |---|---|---|
-| lint, backlinks, sync, synthesize, extract, patterns | `no_brain_dir` | The legacy handler's checkout for this job is null (source-bound input: the source's `local_path`; otherwise the input's `repoPath`, else `sync.repo_path`), and the bound source has no `local_path`. |
-| synthesize_concepts | `not_in_active_pack` | The active pack resolves and does not declare the phase. An unresolvable pack is not proof (the legacy gate maps it to "not declared"). |
-| enrich_thin, skillopt, drift | `disabled` | The DB-plane enable key reads OFF under the phase's own predicate (`cycle/phase-gates.ts`, shared with the legacy wrappers). |
+| lint, backlinks, sync, synthesize, extract, patterns | `no_brain_dir` | The legacy handler's checkout for this job is null, and the bound source has no `local_path`. The handler's inputs come from `legacyCycleCheckoutInputs`, which jobs.ts uses too: a source-bound input means the source's `local_path`; otherwise the input's `repoPath`, else `sync.repo_path`. |
+| synthesize_concepts | `not_in_active_pack` | The owner's pack measurement (identity, manifest digests, declared phases) exists and does not declare the phase. It is resolved by the cycle pack gate's own resolver (`resolveCyclePack`: file-plane config and env; the DB-plane `schema_pack` key is not a tier of that gate). It is bound once per raw engine and frozen for the runtime's life. An unresolvable pack is not proof; the legacy gate maps it to "not declared". |
+| enrich_thin, skillopt, drift | `disabled` | The enable key, read with `getConfig` exactly as the wrapper reads it, is OFF under the phase's own predicate (`cycle/phase-gates.ts`). `getConfig` reads only the DB config table; there is no env, file or source layer. |
 
-- The verifier accepts only a record whose measurement proves the skip, and
-  measures again in the completion transaction. A checkout, pack declaration or
+- Every measurement that is recorded is taken inside the permit-checked
+  transaction. The verifier accepts only a record whose measurement proves the
+  skip, and measures again in the completion transaction. A pack record must
+  equal the owner's current measurement exactly.
+- Pause: a cycle job is claimed only when `allow_phases` covers every cycle
+  phase. That claim rule is unchanged. The skip phases are now planned adapter
+  phases too, so an operator who unpauses one phase at a time must allow lint,
+  backlinks, sync and extract along with extract_facts before a pump runs any
+  adapter. Doctor's paused message lists the cycle phases still missing. A checkout, pack declaration or
   enable key that appears later makes the phase unproven.
 - When a planned skip phase's condition does not hold, the phase is real work
   that is not migrated. The pump parks the job before any adapter runs, with

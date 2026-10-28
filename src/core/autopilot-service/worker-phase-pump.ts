@@ -31,10 +31,10 @@ const denied = (): never => { throw new OperationError('permission_denied', 'A c
 
 type Run = (raw: BrainEngine, permit: WorkerExecutionPermit, deps: AtomsDeps, guard: PhaseFence,
   signal?: AbortSignal, shutdownSignal?: AbortSignal) => Promise<PhaseRunResult>;
-type Verify = (tx: BrainEngine, b: Readonly<WorkerExecutionBinding>) => Promise<boolean>;
+type Verify = (tx: BrainEngine, b: Readonly<WorkerExecutionBinding>, owner?: BrainEngine) => Promise<boolean>;
 const SKIP_ADAPTERS = Object.fromEntries(SKIP_PHASES.map(phase => [phase, {
   run: ((raw, permit, _deps, guard) => runProtectedSkip(phase, raw, permit, guard)) as Run,
-  verify: ((tx, b) => verifyProtectedSkip(phase, tx, b)) as Verify }])) as Record<SkipPhase, { run: Run; verify: Verify }>;
+  verify: ((tx, b, owner) => verifyProtectedSkip(phase, tx, b, owner)) as Verify }])) as Record<SkipPhase, { run: Run; verify: Verify }>;
 const ADAPTERS: Readonly<Record<ProtectedPhase, { run: Run; verify: Verify }>> = Object.freeze({
   ...SKIP_ADAPTERS,
   extract_facts: { run: (raw, permit, _deps, guard, signal, shutdown) => runProtectedExtractFacts(raw, permit, guard, signal, shutdown),
@@ -109,9 +109,10 @@ export function createWorkerPhasePump(raw: BrainEngine, deps: AtomsDeps): Worker
  * the original plan excludes is a genuine exclusion; otherwise the adapter's
  * native proof decides. Integrity and pending-receipt conditions throw.
  */
-export async function verifyProtectedPhase(phase: ProtectedPhase, tx: BrainEngine, b: Readonly<WorkerExecutionBinding>): Promise<boolean> {
+export async function verifyProtectedPhase(phase: ProtectedPhase, tx: BrainEngine, b: Readonly<WorkerExecutionBinding>,
+  owner?: BrainEngine): Promise<boolean> {
   // Adapters run only inside autopilot-cycle jobs: another task's (empty) plan is no exclusion proof.
   if (b.task !== 'autopilot-cycle') return false;
   if (!(await plan(tx, b)).includes(phase)) return true;
-  return ADAPTERS[phase].verify(tx, b);
+  return ADAPTERS[phase].verify(tx, b, owner);
 }

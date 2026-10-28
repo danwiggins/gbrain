@@ -2631,9 +2631,8 @@ export async function registerBuiltinHandlers(
     // postgres brain should skip filesystem phases (no_brain_dir) and run the
     // DB-only phases (resolve_symbol_edges, embed, ...) — not silently lint/sync
     // against whatever directory the worker happens to be running in.
-    const repoPath: string | null = typeof job.data.repoPath === 'string'
-      ? job.data.repoPath
-      : (await engine.getConfig('sync.repo_path')) ?? null;
+    const { legacyCycleBrainDir, legacyCycleCheckoutInputs } = await import('../core/cycle/phase-gates.ts');
+    const checkoutInputs = await legacyCycleCheckoutInputs(job.data, engine); // shared with the protected skip proof
 
     // v0.38 (codex r1 P1-2 + P1-5): per-source dispatch threading.
     //   - source_id: when set, runCycle uses the per-source lock ID and
@@ -2697,7 +2696,7 @@ export async function registerBuiltinHandlers(
     // SOURCE's local_path (or null → skip FS phases for a pure-DB source);
     // NEVER fall through to the global repoPath, which would run sync/lint
     // against the wrong tree. Legacy (no source_id) keeps the global repoPath.
-    const effectiveBrainDir: string | null = sourceId ? sourceLocalPath : repoPath;
+    const effectiveBrainDir: string | null = legacyCycleBrainDir(checkoutInputs, sourceLocalPath);
 
     // Allow callers to select phases via job data (e.g. skip embed for
     // fast cycles). Validates against ALL_PHASES to prevent injection, then
