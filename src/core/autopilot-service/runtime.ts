@@ -7,6 +7,7 @@ import type { FactoryAutopilotBootstrap } from './factory-bootstrap.ts';
 import { createWorkerControlPort } from './worker-control.ts';
 import { installProtectedWorkerRuntime } from './worker-runtime-binding.ts';
 import type { WorkerControlPort } from './worker-control-contract.ts';
+import { resolveAutopilotPause } from './autopilot-pause.ts';
 
 export interface AutopilotRuntime {
   workerControlFor(queueName: string): WorkerControlPort;
@@ -27,6 +28,8 @@ export function bindFactoryAutopilotRuntime(raw: BrainEngine, facade: BrainEngin
     // extraction/embedding pumps and the native completion verifier once. The
     // binders refuse the facade and refuse any later replacement.
     installProtectedWorkerRuntime(raw, owner, facts, config);
+    // Typed pause control: read once here; every port of this runtime shares it.
+    const pause = resolveAutopilotPause(config);
     return Object.freeze({
       workerControlFor(queueName: string): WorkerControlPort {
         const matches = owner.files.policy.workerApprovals.filter(a => a.queues.includes(queueName));
@@ -38,7 +41,7 @@ export function bindFactoryAutopilotRuntime(raw: BrainEngine, facade: BrainEngin
           credential: { prepare: () => owner.credentials.prepare(approval.clientId),
             current: () => owner.credentials.current(approval.clientId) },
           privateDomains: { serviceApprovals: owner.files.policy.serviceApprovals,
-            extractionApprovals: owner.files.policy.extractionApprovals, ownerDomains: owner.domains } });
+            extractionApprovals: owner.files.policy.extractionApprovals, ownerDomains: owner.domains }, pause });
       },
     });
   });

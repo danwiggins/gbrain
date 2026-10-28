@@ -856,7 +856,12 @@ export class MinionSupervisor {
       // gates execution), so registeredNames is a static set — `quiet` just
       // suppresses the informational startup lines during derivation.
       await registerBuiltinHandlers(probe, this.engine, { quiet: true });
-      this.handlerNames = [...probe.registeredNames];
+      // Typed autopilot pause: parked names are intentionally unclaimed, so they
+      // are not claimable work for the wedge watchdog (no restart loop on pause).
+      const [{ loadConfig }, { autopilotPauseParksJob, resolveAutopilotPause }] = await Promise.all([
+        import('../config.ts'), import('../autopilot-service/autopilot-pause.ts')]);
+      const pause = resolveAutopilotPause(loadConfig());
+      this.handlerNames = [...probe.registeredNames].filter(name => !autopilotPauseParksJob(pause, name));
     } catch (e) {
       this.handlerNames = [];
       this.emit('health_warn', {

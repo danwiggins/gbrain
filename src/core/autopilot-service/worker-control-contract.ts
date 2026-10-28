@@ -4,6 +4,7 @@ import type { MinionJob } from '../minions/types.ts';
 import type { runWaitingTtlTick } from '../minions/admission.ts';
 import type { WorkerExtractionResult, WorkerEmbeddingMaintenanceResult } from './worker-extraction-permit.ts';
 import type { DbLockHandle } from '../db-lock.ts';
+import type { AutopilotPauseState } from './autopilot-pause.ts';
 
 /** Protected deployment configuration; never inferred from job data or caller flags. */
 export interface WorkerControlApproval {
@@ -65,6 +66,8 @@ export interface WorkerControlPort extends Pick<MinionQueue,
   releaseForPause(id: number, lockToken: string): Promise<MinionJob | null>;
   deferQuietHours(id: number, lockToken: string, mode: 'skip' | 'defer'): Promise<MinionJob | null>;
   waitingTtlTick(): ReturnType<typeof runWaitingTtlTick>;
+  /** Immutable constructor snapshot of the typed autopilot pause control. */
+  autopilotPause(): AutopilotPauseState;
 }
 
 /** All mutable JobContext callbacks use the same finite authenticated port. */

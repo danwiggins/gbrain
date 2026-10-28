@@ -17,15 +17,22 @@ import { createWorkerQueueScope, lockWorkerQueueCall, prepareWorkerQueueCall, re
   workerQueueBinding, workerQueuePredicate, type WorkerQueueScope } from './worker-control-authority.ts';
 import { validateWorkerPrivateInventory, type WorkerPrivateDomains } from './worker-private-inventory.ts';
 import type { WorkerControlApproval, WorkerControlPort, WorkerCredential, WorkerStartupState } from './worker-control-contract.ts';
+import { AUTOPILOT_RUNNING, autopilotPauseParksJob, type AutopilotPauseState } from './autopilot-pause.ts';
 
 export function createWorkerControlPort(engine: BrainEngine, options: {
   enabled?: boolean;
   approval: WorkerControlApproval;
   credential: WorkerCredential;
   privateDomains: WorkerPrivateDomains;
+  /** Constructor snapshot of the typed pause control; absent = running. */
+  pause?: AutopilotPauseState;
 }): WorkerControlPort {
   if (isDeploymentRuntime(engine)) throw new OperationError('permission_denied', 'Protected native worker construction requires its owner engine.');
   const enabled = options.enabled === true;
+  const pause = options.pause ?? AUTOPILOT_RUNNING;
+  // Paused autopilot names are never claimed and never TTL-swept: the rows stay
+  // `waiting` untouched (no attempt, no status change) until unpause + restart.
+  const parked = (name: string) => autopilotPauseParksJob(pause, name);
   const approval = normalizeServiceControlJson(options.approval);
   const domains = structuredClone(options.privateDomains);
   if (!domains || Object.keys(domains).sort().join(',') !== 'extractionApprovals,ownerDomains,serviceApprovals'
@@ -72,7 +79,7 @@ export function createWorkerControlPort(engine: BrainEngine, options: {
         const ttls = await resolveTtlNames(tx); let affected = 0;
         const where = workerQueuePredicate(scope, 2);
         for (const [name, hours] of ttls) {
-          if (!workerQueueBinding(scope).tasks.includes(name)) continue;
+          if (!workerQueueBinding(scope).tasks.includes(name) || parked(name)) continue;
           const [count] = await tx.executeRaw<{ count: string }>(`SELECT count(*)::text AS count FROM minion_jobs
             WHERE name=$1 AND status='waiting' AND updated_at<now()-($2*interval '1 hour') AND (${where.sql})`, [name, hours, ...where.params]);
           affected += Number(count.count);
@@ -87,7 +94,7 @@ export function createWorkerControlPort(engine: BrainEngine, options: {
       }
       return undefined;
     });
-    return decision ?? { phase: 'swept', ...await current.handleWaitingTTL() };
+    return decision ?? { phase: 'swept', ...await current.handleWaitingTTL({ skip: parked }) };
   };
   return Object.freeze({
     async startup(supplied) {
@@ -124,7 +131,7 @@ export function createWorkerControlPort(engine: BrainEngine, options: {
     claim: (token, duration, name, handlers) => native(() => {
       const current = required();
       if (name !== ready!.queue) throw new OperationError('permission_denied', 'This worker queue differs from its ready binding.');
-      return current.claim(token, duration, name, handlers.filter(handler => ready!.supportedNames.includes(handler)));
+      return current.claim(token, duration, name, handlers.filter(handler => ready!.supportedNames.includes(handler) && !parked(handler)));
     }),
     renewLock: (...args) => native(() => required().renewLock(...args)),
     completeJob: (...args) => native(() => required().completeJob(...args)),
@@ -163,5 +170,6 @@ export function createWorkerControlPort(engine: BrainEngine, options: {
     releaseForPause: (...args) => native(() => required().releaseWorkerForPause(...args)),
     deferQuietHours: (...args) => native(() => required().deferWorkerQuietHours(...args)),
     waitingTtlTick: () => native(waitingTtlTick),
+    autopilotPause: () => pause,
   } satisfies WorkerControlPort);
 }

@@ -1266,14 +1266,14 @@ export class MinionQueue {
    * counts + warns, sweeping starts on tick 2. The gate lives in worker.ts
    * (the channel where the notice prints); this method just sweeps.
    */
-  async handleWaitingTTL(opts?: { maxPerTick?: number }): Promise<{ cancelled: number; by_name: Record<string, number> }> {
+  async handleWaitingTTL(opts?: { maxPerTick?: number; skip?: (name: string) => boolean }): Promise<{ cancelled: number; by_name: Record<string, number> }> {
     if (!this.workerScope) await assertNoUnreviewedJobs(this.engine);
     const maxPerTick = Math.max(1, Math.floor(opts?.maxPerTick ?? 500));
     const ttlNames = await resolveTtlNames(this.engine);
     const by_name: Record<string, number> = {};
     let cancelled = 0;
     for (const [name, hours] of ttlNames) {
-      if (this.workerScope && !workerQueueBinding(this.workerScope).tasks.includes(name)) continue;
+      if (this.workerScope && !workerQueueBinding(this.workerScope).tasks.includes(name) || opts?.skip?.(name)) continue;
       if (cancelled >= maxPerTick) break;
       const budget = maxPerTick - cancelled;
       // Keyed on updated_at (last state transition), NOT created_at: every

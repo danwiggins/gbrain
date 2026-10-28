@@ -85,6 +85,7 @@ import { randomUUID } from 'crypto';
 import { EventEmitter } from 'events';
 import { evaluateQuietHours, type QuietHoursConfig } from './quiet-hours.ts';
 import { readFileSync } from 'fs';
+import { autopilotParkedNames, countParkedAutopilotJobs, formatAutopilotPause } from '../autopilot-service/autopilot-pause.ts';
 
 /**
  * Pure parser for /proc/self/status RSS fields. Returns bytes of
@@ -194,6 +195,8 @@ export class MinionWorker extends EventEmitter {
   private readonly legacyQueue?: MinionQueue;
   private readonly workerControl?: WorkerControlPort;
   private protectedNames?: ReadonlySet<string>;
+  /** Supported names the typed autopilot pause parks: never claimed, never stall-counted. */
+  private parkedNames: ReadonlySet<string> = new Set();
   private handlers = new Map<string, MinionHandler>();
   private running = false;
   /** Log the pause/resume transition once each, not every poll. */
@@ -348,7 +351,8 @@ export class MinionWorker extends EventEmitter {
 
   /** Get registered handler names (used by claim query). */
   get registeredNames(): string[] {
-    return Array.from(this.handlers.keys()).filter(name => !this.workerControl || this.protectedNames?.has(name));
+    return Array.from(this.handlers.keys()).filter(name => !this.workerControl
+      || (this.protectedNames?.has(name) && !this.parkedNames.has(name)));
   }
 
   /**
@@ -398,6 +402,9 @@ export class MinionWorker extends EventEmitter {
         || !state.supportedNames.length || new Set(state.supportedNames).size !== state.supportedNames.length
         || state.supportedNames.some(name => !this.handlers.has(name))) throw new Error('Invalid protected worker readiness proof.');
       this.protectedNames = new Set(state.supportedNames);
+      const pause = this.workerControl.autopilotPause();
+      this.parkedNames = new Set(autopilotParkedNames(pause, state.supportedNames));
+      if (pause.state !== 'running') console.warn(`[health] ${formatAutopilotPause(pause)} parked_names=[${[...this.parkedNames].join(',')}]`);
     } else {
       if (!this.legacyQueue) throw new Error('Worker control is unavailable.');
       await this.legacyQueue.ensureSchema();
@@ -541,6 +548,7 @@ export class MinionWorker extends EventEmitter {
       let lastKnownCompleted = this.jobsCompleted;
       let lastCompletionTime = Date.now();
       let stallWarningSince: number | null = null;
+      let lastParked = -1;
       let healthRunning = false;
       let healthExited = false;
 
@@ -603,6 +611,15 @@ export class MinionWorker extends EventEmitter {
               });
             }
             return; // Skip stall check when DB is flaky
+          }
+
+          // --- 1b. Typed autopilot pause: loud line whenever the parked count changes ---
+          if (this.workerControl && this.workerControl.autopilotPause().state !== 'running') {
+            try {
+              const parked = await countParkedAutopilotJobs(this.engine, this.workerControl.autopilotPause(), { queue: this.opts.queue, names: this.parkedNames });
+              if (parked.total !== lastParked) console.warn(`[health] ${formatAutopilotPause(this.workerControl.autopilotPause(), parked.total)}`);
+              lastParked = parked.total;
+            } catch { /* informational; the DB probe above owns liveness */ }
           }
 
           // --- 2. Stall detection (NON-supervised only) ---
