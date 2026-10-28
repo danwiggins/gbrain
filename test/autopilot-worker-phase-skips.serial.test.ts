@@ -610,6 +610,7 @@ test('extract_atoms never makes a paid call on a stale baseline: the live pack i
   const body = 'Synthetic meeting notes about weekly check-ins and pricing reviews. '.repeat(10);
   await engine.transaction(tx => withCoordinatedWrite(tx, ['default'], () => tx.putPage('meetings/d2-stale-pack',
     { type: 'meeting', title: 'd2', compiled_truth: body, timeline: '', frontmatter: {} }, { sourceId: 'default' })));
+  try {
   // Baseline A (declares extract_atoms); reads: preflight (1), atoms' gate (2), the first pre-call transaction (3).
   process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; const A = await measureCyclePack();
   let calls = 0; packHook = async () => { if (++calls === 3) process.env.GBRAIN_SCHEMA_PACK = NO_LENS_PACK; return A; };
@@ -626,4 +627,9 @@ test('extract_atoms never makes a paid call on a stale baseline: the live pack i
   expect(await early.control.runPhases(early.job.id, early.token)).toMatchObject({ state: 'parked', reason: 'pack_changed_restart_required' });
   expect((await artifacts(early.job.id)).some(n => n.includes('extract_atoms.'))).toBe(false);
   expect(chatCalls).toBe(0);
+  } finally {
+    // A shared PostgreSQL test database outlives this file: leave no extractable page or model key behind.
+    await topology("DELETE FROM pages WHERE source_id='default' AND slug='meetings/d2-stale-pack'", []);
+    await engine.executeRaw("DELETE FROM config WHERE key='models.dream.extract_atoms'");
+  }
 }, 120_000);
