@@ -28,7 +28,9 @@ import { operations, operationsByName } from '../src/core/operations.ts';
 import { buildFlagRegistry } from '../scripts/generate-flag-registry.ts';
 
 const BOGUS = '--definitely-not-a-real-flag-xyz';
-const EXEMPT = new Set(['call', 'config']); // jobs is exempt only for `submit`
+// recovery validates its own closed per-subcommand flags (refusing the bogus flag
+// with exit 2 AND a receipt; test/recovery-driver.serial.test.ts pins that).
+const EXEMPT = new Set(['call', 'config', 'recovery']); // jobs is exempt only for `submit`
 
 describe('#2185 sweep — every command rejects a nonsense flag', () => {
   test('every CLI_ONLY command rejects the bogus flag (validator lane)', () => {
