@@ -332,6 +332,8 @@ export interface ExtractAtomsDiscoveryOpts {
   strict?: boolean;
   /** Also honour the protected worker adapter's page checkpoints (see below). */
   protectedCheckpoints?: boolean;
+  /** Skip `visibility: private` pages (the protected adapter has no private-input permit). */
+  excludePrivate?: boolean;
 }
 
 /**
@@ -395,6 +397,7 @@ export async function discoverExtractablePages(
       AND length(COALESCE(p.compiled_truth, '')) >= $3
       AND COALESCE(p.frontmatter->>'atoms_scan_hash', '') <> substring(p.content_hash from 1 for 16)
       ${opts.protectedCheckpoints ? PROTECTED_PAGE_CHECKPOINT_EXCLUSION_SQL : ''}
+      ${opts.excludePrivate ? "AND COALESCE(p.frontmatter->>'visibility', '') <> 'private'" : ''}
       ${hasFilter ? "AND p.slug = ANY($5::text[])" : ''}
       AND NOT EXISTS (
         SELECT 1

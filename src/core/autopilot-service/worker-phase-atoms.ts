@@ -18,8 +18,11 @@
  *  4. Zero-yield and repeatedly malformed items are checkpointed by content hash
  *     in extract_atoms_transcript_state under a reserved page key (a source-page
  *     frontmatter stamp would be a canonical edit).
- * Pending native receipts park the job without an attempt. Not migrated here
- * (follow-up): atom-provenance graph edges and the extract receipt page.
+ * Pending native receipts park the job without an attempt. `visibility: private`
+ * pages are never sent to the provider: this adapter holds no private-input
+ * permit (unlike protected extraction's privateExtractionSources), and the atom
+ * pages it publishes are not private. Not migrated here (follow-up):
+ * atom-provenance graph edges and the extract receipt page.
  */
 import type { BrainEngine } from '../engine.ts';
 import type { GBrainConfig } from '../config.ts';
@@ -116,7 +119,7 @@ async function packDeclares(engine: BrainEngine): Promise<boolean> {
   return packDeclaresPhase(engine, 'extract_atoms');
 }
 const discover = (db: BrainEngine, sourceId: string, limit: number) =>
-  discoverExtractablePages(db, sourceId, undefined, limit, { strict: true, protectedCheckpoints: true });
+  discoverExtractablePages(db, sourceId, undefined, limit, { strict: true, protectedCheckpoints: true, excludePrivate: true });
 
 /** Durable per-content checkpoint row (zero-yield = tombstoned now; malformed = counted, tombstoned at the bound). */
 async function checkpoint(tx: BrainEngine, sourceId: string, slug: string, contentHash: string, kind: 'zero_yield' | 'malformed'): Promise<number> {
@@ -210,81 +213,85 @@ export async function runProtectedExtractAtoms(raw: BrainEngine, permit: WorkerE
   const stopAt = b.deadlineAtMs === null ? Infinity : b.deadlineAtMs - DEADLINE_MARGIN_MS;
   let auth: AuthInfo | undefined; let pending = false; let providerReady = false; let halted = false;
   let unsettled = 0; // items whose recorded state leaves the content discoverable (retryable)
-  for (const item of plan.items) {
-    signal?.throwIfAborted();
-    if (shutdownSignal?.aborted) return { state: 'parked', reason: 'worker_shutdown' };
-    let record = await readPhaseArtifact<ItemRecord>(raw, b.jobId, itemFile(item.ordinal));
-    if (record) assertHeader(record, { ...jobHeader('extract_atoms', b), ordinal: item.ordinal, slug: item.slug, contentHash: item.contentHash });
-    else {
-      if (halted || counts.budgetExhausted || tracker.totalSpent >= settings.budgetCap || Date.now() >= stopAt) continue;
-      const snapshot = await raw.readPageSnapshot(item.slug, { sourceId: b.sourceId });
-      const base = { ...jobHeader('extract_atoms', b), ordinal: item.ordinal, slug: item.slug, contentHash: item.contentHash, failCount: 0, dropped: 0, pages: [] as PreparedPage[] };
-      let next: ItemRecord;
-      let promptContent = '';
-      let parsed: ReturnType<typeof parseAtomsOutcome> | undefined;
-      if (!snapshot || snapshot.page.content_hash !== item.contentHash) next = { ...base, state: 'superseded' };
+  // Every provider spend of this run settles to the principal, however the run ends.
+  try {
+    for (const item of plan.items) {
+      signal?.throwIfAborted();
+      if (shutdownSignal?.aborted) return { state: 'parked', reason: 'worker_shutdown' };
+      let record = await readPhaseArtifact<ItemRecord>(raw, b.jobId, itemFile(item.ordinal));
+      if (record) assertHeader(record, { ...jobHeader('extract_atoms', b), ordinal: item.ordinal, slug: item.slug, contentHash: item.contentHash });
       else {
-        if (!providerReady) { await refreshGateway(raw); providerReady = true; }
-        // A fresh live-permit proof precedes every NEW paid provider attempt.
-        phase = await prepareWorkerExecutionPhase(raw, permit);
-        promptContent = truncateUtf8(snapshot.page.compiled_truth, settings.maxInputChars);
-        try {
-          const result = await withBudgetTracker(tracker, () => chat({ model: settings.model, system: EXTRACT_PROMPT,
-            messages: [{ role: 'user', content: `Source: ${item.slug}\n\n---\n\n${promptContent}` }], maxTokens: settings.maxOutputTokens,
-            abortSignal: signal }));
-          halt.reset();
-          parsed = parseAtomsOutcome(result.text);
-        } catch (error) {
-          if (error instanceof BudgetExhausted) { counts.budgetExhausted = true; continue; }
-          if ((error as { name?: string })?.name === 'AbortError') throw error;
-          counts.providerFailures++;
-          if (halt.observe(error) !== 'continue') halted = true;
-          continue; // transient/provider failure: retryable, never counted against the content
-        }
-        if (settings.pacingMs > 0) await Bun.sleep(settings.pacingMs);
-        if (!parsed.ok) next = { ...base, state: 'malformed' };
-        else if (!parsed.atoms.length) next = { ...base, state: 'zero_yield' };
+        if (halted || counts.budgetExhausted || tracker.totalSpent >= settings.budgetCap || Date.now() >= stopAt) continue;
+        const snapshot = await raw.readPageSnapshot(item.slug, { sourceId: b.sourceId });
+        const base = { ...jobHeader('extract_atoms', b), ordinal: item.ordinal, slug: item.slug, contentHash: item.contentHash, failCount: 0, dropped: 0, pages: [] as PreparedPage[] };
+        let next: ItemRecord;
+        let promptContent = '';
+        let parsed: ReturnType<typeof parseAtomsOutcome> | undefined;
+        if (!snapshot || snapshot.page.content_hash !== item.contentHash) next = { ...base, state: 'superseded' };
         else {
-          const pages: PreparedPage[] = []; let dropped = 0; let conflict = false;
-          for (const atom of parsed.atoms) {
-            const slug = await resolvePageAtomSlug(raw, atom.title, item.slug, b.sourceId);
-            if (pages.length >= ITEM_ATOM_LIMIT || pages.some(p => p.slug === slug)) { dropped++; continue; }
-            try { await assertAtomImportBinding(raw, slug, b.sourceId, item.slug); } catch { conflict = true; break; }
-            const existing = await raw.readPageSnapshot(slug, { sourceId: b.sourceId });
-            pages.push({ requestId: item.requestIds[pages.length], slug, expectedRevision: existing?.revision ?? null,
-              content: renderAtomMarkdown(atom, { kind: 'page', slug: item.slug }, promptContent, item.contentHash.slice(0, 16), plan.extractedAt) });
+          if (!providerReady) { await refreshGateway(raw); providerReady = true; }
+          // A fresh live-permit proof precedes every NEW paid provider attempt.
+          phase = await prepareWorkerExecutionPhase(raw, permit);
+          promptContent = truncateUtf8(snapshot.page.compiled_truth, settings.maxInputChars);
+          try {
+            const result = await withBudgetTracker(tracker, () => chat({ model: settings.model, system: EXTRACT_PROMPT,
+              messages: [{ role: 'user', content: `Source: ${item.slug}\n\n---\n\n${promptContent}` }], maxTokens: settings.maxOutputTokens,
+              abortSignal: signal }));
+            halt.reset();
+            parsed = parseAtomsOutcome(result.text);
+          } catch (error) {
+            if (error instanceof BudgetExhausted) { counts.budgetExhausted = true; continue; }
+            if ((error as { name?: string })?.name === 'AbortError') throw error;
+            counts.providerFailures++;
+            if (halt.observe(error) !== 'continue') halted = true;
+            continue; // transient/provider failure: retryable, never counted against the content
           }
-          next = conflict ? { ...base, state: 'binding_conflict' } : { ...base, state: 'prepared', dropped, pages };
+          if (settings.pacingMs > 0) await Bun.sleep(settings.pacingMs);
+          if (!parsed.ok) next = { ...base, state: 'malformed' };
+          else if (!parsed.atoms.length) next = { ...base, state: 'zero_yield' };
+          else {
+            const pages: PreparedPage[] = []; let dropped = 0; let conflict = false;
+            for (const atom of parsed.atoms) {
+              const slug = await resolvePageAtomSlug(raw, atom.title, item.slug, b.sourceId);
+              if (pages.length >= ITEM_ATOM_LIMIT || pages.some(p => p.slug === slug)) { dropped++; continue; }
+              try { await assertAtomImportBinding(raw, slug, b.sourceId, item.slug); } catch { conflict = true; break; }
+              const existing = await raw.readPageSnapshot(slug, { sourceId: b.sourceId });
+              pages.push({ requestId: item.requestIds[pages.length], slug, expectedRevision: existing?.revision ?? null,
+                content: renderAtomMarkdown(atom, { kind: 'page', slug: item.slug }, promptContent, item.contentHash.slice(0, 16), plan.extractedAt) });
+            }
+            next = conflict ? { ...base, state: 'binding_conflict' } : { ...base, state: 'prepared', dropped, pages };
+          }
         }
+        const frozenItem = next;
+        record = await raw.transaction(async tx => {
+          await assertWorkerExecutionPhase(tx, phase);
+          let state = frozenItem.state; let failCount = 0;
+          if (state === 'zero_yield') await checkpoint(tx, b.sourceId, item.slug, item.contentHash, 'zero_yield');
+          if (state === 'malformed') {
+            failCount = await checkpoint(tx, b.sourceId, item.slug, item.contentHash, 'malformed');
+            if (failCount >= MAX_DETERMINISTIC_FAILURES) state = 'tombstoned';
+          }
+          const value: ItemRecord = { ...frozenItem, state, failCount };
+          await writePhaseArtifact(tx, b.jobId, itemFile(item.ordinal), value);
+          return value;
+        });
       }
-      const frozenItem = next;
-      record = await raw.transaction(async tx => {
-        await assertWorkerExecutionPhase(tx, phase);
-        let state = frozenItem.state; let failCount = 0;
-        if (state === 'zero_yield') await checkpoint(tx, b.sourceId, item.slug, item.contentHash, 'zero_yield');
-        if (state === 'malformed') {
-          failCount = await checkpoint(tx, b.sourceId, item.slug, item.contentHash, 'malformed');
-          if (failCount >= MAX_DETERMINISTIC_FAILURES) state = 'tombstoned';
-        }
-        const value: ItemRecord = { ...frozenItem, state, failCount };
-        await writePhaseArtifact(tx, b.jobId, itemFile(item.ordinal), value);
-        return value;
-      });
+      await heartbeat();
+      counts.recorded++;
+      if (record.state === 'malformed' || record.state === 'superseded' || record.state === 'binding_conflict') unsettled++;
+      for (const page of record.pages) {
+        auth ??= await workerAuth(raw, deps, b);
+        const state = await publish(raw, auth, b, page);
+        if (state === 'committed') counts.published++;
+        else if (state === 'failed') counts.failedPublications++;
+        else pending = true;
+      }
     }
-    await heartbeat();
-    counts.recorded++;
-    if (record.state === 'malformed' || record.state === 'superseded' || record.state === 'binding_conflict') unsettled++;
-    for (const page of record.pages) {
-      auth ??= await workerAuth(raw, deps, b);
-      const state = await publish(raw, auth, b, page);
-      if (state === 'committed') counts.published++;
-      else if (state === 'failed') counts.failedPublications++;
-      else pending = true;
+  } finally {
+    counts.spendUsd = tracker.totalSpent;
+    if (tracker.totalSpent > 0) {
+      await recordSpend(raw, { clientId: b.clientId, tokenName: null, operation: 'extract_atoms', spendCents: Math.ceil(tracker.totalSpent * 100) });
     }
-  }
-  counts.spendUsd = tracker.totalSpent;
-  if (tracker.totalSpent > 0) {
-    await recordSpend(raw, { clientId: b.clientId, tokenName: null, operation: 'extract_atoms', spendCents: Math.ceil(tracker.totalSpent * 100) });
   }
   if (pending) return { state: 'parked', reason: 'native_receipts_pending' };
   await upsertExtractRollup(raw, { kind: 'atoms', source_id: b.sourceId, cost_delta: tracker.totalSpent,

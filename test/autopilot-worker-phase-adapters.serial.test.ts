@@ -169,9 +169,9 @@ const FENCE = (rows: string) => `# Page\n\nBody.\n\n## Facts\n\n<!--- gbrain:fac
 ${rows}
 <!--- gbrain:facts:end -->
 `;
-async function seedPage(sourceId: string, slug: string, body: string, opts: { project?: boolean; type?: string } = {}) {
+async function seedPage(sourceId: string, slug: string, body: string, opts: { project?: boolean; type?: string; frontmatter?: Record<string, unknown> } = {}) {
   await coordinated(sourceId, async tx => {
-    await tx.putPage(slug, { type: opts.type ?? 'person', title: slug, compiled_truth: body, timeline: '', frontmatter: {} }, { sourceId });
+    await tx.putPage(slug, { type: opts.type ?? 'person', title: slug, compiled_truth: body, timeline: '', frontmatter: opts.frontmatter ?? {} }, { sourceId });
     if (opts.project) await applyCanonicalFactRows(tx, compileCanonicalFactRows({ compiled_truth: body, timeline: '' }, slug, sourceId), slug, sourceId);
   });
 }
@@ -346,6 +346,8 @@ test('extract_atoms: frozen plan, native put_page receipts, checkpoints, exact r
   await seedPage('default', 'meetings/two', prose('ATOMS-TWO'), { type: 'meeting' });
   await seedPage('default', 'meetings/none', prose('ATOMS-NONE'), { type: 'meeting' });
   await seedPage('default', 'meetings/bad', prose('ATOMS-BAD'), { type: 'meeting' });
+  // Private input never reaches the provider: no private-input permit here.
+  await seedPage('default', 'meetings/private', prose('ATOMS-TWO private'), { type: 'meeting', frontmatter: { visibility: 'private' } });
   const job = await f.schedule({});
   const row = await runWorker(f.control, job.id);
   expect(lastDaemonError).toBeUndefined();
@@ -416,6 +418,7 @@ test('extract_atoms: frozen plan, native put_page receipts, checkpoints, exact r
   expect(idle.result?.phases.phases).toContainEqual({ phase: 'extract_atoms', state: 'ran', disposition: 'complete' });
   expect(await verifyPhase('extract_atoms', await bindingOf(idleJob.id))).toBe(true);
   expect(chatCalls).toBe(0); expect(embedCalls).toBe(0);
+  expect((await engine.executeRaw("SELECT 1 FROM pages WHERE source_id='default' AND type='atom' AND frontmatter->>'source_slug'='meetings/private'")).length).toBe(0);
 }, 180_000);
 
 test('extract_atoms: pack-gated skip and budget stop make no provider call and publish nothing', async () => {
