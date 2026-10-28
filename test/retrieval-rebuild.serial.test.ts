@@ -13,8 +13,8 @@ import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { PostgresEngine } from '../src/core/postgres-engine.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
 import type { GBrainConfig } from '../src/core/config.ts';
-import { configureGateway, resetGateway, __setEmbedTransportForTests } from '../src/core/ai/gateway.ts';
-import { installPageProjection, projectionChunkInputs, readProjectionSnapshot } from '../src/core/page-state/projections.ts';
+import { configureGateway, embed, isTokenLimitError, resetGateway, __setEmbedTransportForTests } from '../src/core/ai/gateway.ts';
+import { installPageEmbeddings, installPageProjection, projectionChunkInputs, readProjectionSnapshot } from '../src/core/page-state/projections.ts';
 import { tryAcquireDbLock, syncLockId } from '../src/core/db-lock.ts';
 import { embedBackfillLockId } from '../src/core/embed-backfill-lock.ts';
 import { buildRebuildPlan, writePlan, type RebuildDriver } from '../src/core/retrieval-rebuild/plan.ts';
@@ -60,7 +60,9 @@ for (const kind of ['pglite', 'postgres'] as const) {
       resetGateway();
       configureGateway({ embedding_model: MODEL, embedding_dimensions: dims, env: { OPENAI_API_KEY: 'synthetic-no-network' } });
       calls = 0; texts = []; transportDelayMs = 0; onTransport = null; transportError = null;
-      __setEmbedTransportForTests(async ({ values, maxRetries, abortSignal }) => {
+      __setEmbedTransportForTests(fakeTransport);
+    });
+    const fakeTransport: Parameters<typeof __setEmbedTransportForTests>[0] = async ({ values, maxRetries, abortSignal }) => {
         calls++; texts.push(...values);
         expect(maxRetries).toBe(0);
         if (onTransport) await onTransport();
@@ -71,8 +73,7 @@ for (const kind of ['pglite', 'postgres'] as const) {
         });
         abortSignal?.throwIfAborted();
         return { embeddings: values.map(() => { const v = Array(dims).fill(0); v[calls % dims] = 1; return v; }), usage: { tokens: values.length } } as never;
-      });
-    });
+    };
     afterAll(async () => {
       __setEmbedTransportForTests(null); resetGateway();
       for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
@@ -84,11 +85,11 @@ for (const kind of ['pglite', 'postgres'] as const) {
 
     /** A source in the exact post-migration state: old native chunks WITH
      * vectors still present, every page unsealed with an activation job. */
-    async function migratedSource(pages: number, opts: { mode?: string; oldModel?: string } = {}) {
+    async function migratedSource(pages: number, opts: { mode?: string; oldModel?: string; body?: (i: number) => string } = {}) {
       const sourceId = `rr-${randomUUID().replaceAll('-', '').slice(0, 20)}`;
       await engine.executeRaw('INSERT INTO sources(id,name) VALUES($1,$1)', [sourceId]);
       for (let i = 0; i < pages; i++) {
-        await engine.putPage(`page-${i}`, authored(`Distinct science body number ${i} about enzyme kinetics and assay design.`), { sourceId });
+        await engine.putPage(`page-${i}`, authored(opts.body?.(i) ?? `Distinct science body number ${i} about enzyme kinetics and assay design.`), { sourceId });
         if (opts.mode) await engine.executeRaw('UPDATE pages SET contextual_retrieval_mode=$3 WHERE source_id=$1 AND slug=$2', [sourceId, `page-${i}`, opts.mode]);
         const snapshot = (await readProjectionSnapshot(engine, `page-${i}`, sourceId, { allowUnsealed: true }))!;
         const chunks = projectionChunkInputs(snapshot.snapshot.page, snapshot.maxChunkTokens)
@@ -115,6 +116,20 @@ for (const kind of ['pglite', 'postgres'] as const) {
       expect(profile.model).toBe(MODEL);
       return policyTokens(wrapChunkTextsForStoredMode(snapshot.snapshot.page, chunks), 4) * PRICE / 1_000_000;
     }
+    /** Every settlement is at least its reservation's estimate (the policy floor). */
+    const settlesAtEstimate = (dir: string, sha: string) => {
+      const records = loadJournal(dir, sha).records;
+      for (const settle of records.filter(r => r.kind === 'settle')) {
+        const reserve = records.find(r => r.kind === 'reserve' && r.seq === settle.reserve_seq)!;
+        expect(settle.actual_usd).toBe(reserve.estimate_usd);
+      }
+    };
+    /** Smaller chunks (env read by the native chunker), restored after. */
+    async function withChunkTokens<T>(n: number, fn: () => Promise<T>): Promise<T> {
+      const prev = process.env.GBRAIN_MAX_CHUNK_TOKENS; process.env.GBRAIN_MAX_CHUNK_TOKENS = String(n);
+      try { return await fn(); } finally { if (prev === undefined) delete process.env.GBRAIN_MAX_CHUNK_TOKENS; else process.env.GBRAIN_MAX_CHUNK_TOKENS = prev; }
+    }
+    const longBody = (i: number) => Array.from({ length: 40 }, (_, k) => `Paragraph ${k} of page ${i}: enzyme kinetics, assay design and reagent lots differ here.`).join('\n\n');
     const activeVectors = async (sourceId: string) => {
       const col = quoteIdentifier((await resolveActiveEmbeddingColumnFromEngine(engine)).name);
       const [row] = await engine.executeRaw<{ n: number; ok: number }>(`SELECT count(*)::int AS n, (count(*) FILTER (WHERE c.${col} IS NOT NULL
@@ -166,6 +181,8 @@ for (const kind of ['pglite', 'postgres'] as const) {
         totals: { pages_installed: 3, adopted_chunks: 0, reembedded_chunks: 6 }, production_gates_passed: [] });
       expect(completion.database.brain_fingerprint).toMatch(/^[a-f0-9]{64}$/);
       expect(JSON.parse((await engine.getConfig(REBUILD_STATUS_KEY))!)).toMatchObject({ plan_sha256: p.sha256, complete: true, adoption_enabled: false });
+      settlesAtEstimate(p.dir, p.sha256);
+      expect(loadJournal(p.dir, p.sha256).records.filter(r => r.kind === 'send')).toHaveLength(3);
       await expect(run(p)).rejects.toMatchObject({ code: 'already_complete' });
       expect(calls).toBe(3);
     });
@@ -196,7 +213,7 @@ for (const kind of ['pglite', 'postgres'] as const) {
       expect(w.stopReason).toBe('budget_cap'); expect(calls).toBe(4);
     });
 
-    test('crash after install: the retained installation is never paid again; the open reservation counts as spent', async () => {
+    test('crash after install: the retained installation is never paid again; its open reservation is retired at the estimate', async () => {
       const sourceId = await migratedSource(2);
       const p = await plan(sourceId);
       let crash = true;
@@ -209,9 +226,32 @@ for (const kind of ['pglite', 'postgres'] as const) {
       const resumed = await run(p);
       expect(resumed.stopReason).toBe('targets_exhausted');
       expect(calls).toBe(2);
-      expect(resumed.receipt.counts).toMatchObject({ already_ready: 1, installed: 1, provider_dispatches: 1 });
-      expect((resumed.receipt.spend as Record<string, number>).unsettled_reservations).toBe(1);
+      expect(resumed.receipt.counts).toMatchObject({ already_ready: 1, installed: 1, provider_dispatches: 1, ambiguous_resolved: 1 });
+      expect((resumed.receipt.spend as Record<string, number>).unsettled_reservations).toBe(0);
+      expect((resumed.receipt.spend as Record<string, number>).cumulative_policy_usd).toBeCloseTo(p.built.estimates[0].usd_full!, 12);
+      expect(resumed.completion).not.toBeNull();
+      settlesAtEstimate(p.dir, p.sha256);
       expect(await activeVectors(sourceId)).toEqual({ n: 4, ok: 4 });
+    });
+
+    test('completion is proven from the journal: an open reservation on a page installed or superseded elsewhere is retired first', async () => {
+      const sourceId = await migratedSource(2);
+      const p = await plan(sourceId);
+      await expect(run(p, { boundary: name => { if (name === 'after_dispatch') throw new Error('synthetic crash after dispatch'); } })).rejects.toThrow();
+      expect(openReservations(loadJournal(p.dir, p.sha256))).toHaveLength(1);
+      // Another path installs page-0's vectors; page-1 changes canonically.
+      const snap = (await readProjectionSnapshot(engine, 'page-0', sourceId))!;
+      const v = new Float32Array(dims); v[3] = 1;
+      expect(await installPageEmbeddings(engine, snap, snap.chunks.map(c => ({ chunk_index: c.chunk_index, chunk_text: c.chunk_text,
+        chunk_source: c.chunk_source, embedding: v, model: MODEL })), `${MODEL}:${dims}`)).toBe(true);
+      await engine.putPage('page-1', authored('Canonical change after the crash.'), { sourceId });
+      const before = calls;
+      const result = await run(p);
+      expect(calls).toBe(before);
+      expect(result.receipt.counts).toMatchObject({ already_ready: 1, superseded: 1, ambiguous_resolved: 1 });
+      expect(openReservations(loadJournal(p.dir, p.sha256))).toHaveLength(0);
+      expect(result.completion).not.toBeNull();
+      settlesAtEstimate(p.dir, p.sha256);
     });
 
     test('crash after the durable reservation but before dispatch: no provider call, never refunded, never re-sent automatically', async () => {
@@ -277,6 +317,11 @@ for (const kind of ['pglite', 'postgres'] as const) {
       const p = await plan(sourceId);
       writeFileSync(join(p.dir, 'run.lock'), '{}');
       await expect(run(p)).rejects.toMatchObject({ code: 'state_locked' });
+      const { hostname } = await import('node:os');
+      writeFileSync(join(p.dir, 'run.lock'), JSON.stringify({ pid: 2_147_483_000, host: hostname() }));
+      await expect(run(p)).rejects.toThrow('is NOT running on this host');
+      writeFileSync(join(p.dir, 'run.lock'), JSON.stringify({ pid: process.pid, host: hostname() }));
+      await expect(run(p)).rejects.toThrow('is alive on this host');
       expect(existsSync(join(p.dir, 'journal.jsonl'))).toBe(false);
       rmSync(join(p.dir, 'run.lock'));
       expect((await run(p)).stopReason).toBe('targets_exhausted');
@@ -327,7 +372,7 @@ for (const kind of ['pglite', 'postgres'] as const) {
       expect(await activeVectors(sourceId)).toEqual({ n: 10, ok: 10 });
       const completion = JSON.parse(readFileSync(result.completion!.path, 'utf8'));
       expect(completion.totals).toMatchObject({ adopted_chunks: 5, reembedded_chunks: 5 });
-      expect(completion.adoption).toEqual({ enabled: true, assume_old_context_plain: true });
+      expect(completion.adoption).toEqual({ enabled: true, assume_old_context_plain: true, assertion_scope: { sources: [sourceId], targets: 5 } });
     });
 
     test('adoption refuses a title-wrapped page (context) and a bare old model label', async () => {
@@ -417,9 +462,17 @@ for (const kind of ['pglite', 'postgres'] as const) {
       expect(result.stopReason).toBe('lock_lost');
       expect(calls).toBe(1);
       expect(result.receipt.counts).toMatchObject({ installed: 0, provider_dispatches: 1 });
-      const settle = loadJournal(p.dir, p.sha256).records.filter(r => r.kind === 'settle');
-      expect(settle).toHaveLength(1); expect(settle[0].installed).toBe(false);
+      // The request may have reached the vendor: the reservation stays OPEN.
+      const journal = loadJournal(p.dir, p.sha256);
+      expect(journal.records.filter(r => r.kind === 'settle')).toHaveLength(0);
+      expect(openReservations(journal)).toHaveLength(1);
+      expect(cumulativeUsd(journal)).toBeGreaterThan(0);
       await engine.executeRaw('DELETE FROM gbrain_cycle_locks WHERE id=$1', [embedBackfillLockId(sourceId)]);
+      transportDelayMs = 0;
+      const next = await run(p);
+      expect(next.receipt.counts).toMatchObject({ ambiguous_attempt: 1, installed: 2 });
+      expect(calls).toBe(3); // page-0 not re-sent
+      expect(next.completion).toBeNull();
     });
 
     test('a lock not refreshed within its TTL stops before any dispatch', async () => {
@@ -438,6 +491,8 @@ for (const kind of ['pglite', 'postgres'] as const) {
       const unpaused = await run(p, { readConfig: () => lifted ? null : PAUSED });
       expect(unpaused.stopReason).toBe('autopilot_unpaused');
       expect(calls).toBe(1);
+      // The gate also runs before sealing: page-1 was NOT sealed after the pause lifted.
+      expect((await engine.readPageSnapshot('page-1', { sourceId }))!.page.text_projection_revision).toBeNull();
       let sync: Awaited<ReturnType<typeof tryAcquireDbLock>> = null;
       onTransport = async () => { onTransport = null; sync = await tryAcquireDbLock(engine, syncLockId(sourceId), 5); };
       const writer = await run(p);
@@ -447,14 +502,52 @@ for (const kind of ['pglite', 'postgres'] as const) {
       } finally { await (sync as Awaited<ReturnType<typeof tryAcquireDbLock>>)?.release(); }
     });
 
-    test('a token-limit rejection is not split and re-sent: one dispatch, the window stops', async () => {
-      const sourceId = await migratedSource(2);
+    test('a gate refusal before the first send settles at the full estimate (never below the reservation)', async () => {
+      const sourceId = await migratedSource(1);
       const p = await plan(sourceId);
+      let lifted = false;
+      const result = await run(p, { readConfig: () => lifted ? null : PAUSED, boundary: name => { if (name === 'after_reserve') lifted = true; } });
+      expect(result.stopReason).toBe('autopilot_unpaused');
+      expect(calls).toBe(0);
+      const journal = loadJournal(p.dir, p.sha256);
+      const settle = journal.records.filter(r => r.kind === 'settle');
+      expect(settle).toHaveLength(1);
+      expect(settle[0]).toMatchObject({ installed: false, sends: 0, error: 'gate_autopilot_unpaused' });
+      settlesAtEstimate(p.dir, p.sha256);
+      expect(openReservations(journal)).toHaveLength(0);
+    });
+
+    test('a token-limit rejection is not split and re-sent (control: the default gateway does split)', () => withChunkTokens(64, async () => {
+      const sourceId = await migratedSource(1, { body: longBody });
+      const p = await plan(sourceId);
+      expect(p.built.totals.candidate_chunks).toBeGreaterThanOrEqual(4);
       transportError = new Error('token limit exceeded for this request');
+      expect(isTokenLimitError(transportError)).toBe(true);
       const result = await run(p);
       expect(result.stopReason).toBe('provider_error');
       expect(calls).toBe(1);
-    });
+      expect(openReservations(loadJournal(p.dir, p.sha256))).toHaveLength(1);
+      resetGateway();
+      configureGateway({ embedding_model: MODEL, embedding_dimensions: dims, env: { OPENAI_API_KEY: 'synthetic-no-network' } });
+      __setEmbedTransportForTests(fakeTransport);
+      calls = 0;
+      await expect(embed(['a', 'b', 'c', 'd'], { maxRetries: 0 })).rejects.toThrow('token limit exceeded');
+      expect(calls).toBeGreaterThan(1);
+    }));
+
+    test('the gate runs before EVERY provider send, not once per page (101+ chunk page = two sends)', () => withChunkTokens(64, async () => {
+      const sourceId = await migratedSource(1, { body: i => Array.from({ length: 12 }, () => longBody(i)).join('\n\n') });
+      const p = await plan(sourceId);
+      expect(p.built.totals.candidate_chunks).toBeGreaterThan(100);
+      let lifted = false;
+      onTransport = () => { lifted = true; };
+      const result = await run(p, { readConfig: () => lifted ? null : PAUSED });
+      expect(result.stopReason).toBe('autopilot_unpaused');
+      expect(calls).toBe(1);
+      const journal = loadJournal(p.dir, p.sha256);
+      expect(journal.records.filter(r => r.kind === 'send')).toHaveLength(1);
+      expect(openReservations(journal)).toHaveLength(1);
+    }));
 
     test('a stale plan refuses: model, database identity, driver and receipt bytes are bound', async () => {
       const sourceId = await migratedSource(1);
@@ -492,12 +585,13 @@ for (const kind of ['pglite', 'postgres'] as const) {
       transportDelayMs = 200; onTransport = () => { onTransport = null; setTimeout(() => mid.abort(), 20); };
       expect((await run(p, { signal: mid.signal })).stopReason).toBe('aborted');
       expect(calls).toBe(1);
+      expect(openReservations(loadJournal(p.dir, p.sha256))).toHaveLength(1);
       transportDelayMs = 0;
       let clock = Date.now(); onTransport = () => { clock += 11 * 60_000; };
       const timed = await run(p, { maxMinutes: 10, now: () => clock });
       expect(timed.stopReason).toBe('time_budget');
-      expect(calls).toBe(2);
-      expect(timed.receipt.counts).toMatchObject({ installed: 1, provider_dispatches: 1 });
+      expect(calls).toBe(2); // page-0 (aborted mid-call) is held, page-1 sent once
+      expect(timed.receipt.counts).toMatchObject({ ambiguous_attempt: 1, installed: 1, provider_dispatches: 1 });
     });
 
     test('doctor fails when a first window dies after sealing, before vectors are installed', async () => {
