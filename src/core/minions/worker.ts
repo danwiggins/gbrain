@@ -25,7 +25,6 @@ import {
   ABORT_REASON_LOCK_LOST,
 } from './types.ts';
 import { MinionQueue } from './queue.ts';
-import { runWaitingTtlTick, ttlNoticeGraceMs } from './admission.ts';
 import { withChatPhase } from '../ai/chat-usage.ts';
 import { calculateBackoff } from './backoff.ts';
 import { RateLeaseUnavailableError } from './handlers/subagent.ts';
@@ -85,7 +84,8 @@ import { randomUUID } from 'crypto';
 import { EventEmitter } from 'events';
 import { evaluateQuietHours, type QuietHoursConfig } from './quiet-hours.ts';
 import { readFileSync } from 'fs';
-import { autopilotParkedNames, countParkedAutopilotJobs, formatAutopilotPause } from '../autopilot-service/autopilot-pause.ts';
+import { autopilotParkedNames, formatAutopilotPause } from '../autopilot-service/autopilot-pause.ts';
+import { reportParkedAutopilot, runWorkerSweepTick } from './worker-ticks.ts';
 
 /**
  * Pure parser for /proc/self/status RSS fields. Returns bytes of
@@ -433,73 +433,10 @@ export class MinionWorker extends EventEmitter {
     // Stall + timeout detection on interval. Order matters: handleStalled FIRST
     // so a stalled job (lock_until expired) gets requeued before handleTimeouts'
     // `lock_until > now()` guard would skip it. Stall → retry, timeout → dead.
-    const stalledTimer = setInterval(async () => {
-      // issue #1720: a dead pool used to spray "Stall detection error: write
-      // CONNECTION_CLOSED ..." every tick forever — this interval was the only
-      // background loop without the #1491-style reconnect. Rebuild the
-      // worker-owned pool AT MOST ONCE per tick, shared across the three
-      // sweeps: a dead pool fails all three, and one rebuild is enough (three
-      // back-to-back connect attempts would just add pooler pressure).
-      let reconnectedThisTick = false;
-      const recoverConnection = async (site: string, e: unknown): Promise<void> => {
-        if (reconnectedThisTick || !isRetryableConnError(e)) return;
-        reconnectedThisTick = true;
-        await this.reconnectAfterConnectionError(site, e);
-      };
-      try {
-        const { requeued, dead } = await this.queue.handleStalled();
-        if (requeued.length > 0) console.log(`Stall detector: requeued ${requeued.length} jobs`);
-        if (dead.length > 0) console.log(`Stall detector: dead-lettered ${dead.length} jobs`);
-      } catch (e) {
-        console.error('Stall detection error:', e instanceof Error ? e.message : String(e));
-        await recoverConnection('handleStalled', e);
-      }
-      try {
-        const timedOut = await this.queue.handleTimeouts();
-        if (timedOut.length > 0) console.log(`Timeout detector: dead-lettered ${timedOut.length} jobs (timeout exceeded)`);
-      } catch (e) {
-        console.error('Timeout detection error:', e instanceof Error ? e.message : String(e));
-        await recoverConnection('handleTimeouts', e);
-      }
-      try {
-        const wallClockTimedOut = await this.queue.handleWallClockTimeouts(this.opts.lockDuration);
-        if (wallClockTimedOut.length > 0) {
-          console.log(`Wall-clock detector: dead-lettered ${wallClockTimedOut.length} jobs (wall-clock timeout exceeded)`);
-        }
-      } catch (e) {
-        console.error('Wall-clock timeout detection error:', e instanceof Error ? e.message : String(e));
-        await recoverConnection('handleWallClockTimeouts', e);
-      }
-      // 4th sweep: waiting-TTL (admission control). Warn-before-act (user
-      // requirement D1A) lives in runWaitingTtlTick (admission.ts): the first
-      // tick counts + stamps the notice timestamp, sweeping starts only after
-      // the grace window elapses. The gate is engine-state (not process
-      // state) because the worker restarts via self-upgrade/systemd without
-      // ever running the CLI's runPostUpgrade banner; the notice must precede
-      // the cancellation on EVERY channel, and the worker log is the daemon
-      // channel.
-      try {
-        const tick = this.workerControl ? await this.workerControl.waitingTtlTick()
-          : this.legacyQueue ? await runWaitingTtlTick(this.engine, this.legacyQueue)
-          : (() => { throw new Error('Worker control is unavailable.'); })();
-        if (tick.phase === 'notice') {
-          console.log(
-            `⚠ Waiting-TTL is now active: ${tick.affected ?? 0} queued job(s) currently exceed their TTL and ` +
-            `will be cancelled after a ${Math.round(ttlNoticeGraceMs() / 60_000)}min grace window. ` +
-            `Tune: gbrain config set minions.ttl_waiting_hours.<name> <hours|0>.`,
-          );
-        } else if (tick.phase === 'swept' && tick.cancelled > 0) {
-          const breakdown = Object.entries(tick.by_name).map(([n, c]) => `${n}: ${c}`).join(', ');
-          console.log(
-            `Waiting-TTL: cancelled ${tick.cancelled} job(s) that waited past their TTL (${breakdown}). ` +
-            `Tune: gbrain config set minions.ttl_waiting_hours.<name> <hours|0>. See 'gbrain jobs stats'.`,
-          );
-        }
-      } catch (e) {
-        console.error('Waiting-TTL sweep error:', e instanceof Error ? e.message : String(e));
-        await recoverConnection('handleWaitingTTL', e);
-      }
-    }, this.opts.stalledInterval);
+    const stalledTimer = setInterval(() => runWorkerSweepTick({
+      queue: this.queue, engine: this.engine, workerControl: this.workerControl, legacyQueue: this.legacyQueue,
+      lockDuration: this.opts.lockDuration, reconnect: (site, e) => this.reconnectAfterConnectionError(site, e),
+    }), this.opts.stalledInterval);
 
     // Periodic RSS watchdog — closes the production-freeze regression where
     // all concurrency slots are wedged with zero job completions, so the
@@ -613,14 +550,8 @@ export class MinionWorker extends EventEmitter {
             return; // Skip stall check when DB is flaky
           }
 
-          // --- 1b. Typed autopilot pause: loud line whenever the parked count changes ---
-          if (this.workerControl && this.workerControl.autopilotPause().state !== 'running') {
-            try {
-              const parked = await countParkedAutopilotJobs(this.engine, this.workerControl.autopilotPause(), { queue: this.opts.queue, names: this.parkedNames });
-              if (parked.total !== lastParked) console.warn(`[health] ${formatAutopilotPause(this.workerControl.autopilotPause(), parked.total)}`);
-              lastParked = parked.total;
-            } catch { /* informational; the DB probe above owns liveness */ }
-          }
+          // --- 1b. Typed autopilot pause: loud line whenever the parked count changes (worker-ticks.ts) ---
+          lastParked = await reportParkedAutopilot(this.workerControl, this.engine, this.opts.queue, this.parkedNames, lastParked);
 
           // --- 2. Stall detection (NON-supervised only) ---
           // Under a supervisor, the supervisor's progress watchdog (issue #1801)
