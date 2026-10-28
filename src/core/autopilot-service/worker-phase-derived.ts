@@ -306,18 +306,31 @@ export async function verifyProtectedRecomputeEmotionalWeight(tx: BrainEngine, b
   assertHeader(outcome, phaseHeader('recompute_emotional_weight', b));
   if (outcome.disposition !== 'complete') return false;
   await liveSource(tx, b);
-  // Bounded statements in a long read-only proof (only when no timeout is set).
-  await tx.executeRaw(`SELECT set_config('statement_timeout',CASE WHEN current_setting('statement_timeout')='0' THEN '5000ms'
-    ELSE current_setting('statement_timeout') END,true)`);
-  // One statement: the pair compared is a pair that existed (never a torn read).
-  if (stableJson(await readEmotionalWeightSettingsSnapshot(tx)) !== stableJson(outcome.settings)) return false;
-  let after = ''; let seen = 0;
-  for (;;) {
-    const rows = await weighWindow(tx, b.sourceId, after, VERIFY_WINDOW, outcome.settings);
-    seen += rows.length;
-    if (seen > EMOTION_VERIFY_LIMIT) return false;
-    if (await weightDrift(tx, b.sourceId, rows) > 0) return false;
-    if (rows.length < VERIFY_WINDOW) return true;
-    after = rows[rows.length - 1].slug;
+  // Bounded statements in a long read-only proof (only when no timeout is set),
+  // restored afterwards: later verifiers and the completion writes in the same
+  // transaction must not inherit it.
+  const [{ prior }] = await tx.executeRaw<{ prior: string }>("SELECT current_setting('statement_timeout') AS prior");
+  const bounded = prior === '0';
+  if (bounded) await tx.executeRaw("SELECT set_config('statement_timeout','5000ms',true)");
+  let failed = false;
+  try {
+    // One statement: the pair compared is a pair that existed (never a torn read).
+    if (stableJson(await readEmotionalWeightSettingsSnapshot(tx)) !== stableJson(outcome.settings)) return false;
+    let after = ''; let seen = 0;
+    for (;;) {
+      const rows = await weighWindow(tx, b.sourceId, after, VERIFY_WINDOW, outcome.settings);
+      seen += rows.length;
+      if (seen > EMOTION_VERIFY_LIMIT) return false;
+      if (await weightDrift(tx, b.sourceId, rows) > 0) return false;
+      if (rows.length < VERIFY_WINDOW) return true;
+      after = rows[rows.length - 1].slug;
+    }
+  } catch (error) { failed = true; throw error; }
+  finally {
+    // An aborted transaction cannot accept the restore; its rollback discards the setting anyway.
+    if (bounded) {
+      try { await tx.executeRaw("SELECT set_config('statement_timeout',$1,true)", [prior]); }
+      catch (error) { if (!failed) throw error; }
+    }
   }
 }

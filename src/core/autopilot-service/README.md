@@ -383,6 +383,10 @@ checkout never suppresses them.
   the chunk's edges with empty metadata, so a re-synced chunk's edges are never
   re-resolved by either path. The D3 verifier reports that state as "not
   proven" only for chunks its own walk covered.
+- The archived-mid-walk test is refused by the pump fence's own source check
+  first; rename or stub it so it covers the adapters' in-transaction check.
+- `worker-phase-orphans.ts` reaches `findOrphans` by dynamic import from
+  `commands/`; use a static import or move the measurement into `core/`.
 - Existing native quirk (legacy resolver only): it merges metadata with `||`
   and never touches unmatched edges, so an edge whose resolution changed keeps
   both `resolved_chunk_id` and `ambiguous`, or a resolution to a deleted

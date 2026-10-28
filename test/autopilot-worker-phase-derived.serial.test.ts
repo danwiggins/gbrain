@@ -24,7 +24,7 @@ import { bindWorkerExtractionPump, bindWorkerPhasePump, type WorkerExecutionBind
 import { bindWorkerTaskCompletion } from '../src/core/autopilot-service/worker-completion.ts';
 import { createWorkerCompletionVerifier, createWorkerExtractionPump } from '../src/core/autopilot-service/worker-runtime-binding.ts';
 import { createWorkerPhasePump, verifyProtectedPhase } from '../src/core/autopilot-service/worker-phase-pump.ts';
-import { outcomeFile, PHASE_ARTIFACT_PREFIX, readPhaseArtifact, type ProtectedPhase } from '../src/core/autopilot-service/worker-phase-contract.ts';
+import { outcomeFile, PHASE_ARTIFACT_PREFIX, PROTECTED_PHASES, readPhaseArtifact, type ProtectedPhase } from '../src/core/autopilot-service/worker-phase-contract.ts';
 import { EMOTION_PAGE_LIMIT, SYMBOL_CHUNK_LIMIT, weighWindow } from '../src/core/autopilot-service/worker-phase-derived.ts';
 import { parseEmotionalWeightSettings, readEmotionalWeightSettingsSnapshot } from '../src/core/cycle/recompute-emotional-weight.ts';
 import { resolveAutopilotPause, type AutopilotPauseState } from '../src/core/autopilot-service/autopilot-pause.ts';
@@ -32,7 +32,7 @@ import { computeEmotionalWeight } from '../src/core/cycle/emotional-weight.ts';
 import { EDGE_EXTRACTOR_VERSION_TS, readEdgeResolution } from '../src/core/chunkers/symbol-resolver.ts';
 import { findOrphans } from '../src/commands/orphans.ts';
 import { digest } from '../src/core/persistence/digest.ts';
-import { cycleLockIdFor } from '../src/core/cycle.ts';
+import { ALL_PHASES, cycleLockIdFor } from '../src/core/cycle.ts';
 import { MinionWorker } from '../src/core/minions/worker.ts';
 import { registerBuiltinHandlers } from '../src/commands/jobs.ts';
 import { deploymentRuntime } from '../src/core/persistence/deployment-runtime.ts';
@@ -169,6 +169,7 @@ const verifyPhase = (phase: ProtectedPhase, b: WorkerExecutionBinding) => engine
 const outcomeOf = async (jobId: number, phase: ProtectedPhase) =>
   readPhaseArtifact<Record<string, any>>(engine, jobId, outcomeFile(phase, (await bindingOf(jobId)).generation));
 const derived = <T extends { phases: { phase: string }[] }>(r: T | undefined | null) => r && { ...r, phases: r.phases.filter(p => DERIVED.includes(p.phase)) };
+const sourceConfig = async (sourceId: string) => (await engine.executeRaw<{ config: Record<string, unknown> }>('SELECT config FROM sources WHERE id=$1', [sourceId]))[0].config;
 const artifacts = async (jobId: number) => (await engine.executeRaw<{ filename: string }>(
   'SELECT filename FROM minion_attachments WHERE job_id=$1 ORDER BY filename', [jobId])).map(r => r.filename);
 const weights = async (sourceId: string) => Object.fromEntries((await engine.executeRaw<{ slug: string; w: number }>(
@@ -237,6 +238,9 @@ test('recompute_emotional_weight: bound-source only, idempotent, no provider cal
     { page_id: Number(takesPage), row_num: 1, claim: 'Synthetic claim one', kind: 'take', holder: 'self', weight: 0.8 },
     { page_id: Number(takesPage), row_num: 2, claim: 'Synthetic claim two', kind: 'take', holder: 'someone-else', weight: 0.4 }]));
   await seedPage(other, 'people/a-family', { tags: ['family'] });
+  // Adapter phases run in original cycle order: PROTECTED_PHASES is an ordered subsequence of ALL_PHASES.
+  expect(ALL_PHASES.filter(p => (PROTECTED_PHASES as readonly string[]).includes(p))).toEqual([...PROTECTED_PHASES]);
+  const before = await sourceConfig(f.sourceId); const globalBefore = await engine.getConfig('autopilot.last_global_at');
   const job = await f.schedule(); // non-default source: implicit freshness plan, which includes recompute_emotional_weight
   const row = await runWorker(f.control, job.id);
   expect(row.status).toBe('completed');
@@ -256,6 +260,16 @@ test('recompute_emotional_weight: bound-source only, idempotent, no provider cal
   expect(await outcomeOf(second.id, 'recompute_emotional_weight')).toMatchObject({ disposition: 'complete', evaluated: 3, updated: 0 });
   const b2 = await bindingOf(second.id);
   expect(await verifyPhase('recompute_emotional_weight', b2)).toBe(true);
+  // Every source-freshness phase of this plan is now proven, yet completion still stamps nothing:
+  // the required set is every cycle phase, and consolidate etc. have no verifier.
+  expect(await sourceConfig(f.sourceId)).toEqual(before); expect(await engine.getConfig('autopilot.last_global_at')).toBe(globalBefore);
+  // The verifier's statement bound never outlives it: the same transaction keeps its own timeout.
+  await engine.transaction(async tx => {
+    await tx.executeRaw("SELECT set_config('statement_timeout','0',true)");
+    expect(await verifyProtectedPhase('recompute_emotional_weight', tx, b2)).toBe(true);
+    expect((await tx.executeRaw<{ t: string }>("SELECT current_setting('statement_timeout') AS t"))[0].t).toBe('0');
+    if (BACKEND === 'postgres') await tx.executeRaw('SELECT pg_sleep(5.5)'); // longer than the verifier's 5 s bound
+  });
   // A stored weight that no longer equals the derivation is not proven.
   await engine.executeRaw("UPDATE pages SET emotional_weight=0.9 WHERE source_id=$1 AND slug='people/b-plain'", [f.sourceId]);
   expect(await verifyPhase('recompute_emotional_weight', b2)).toBe(false);
@@ -480,6 +494,8 @@ test('recompute_emotional_weight: the verifier reads both settings in ONE statem
   const H = 'emotional_weight.high_tags'; const U = 'emotional_weight.user_holder';
   await engine.setConfig(H, '["family"]'); await engine.setConfig(U, 'self'); // (H0,U0)
   try {
+    // The one-statement snapshot reads exactly what the legacy phase's getConfig calls read.
+    expect(await readEmotionalWeightSettingsSnapshot(engine)).toEqual({ highTags: await engine.getConfig(H), userHolder: await engine.getConfig(U) });
     const job = await f.schedule();
     expect((await runWorker(f.control, job.id)).status).toBe('completed');
     expect((await outcomeOf(job.id, 'recompute_emotional_weight'))?.settings).toEqual({ highTags: '["family"]', userHolder: 'self' });
