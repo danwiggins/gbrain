@@ -48,6 +48,7 @@ import { registerCleanup } from '../core/process-cleanup.ts';
 import { loadAllSources, sourceConfigHasRemoteUrl, sourceLocalPathSkipWarning, relativeSourceLocalPathSkipWarning } from '../core/sources-load.ts';
 import { isSyncDisabledConfig } from '../core/sync-policy.ts';
 import { resolveAutopilotDispatchTimeoutMs } from './autopilot-timeout.ts';
+import { autopilotPauseAdmitsSchedule as pauseAdmits, autopilotPauseInlinePhases, formatAutopilotPause, gateAutopilotSchedulerQueue, isAutopilotPaused, resolveAutopilotPause } from '../core/autopilot-service/autopilot-pause.ts';
 import {
   autopilotRemediationIdempotencyKey,
   shouldRunAutopilotFullCycle,
@@ -662,6 +663,9 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
   const engineType = cfg?.engine ?? 'pglite';
   const useMinionsDispatch = mode !== 'off' && engineType === 'postgres' && !forceInline;
   const spawnManagedWorker = useMinionsDispatch && !noWorker;
+  // B3 typed pause switch: read once at daemon start; restart to change it.
+  const autopilotPause = resolveAutopilotPause(cfg);
+  if (isAutopilotPaused(autopilotPause)) console.error(`[autopilot] ${formatAutopilotPause(autopilotPause)} — scheduler enqueues only allowed phases.`);
 
   // Engine identity at boot, re-checked every tick. A cross-engine migration
   // flips config.json at the END of its copy; this long-lived process would
@@ -1069,7 +1073,7 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
       try {
         const { MinionQueue } = await import('../core/minions/queue.ts');
         const { computeRecommendations, embeddingProviderConfigured, HOSTED_EMBED_KEY_CONFIG, chatApiKeyConfigured } = await import('../core/brain-score-recommendations.ts');
-        const queue = new MinionQueue(engine);
+        const queue = gateAutopilotSchedulerQueue(new MinionQueue(engine), autopilotPause);
         const slotMs = Math.floor(Date.now() / (baseInterval * 1000)) * baseInterval * 1000;
         const slot = new Date(slotMs).toISOString();
         const timeoutMs = resolveAutopilotDispatchTimeoutMs(baseInterval, false);
@@ -1081,7 +1085,7 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
         // pages changed.
         try {
           const { isFederatedV2Enabled } = await import('../core/feature-flags.ts');
-          if (await isFederatedV2Enabled(engine)) {
+          if (pauseAdmits(autopilotPause, 'sync') && await isFederatedV2Enabled(engine)) {
             const sources = await loadAllSources(engine);
             const intervalMs = baseInterval * 1000;
             const now = Date.now();
@@ -1150,7 +1154,7 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
         // phase. Default-ON, daily-spend-capped, time-sloted key so a new slot
         // opens each UTC day (CODEX #1/#2/#3, DECISION 3C). Postgres-only —
         // PGLite has no multi-process worker to run the job.
-        if (engine.kind === 'postgres') {
+        if (engine.kind === 'postgres' && pauseAdmits(autopilotPause, 'extract-atoms-drain')) {
           try {
             const enabled = (await engine.getConfig('autopilot.auto_drain.enabled')) !== 'false';
             if (enabled) {
@@ -1339,7 +1343,7 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
           if (jsonMode) {
             process.stderr.write(JSON.stringify({ event: 'skip_healthy', score, plan_size: 0 }) + '\n');
           }
-        } else if (shouldFullCycle) {
+        } else if (shouldFullCycle && pauseAdmits(autopilotPause, 'autopilot-cycle')) {
           // v0.38: per-source fan-out replaces the single-job dispatch.
           // dispatchPerSource enumerates sources via listAllSources
           // ({ localPathOnly: true }), gates each on per-source
@@ -1440,7 +1444,7 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
           // the remediation slot forever (#4046).
           // maxWaiting:1 per submit per codex #17 bounds the cross-window
           // backlog if a targeted handler runs longer than one interval.
-          for (const step of plan) {
+          for (const step of plan.filter(s => pauseAdmits(autopilotPause, s.job))) {
             try {
               const isProtected = !!step.protected;
               const submitOpts = {
@@ -1476,7 +1480,7 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
           }
         }
       } catch (e) { logError('dispatch', e); cycleOk = false; }
-    } else {
+    } else if (autopilotPauseInlinePhases(autopilotPause)?.length !== 0) {
       // Inline fallback — delegate to runCycle so lint + backlinks +
       // orphan sweep run too (previously this path only did sync +
       // extract + embed, which didn't match the Minions-dispatch
@@ -1492,6 +1496,7 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
           // for cron safety; that choice is scoped to dream only.
           pull: true,
           signal: shutdownAbort.signal,
+          ...(isAutopilotPaused(autopilotPause) ? { phases: autopilotPauseInlinePhases(autopilotPause) as any } : {}),
           yieldBetweenPhases: async () => {
             await new Promise(r => setImmediate(r));
           },
@@ -1526,9 +1531,9 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
                : baseInterval;
 
       const elapsed = ((Date.now() - cycleStart) / 1000).toFixed(0);
-      const line = `[cycle] score=${score} elapsed=${elapsed}s next=${interval}s`;
+      const line = `[cycle] score=${score} elapsed=${elapsed}s next=${interval}s${isAutopilotPaused(autopilotPause) ? ` ${formatAutopilotPause(autopilotPause)}` : ''}`;
       if (jsonMode) {
-        process.stderr.write(JSON.stringify({ event: 'cycle', brain_score: score, elapsed_s: Number(elapsed), next_s: interval }) + '\n');
+        process.stderr.write(JSON.stringify({ event: 'cycle', brain_score: score, elapsed_s: Number(elapsed), next_s: interval, ...(isAutopilotPaused(autopilotPause) ? { autopilot: formatAutopilotPause(autopilotPause) } : {}) }) + '\n');
       } else {
         console.log(line);
       }
@@ -1545,6 +1550,8 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
       }
     }
 
+    // Paid nightly probes are autopilot work: skipped entirely while paused.
+    if (isAutopilotPaused(autopilotPause)) { await new Promise(r => setTimeout(r, interval * 1000)); continue; }
     // 4.5 — Nightly quality probe (v0.41).
     // Per D10: trust the phase's internal 24h rate-limit (via shouldRunNightly
     // reading the audit JSONL). No scheduler-side precheck — one source of
