@@ -24,6 +24,7 @@ import { resolveModel } from '../model-config.ts';
 import { runSkillOpt } from './orchestrator.ts';
 import { parseSplit } from './benchmark.ts';
 import type { SkillOptOpts } from './types.ts';
+import { PHASE_ENABLE_GATES } from '../cycle/phase-gates.ts';
 
 export interface SkilloptPhaseOpts {
   engine: BrainEngine;
@@ -65,8 +66,7 @@ export async function runPhaseSkillopt(opts: SkilloptPhaseOpts): Promise<Skillop
   // Read the feature flag. Default OFF.
   let enabled = false;
   try {
-    const v = await engine.getConfig('cycle.skillopt.enabled');
-    enabled = v === 'true';
+    enabled = PHASE_ENABLE_GATES.skillopt.enabled(await engine.getConfig(PHASE_ENABLE_GATES.skillopt.key));
   } catch { /* default OFF */ }
   if (!enabled) {
     if (!opts.once) {

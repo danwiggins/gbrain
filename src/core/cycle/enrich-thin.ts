@@ -33,6 +33,7 @@ import type { BrainEngine } from '../engine.ts';
 import type { PageType } from '../types.ts';
 import { BudgetExhausted } from '../budget/budget-tracker.ts';
 import { isAvailable } from '../ai/gateway.ts';
+import { PHASE_ENABLE_GATES } from './phase-gates.ts';
 import { listSources } from '../sources-ops.ts';
 import {
   runEnrichCore,
@@ -79,7 +80,7 @@ async function loadCfg(engine: BrainEngine): Promise<ResolvedConfig> {
   const get = (k: string) => engine.getConfig(`${CFG_PREFIX}.${k}`);
   const [enabled, maxCost, maxTotalCost, maxTotalWall, maxPages, typesRaw, orderRaw, workersRaw, model] =
     await Promise.all([
-      get('enabled'),
+      engine.getConfig(PHASE_ENABLE_GATES.enrich_thin.key),
       get('max_cost_usd'),
       get('max_total_cost_usd'),
       get('max_total_walltime_min'),
@@ -90,11 +91,7 @@ async function loadCfg(engine: BrainEngine): Promise<ResolvedConfig> {
       get('model'),
     ]);
 
-  const enabledFlag = (() => {
-    if (enabled == null) return false;
-    const v = enabled.trim().toLowerCase();
-    return !['false', '0', 'no', 'off', ''].includes(v);
-  })();
+  const enabledFlag = PHASE_ENABLE_GATES.enrich_thin.enabled(enabled);
 
   const parseFloatOrDefault = (raw: string | null, fallback: number): number => {
     if (raw == null) return fallback;

@@ -26,6 +26,7 @@ import type { BrainEngine } from '../engine.ts';
 import { BudgetMeter } from './budget-meter.ts';
 import { resolveModel } from '../model-config.ts';
 import type { DreamPhaseResult } from './auto-think.ts';
+import { PHASE_ENABLE_GATES } from './phase-gates.ts';
 
 export interface DriftPhaseOpts {
   brainDir?: string;
@@ -47,13 +48,13 @@ export interface DriftConfig {
 }
 
 async function loadDriftConfig(engine: BrainEngine): Promise<DriftConfig> {
-  const enabledStr = await engine.getConfig('dream.drift.enabled');
+  const enabledStr = await engine.getConfig(PHASE_ENABLE_GATES.drift.key);
   const lookbackStr = await engine.getConfig('dream.drift.lookback_days');
   const budgetStr = await engine.getConfig('dream.drift.budget');
   const autoStr = await engine.getConfig('dream.drift.auto_update');
   const maxPerStr = await engine.getConfig('dream.drift.max_per_cycle');
   return {
-    enabled: enabledStr === 'true',
+    enabled: PHASE_ENABLE_GATES.drift.enabled(enabledStr),
     lookbackDays: lookbackStr ? Math.max(1, parseInt(lookbackStr, 10) || 30) : 30,
     budgetUsd: budgetStr ? Math.max(0, parseFloat(budgetStr) || 1.0) : 1.0,
     autoUpdate: autoStr === 'true',
