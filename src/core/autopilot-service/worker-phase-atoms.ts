@@ -50,7 +50,7 @@ import { artifactFile, assertHeader, jobHeader, outcomeFile, phaseHeader, PhaseI
   writePhaseArtifact, type PhaseFence, type PhaseHeader } from './worker-phase-contract.ts';
 import { FACTS_FENCE_BEGIN, FACTS_FENCE_END, parseFactsFence, renderFactsTable } from '../facts-fence.ts';
 import { TAKES_FENCE_BEGIN, TAKES_FENCE_END } from '../takes-fence.ts';
-import { ownerPackMeasurement } from './worker-phase-skips.ts';
+import { ownerPackMeasurement, PackChangedError } from './worker-phase-skips.ts';
 import type { PhaseRunResult } from './worker-phase-facts.ts';
 
 /** Reserved publications per item; the prompt asks for 1-3 atoms. Extra atoms are counted, not published. */
@@ -140,10 +140,11 @@ async function liveSource(db: Pick<BrainEngine, 'executeRaw'>, b: Readonly<Worke
   return source;
 }
 /**
- * Strict pack read: the owner-bound pack measurement shared with the D2 skip
- * proofs (cycle.ts packDeclaresPhase's resolver, resolved once per runtime).
- * Unlike the legacy gate it THROWS when the pack cannot be resolved: an
- * unreadable pack is never evidence that the phase is not declared.
+ * Strict pack read: the owner-bound baseline shared with the D2 skip proofs,
+ * re-checked against a fresh read of the live pack on every call. Unlike the
+ * legacy gate it THROWS when the pack cannot be resolved (an unreadable pack is
+ * never evidence that the phase is not declared) and PackChangedError when the
+ * live pack differs from the baseline.
  */
 async function packDeclaresStrict(owner: BrainEngine | undefined): Promise<boolean> {
   return (await ownerPackMeasurement(owner)).declared.includes('extract_atoms');
@@ -281,7 +282,10 @@ export async function runProtectedExtractAtoms(raw: BrainEngine, permit: WorkerE
   };
   if (b.sourceId === 'default' && source.local_path) return finish('unmigrated_checkout');
   let declared: boolean;
-  try { declared = await packDeclaresStrict(raw); } catch { return finish('pack_unavailable'); }
+  try { declared = await packDeclaresStrict(raw); } catch (error) {
+    if (error instanceof PackChangedError) return { state: 'parked', reason: 'pack_changed_restart_required' };
+    return finish('pack_unavailable');
+  }
   if (!declared) return finish('not_in_active_pack');
 
   let plan = await readPhaseArtifact<AtomsPlan>(raw, b.jobId, artifactFile('extract_atoms', PLAN));
@@ -367,6 +371,10 @@ export async function runProtectedExtractAtoms(raw: BrainEngine, permit: WorkerE
         // the settled estimate commit together, immediately before the call.
         const gate = await raw.transaction(async tx => {
           await guard.fence(tx, phase);
+          // The pack that admitted this run must still be the live pack (no paid call on a stale baseline).
+          try { await packDeclaresStrict(raw); } catch (error) {
+            return { kind: 'pack' as const, reason: error instanceof PackChangedError ? 'pack_changed_restart_required' : 'pack_unavailable' };
+          }
           const snapshot = await tx.readPageSnapshot(item.slug, { sourceId: b.sourceId });
           if (!snapshot || snapshot.page.content_hash !== item.contentHash) return { kind: 'superseded' as const };
           if (isPrivatePage(snapshot.page.frontmatter)) return { kind: 'withheld' as const };
@@ -388,6 +396,7 @@ export async function runProtectedExtractAtoms(raw: BrainEngine, permit: WorkerE
           await settleSpend(tx, b, estimateUsd, settings.model);
           return { kind: 'disclose' as const, revision: snapshot.revision, prompt, user, estimateUsd };
         });
+        if (gate.kind === 'pack') return { state: 'parked', reason: gate.reason };
         if (gate.kind === 'budget' || gate.kind === 'unpriced') { counts.budgetExhausted = true; continue; }
         if (gate.kind === 'superseded' || gate.kind === 'withheld') done = await record(item, { ...base, state: gate.kind }, null);
         else if (gate.kind === 'withheld_fence' || gate.kind === 'attempt_bound') {
@@ -471,7 +480,9 @@ export async function runProtectedExtractAtoms(raw: BrainEngine, permit: WorkerE
  * any frozen publication is still pending. `complete` requires every frozen
  * atom page to hold its exact committed native receipt, every zero-yield or
  * tombstoned item to hold its checkpoint, and discovery to find no remaining
- * work now. A pack skip is re-checked against the current pack.
+ * work now. A pack skip holds only while a fresh read of the live pack equals
+ * the owner's baseline and that pack does not declare extract_atoms (a later
+ * declaration, a pack change or an unreadable pack makes it false).
  */
 export async function verifyProtectedExtractAtoms(tx: BrainEngine, b: Readonly<WorkerExecutionBinding>,
   owner?: BrainEngine): Promise<boolean> {

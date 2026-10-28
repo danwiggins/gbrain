@@ -50,7 +50,12 @@ export async function legacyCycleCheckoutInputs(data: Record<string, unknown>,
   return { sourceBound: data.source_id !== undefined && data.source_id !== null, inputRepoPath,
     configRepoPath: inputRepoPath === null ? (await config.getConfig('sync.repo_path')) ?? null : null };
 }
-/** The handler's effective checkout: a bound source's own non-empty local_path, else the global repo path. */
+/**
+ * The handler's effective checkout: a bound source's own non-empty local_path, else the global repo path.
+ * `sourceBound` differs from the handler's old truthiness test only for '' / 0 / false, which the handler
+ * dead-letters (invalid source_id) and protected admission refuses before this runs; '' local_path → null
+ * is the handler's existing normalization.
+ */
 export function legacyCycleBrainDir(inputs: CycleCheckoutInputs, sourceLocalPath: string | null): string | null {
   return inputs.sourceBound ? (sourceLocalPath || null) : (inputs.inputRepoPath ?? inputs.configRepoPath);
 }

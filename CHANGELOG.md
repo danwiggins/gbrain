@@ -20,9 +20,11 @@ Protected autopilot-cycle jobs now record proven skips for lint, backlinks,
 sync, synthesize, extract, patterns, synthesize_concepts, enrich_thin, skillopt
 and drift. These phases join the pause allow list a cycle job's adapters need.
 A cycle job is still claimed only when every cycle phase is allowed, and
-`gbrain doctor` names the missing phases while paused. A checkout,
-synthesize_concepts in the active pack, or an enabled enrich_thin/skillopt/drift
-keeps such jobs parked; it is not run.
+`gbrain doctor` names the missing phases while paused. Such jobs stay parked
+when the active pack cannot be resolved, when it changed since the worker
+started (restart the worker), when the source has a checkout, when the pack
+declares synthesize_concepts, or when enrich_thin, skillopt or drift is
+enabled; the work is not run. Doctor lists parked protected jobs by reason.
 
 To qualify this candidate, use the isolated downstream build and test procedures.
 Do not use an upstream install/update command to promote it or treat these source

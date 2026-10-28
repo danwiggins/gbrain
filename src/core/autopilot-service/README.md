@@ -243,28 +243,39 @@ insert-once as the generation's outcome.
 | Phases | Disposition | Measured condition |
 |---|---|---|
 | lint, backlinks, sync, synthesize, extract, patterns | `no_brain_dir` | The legacy handler's checkout for this job is null, and the bound source has no `local_path`. The handler's inputs come from `legacyCycleCheckoutInputs`, which jobs.ts uses too: a source-bound input means the source's `local_path`; otherwise the input's `repoPath`, else `sync.repo_path`. |
-| synthesize_concepts | `not_in_active_pack` | The owner's pack measurement (identity, manifest digests, declared phases) exists and does not declare the phase. It is resolved by the cycle pack gate's own resolver (`resolveCyclePack`: file-plane config and env; the DB-plane `schema_pack` key is not a tier of that gate). It is bound once per raw engine and frozen for the runtime's life. An unresolvable pack is not proof; the legacy gate maps it to "not declared". |
+| synthesize_concepts | `not_in_active_pack` | The owner's pack measurement (identity, manifest digests, declared phases) exists and does not declare the phase. It is resolved by the cycle pack gate's own resolver (`resolveCyclePack`: file-plane config and env; the DB-plane `schema_pack` key is not a tier of that gate). The measurement taken at first use is the runtime's baseline. Every gate and every verification also re-reads the live pack: if the two differ, the adapter parks (`pack_changed_restart_required`) and the verifier returns false, until the worker restarts. An unresolvable pack is not proof; the legacy gate maps it to "not declared". |
 | enrich_thin, skillopt, drift | `disabled` | The enable key, read with `getConfig` exactly as the wrapper reads it, is OFF under the phase's own predicate (`cycle/phase-gates.ts`). `getConfig` reads only the DB config table; there is no env, file or source layer. |
 
-- `extract_atoms`' pack gate reads the same owner measurement
-  (`ownerPackMeasurement`), so the two pack-gated adapters can never see
-  different packs within one runtime.
+- `extract_atoms`' pack gate reads the same baseline-plus-live check
+  (`ownerPackMeasurement`) at its gate and again inside the transaction before
+  every new paid call. Neither pack-gated adapter acts on a pack other than the
+  live one, and none acts on a baseline the live pack no longer matches.
 - Every measurement that is recorded is taken inside the permit-checked
   transaction. The verifier accepts only a record whose measurement proves the
   skip, and measures again in the completion transaction. A pack record must
   equal the owner's current measurement exactly.
-- Pause: a cycle job is claimed only when `allow_phases` covers every cycle
-  phase. That claim rule is unchanged. The skip phases are now planned adapter
-  phases too, so an operator who unpauses one phase at a time must allow lint,
-  backlinks, sync and extract along with extract_facts before a pump runs any
-  adapter. Doctor's paused message lists the cycle phases still missing. A checkout, pack declaration or
-  enable key that appears later makes the phase unproven.
+- A checkout, a pack declaration, a pack change or an enable key that appears
+  later makes the phase unproven.
+- Pause: a paused worker never makes a fresh claim of a cycle job unless
+  `allow_phases` covers every cycle phase (claim-time parking, unchanged).
+  Doctor's paused message lists the cycle phases still missing. The pump's own
+  pause check is defense in depth for an already-claimed job. It requires every
+  planned adapter phase to be allowed, which now includes the skip phases (lint,
+  backlinks, sync and extract alongside extract_facts on a source plan).
 - When a planned skip phase's condition does not hold, the phase is real work
   that is not migrated. The pump parks the job before any adapter runs, with
   reason `<phase>_checkout_present`, `<phase>_declared_by_pack`,
-  `<phase>_pack_unresolved` or `<phase>_enabled`. Nothing is recorded and no
-  attempt is consumed. Turning such a phase on is a later adapter's job, not a
-  config flip.
+  `<phase>_pack_unresolved`, `<phase>_pack_changed_restart_required` or
+  `<phase>_enabled`. Nothing is recorded and no attempt is consumed. The job
+  is released `delayed` for 60 s on every claim, and doctor `autopilot_pause`
+  warns with the parked jobs grouped by name and reason. Turning such a phase
+  on is a later adapter's job, not a config flip.
+- Liveness compared with the legacy cycle: on a checkout-backed source the
+  legacy cycle ran its filesystem phases. Here the job parks at
+  `lint_checkout_present`. With an unresolvable pack the legacy cycle treated
+  the pack phases as "not declared" and ran everything else. Here the
+  whole-plan job parks at `synthesize_concepts_pack_unresolved` before
+  extract_facts runs.
 - `drift` is not in the deployed-pin census: the phase was wired into the cycle
   after that pin. Default OFF (`dream.drift.enabled`), and its skip does not
   depend on a checkout. Enabled, it is real work: up to `max_per_cycle` paid

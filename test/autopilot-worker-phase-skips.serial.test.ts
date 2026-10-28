@@ -43,6 +43,7 @@ import { resolveAutopilotPause, type AutopilotPauseState } from '../src/core/aut
 import { computeAutopilotPauseCheck } from '../src/commands/doctor/checks/autopilot-pause.ts';
 import { MinionWorker } from '../src/core/minions/worker.ts';
 import { registerBuiltinHandlers } from '../src/commands/jobs.ts';
+import { withCoordinatedWrite } from '../src/core/persistence/context.ts';
 import { deploymentRuntime } from '../src/core/persistence/deployment-runtime.ts';
 import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
 import { registerLocalWriter } from '../src/core/persistence/identity.ts';
@@ -53,6 +54,7 @@ import { __setChatTransportForTests, __setEmbedTransportForTests } from '../src/
 const BACKEND = process.env.GBRAIN_TEST_PHASE_BACKEND === 'postgres' ? 'postgres' : 'pglite';
 const SINCE = '2026-10-28T00:00:00.000Z';
 const CONCEPTS_PACK = 'synthetic-atoms-and-concepts';
+const NO_LENS_PACK = 'synthetic-no-lens-phases';
 const CHECKOUT = ['lint', 'backlinks', 'sync', 'synthesize', 'extract', 'patterns'] as const;
 const FLAGS = { enrich_thin: 'cycle.enrich_thin.enabled', skillopt: 'cycle.skillopt.enabled', drift: 'dream.drift.enabled' } as const;
 const pauseOf = (allow_phases: string[]) => resolveAutopilotPause({ engine: BACKEND,
@@ -65,6 +67,8 @@ let chatCalls = 0; let embedCalls = 0;
 let checkoutDir: string; let checkoutSource: string; let restorePacks: () => void;
 /** Test seam over the owner pack source: null = resolve fresh per call (packs switch by env here). */
 let packHook: (() => Promise<PackMeasurement>) | null = null;
+/** When set, the REAL production owner source (resolved once, frozen) is the bound baseline. */
+let ownerBaseline: (() => Promise<PackMeasurement>) | null = null;
 const priorEnv = { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY, GBRAIN_SCHEMA_PACK: process.env.GBRAIN_SCHEMA_PACK,
   GBRAIN_SKILLS_DIR: process.env.GBRAIN_SKILLS_DIR };
 const pool = Array.from({ length: 6 }, () => `skip-${randomUUID().replaceAll('-', '').slice(0, 16)}`);
@@ -86,7 +90,7 @@ beforeAll(async () => {
   process.env.ANTHROPIC_API_KEY = 'synthetic-no-network';
   __setChatTransportForTests(async () => { chatCalls++; throw new Error('no provider call is expected in skip adapters'); });
   __setEmbedTransportForTests(async () => { embedCalls++; throw new Error('no embedding call is expected in skip adapters'); });
-  restorePacks = installSyntheticPacks({ [CONCEPTS_PACK]: ['extract_atoms', 'synthesize_concepts'] });
+  restorePacks = installSyntheticPacks({ [CONCEPTS_PACK]: ['extract_atoms', 'synthesize_concepts'], [NO_LENS_PACK]: [] });
   checkoutDir = mkdtempSync(join(tmpdir(), 'gbrain-d2-checkout-'));
   checkoutSource = `skip-co-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
@@ -98,7 +102,7 @@ beforeAll(async () => {
   bindWorkerExtractionPump(engine, createWorkerExtractionPump(engine, {} as never, {} as never));
   bindWorkerPhasePump(engine, createWorkerPhasePump(engine, { config, credential: {
     async prepare() {}, current: clientId => { const b = bearers.get(clientId); if (!b) throw new Error('unknown client'); return b; } } }));
-  bindProtectedPackSource(engine, () => packHook ? packHook() : measureCyclePack());
+  bindProtectedPackSource(engine, () => packHook ? packHook() : ownerBaseline ? ownerBaseline() : measureCyclePack());
   bindWorkerTaskCompletion(engine, createWorkerCompletionVerifier(engine, brainId));
 }, 120_000);
 afterAll(async () => {
@@ -115,7 +119,7 @@ afterAll(async () => {
 beforeEach(async () => {
   await engine.executeRaw('DELETE FROM minion_jobs');
   await engine.executeRaw('DELETE FROM config WHERE key=ANY($1::text[])', [[...Object.values(FLAGS), 'sync.repo_path']]);
-  chatCalls = 0; embedCalls = 0; process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; packHook = null;
+  chatCalls = 0; embedCalls = 0; process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; packHook = null; ownerBaseline = null;
 });
 
 let poolNext = 0;
@@ -454,31 +458,105 @@ test('doctor: phase readiness lists verified vs unverified phases per protected 
     + `autopilot-global-maintenance 0/${MAINTENANCE_PHASES.length}; protected completion never stamps freshness`);
 });
 
-test('interleaving: a pack switch between the preflight and the permit-checked measurement parks; a later switch voids the proof', async () => {
+test('interleaving: the live pack changing between the preflight and the permit-checked read parks; a later change voids the proof', async () => {
   process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; const A = await measureCyclePack();
   process.env.GBRAIN_SCHEMA_PACK = CONCEPTS_PACK; const B = await measureCyclePack();
   process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK;
   expect(A.declared).toEqual(['extract_atoms']); expect(B.declared).toContain('synthesize_concepts');
   const f = await fixture('default');
-  // Preflight sees A (skip holds); the adapter's in-transaction measurement sees B.
-  let calls = 0; packHook = async () => (calls++ === 0 ? A : B);
+  // Baseline A throughout; the LIVE pack switches to B on the 3rd read: preflight (1), extract_atoms' gate (2),
+  // then synthesize_concepts' read inside its permit-checked transaction (3).
+  let calls = 0; packHook = async () => { if (++calls === 3) process.env.GBRAIN_SCHEMA_PACK = CONCEPTS_PACK; return A; };
   const { job, token, control } = await f.claim({});
-  expect(await control.runPhases(job.id, token)).toMatchObject({ state: 'parked', reason: 'synthesize_concepts_declared_by_pack' });
-  expect(calls).toBe(3); // preflight (A), extract_atoms' gate (B), synthesize_concepts in-transaction (B)
+  expect(await control.runPhases(job.id, token)).toMatchObject({ state: 'parked', reason: 'synthesize_concepts_pack_changed_restart_required' });
+  expect(calls).toBe(3);
   const b = await bindingOf(job.id);
   expect(await outcomeOf(job.id, 'synthesize_concepts', b.generation)).toBeNull(); // A's skip was never recorded
-  // Recorded under A, then the owner's measurement changes (B, or A at another manifest version): not proven.
-  packHook = async () => A;
+  // Recorded under A; then the live pack or the baseline changes: not proven.
+  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; packHook = async () => A;
   const second = await f.claim({});
   expect((await second.control.runPhases(second.job.id, second.token)).state).toBe('completed');
   const b2 = await bindingOf(second.job.id);
   expect((await outcomeOf(second.job.id, 'synthesize_concepts', b2.generation))?.measured).toEqual({ gate: 'pack', pack: A });
-  packHook = async () => B;
+  process.env.GBRAIN_SCHEMA_PACK = CONCEPTS_PACK;
   expect(await verify('synthesize_concepts', b2)).toBe(false);
+  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK;
   packHook = async () => ({ ...A, manifestSha8: 'ffffffff' });
   expect(await verify('synthesize_concepts', b2)).toBe(false);
   packHook = async () => A;
   expect(await verify('synthesize_concepts', b2)).toBe(true);
+}, 120_000);
+
+test('production owner source (resolved once, frozen): a mid-runtime pack switch parks new jobs and voids proofs, both directions', async () => {
+  const f = await fixture('default');
+  // Direction 1: baseline declares extract_atoms only; the live pack later declares no lens phase at all.
+  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; ownerBaseline = ownerPackSource();
+  const one = await f.claim({});
+  expect((await one.control.runPhases(one.job.id, one.token)).state).toBe('completed');
+  const b1 = await bindingOf(one.job.id);
+  expect(await verify('synthesize_concepts', b1)).toBe(true);
+  process.env.GBRAIN_SCHEMA_PACK = NO_LENS_PACK;
+  expect(await verify('synthesize_concepts', b1)).toBe(false); // stale baseline: not proof
+  const parked = await f.claim({});
+  expect(await parked.control.runPhases(parked.job.id, parked.token)).toMatchObject({ state: 'parked',
+    reason: 'synthesize_concepts_pack_changed_restart_required' });
+  expect(await artifacts(parked.job.id)).toEqual([]); expect(chatCalls).toBe(0);
+  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK;
+  expect(await verify('synthesize_concepts', b1)).toBe(true);
+  // Direction 2 (a restart: new baseline): no lens phase declared, then the live pack declares both.
+  process.env.GBRAIN_SCHEMA_PACK = NO_LENS_PACK; ownerBaseline = ownerPackSource();
+  const two = await f.claim({});
+  const ran = await two.control.runPhases(two.job.id, two.token);
+  expect(ran.phases).toContainEqual({ phase: 'extract_atoms', state: 'ran', disposition: 'not_in_active_pack' });
+  expect(ran.phases).toContainEqual({ phase: 'synthesize_concepts', state: 'ran', disposition: 'not_in_active_pack' });
+  const b2 = await bindingOf(two.job.id);
+  expect(await verify('extract_atoms', b2)).toBe(true); expect(await verify('synthesize_concepts', b2)).toBe(true);
+  for (const live of [CONCEPTS_PACK, 'synthetic-missing-pack']) {
+    process.env.GBRAIN_SCHEMA_PACK = live; // a later declaration, or an unreadable pack
+    expect(await verify('extract_atoms', b2)).toBe(false); expect(await verify('synthesize_concepts', b2)).toBe(false);
+  }
+  process.env.GBRAIN_SCHEMA_PACK = NO_LENS_PACK;
+  expect(await verify('extract_atoms', b2)).toBe(true); expect(await verify('synthesize_concepts', b2)).toBe(true);
+}, 120_000);
+
+test('checkout inputs: the values the shared helper reads differently are unreachable (legacy dead-letters them, protected input refuses them)', async () => {
+  const handlers = new Map<string, (job: any) => Promise<any>>();
+  await registerBuiltinHandlers({ register(name: string, fn: (job: any) => Promise<any>) { handlers.set(name, fn); } } as never, engine, { quiet: true });
+  const legacy = handlers.get('autopilot-cycle')!;
+  for (const source_id of ['', 0, false, 'Not A Valid Id!']) {
+    // Validation precedes any use of the checkout inputs: '' / 0 / false never reach legacyCycleBrainDir as "bound".
+    await expect(legacy({ id: 1, data: { source_id }, signal: new AbortController().signal })).rejects.toThrow(/invalid source_id/);
+  }
+  const f = await fixture();
+  for (const source_id of [null, '', 0, false]) {
+    const outcome = await f.claim({ source_id }).then(({ job, token, control }) => control.runPhases(job.id, token))
+      .then(() => 'ran', (error: { code?: string }) => error?.code ?? 'refused');
+    expect({ source_id, outcome }).not.toEqual({ source_id, outcome: 'ran' }); // never a source_id the binding did not admit
+    await engine.executeRaw('DELETE FROM minion_jobs');
+  }
+});
+
+test('liveness: a refused job backs off (delayed 60 s, no attempt, no re-claim spin) and doctor reports it by reason', async () => {
+  const f = await fixture(checkoutSource);
+  const job = await f.schedule();
+  const row = await runWorker(f.control, job.id);
+  expect(row).toMatchObject({ status: 'delayed', attempts_made: 0 });
+  const timing = async () => (await engine.executeRaw<{ wait_s: number | string; started: number; trail: number }>(
+    `SELECT extract(epoch from delay_until - now()) AS wait_s, attempts_started AS started, jsonb_array_length(stacktrace) AS trail
+       FROM minion_jobs WHERE id=$1`, [job.id]))[0];
+  const first = await timing();
+  expect(Number(first.wait_s)).toBeGreaterThan(50);
+  // A second worker for 1.5 s: the delayed row is not claimed again (no hot loop).
+  const daemon = new MinionWorker(deploymentRuntime(engine), { workerControl: f.control, queue: 'default', concurrency: 1,
+    pollInterval: 10, healthCheckInterval: 0, stalledInterval: 100000 });
+  await registerBuiltinHandlers(daemon, deploymentRuntime(engine), { quiet: true });
+  const running = daemon.start(); await Bun.sleep(1500); daemon.stop(); await running;
+  const later = await timing();
+  expect({ started: later.started, trail: later.trail }).toEqual({ started: first.started, trail: first.trail });
+  const check = await computeAutopilotPauseCheck(engine, { config: { engine: BACKEND } as GBrainConfig });
+  expect(check.status).toBe('warn');
+  expect(check.message).toContain('Parked protected jobs by reason: autopilot-cycle:lint_checkout_present=1.');
+  expect(check.details?.parked_by_reason).toEqual({ 'autopilot-cycle:lint_checkout_present': 1 });
 }, 120_000);
 
 test('config equivalence: the proof and the legacy wrapper decide the same for every value, read through engine.getConfig', async () => {
@@ -525,3 +603,27 @@ test('doctor: a paused message names the allow_phases a cycle job needs to run a
   expect(paused.message).toContain(`autopilot-cycle jobs run only when allow_phases covers every cycle phase; missing ${missing.length}: ${missing.join(',')}.`);
   expect(paused.details?.cycle_allow_phases_missing).toEqual(missing);
 });
+
+test('extract_atoms never makes a paid call on a stale baseline: the live pack is re-read inside each pre-call transaction', async () => {
+  const f = await fixture('default');
+  await engine.setConfig('models.dream.extract_atoms', 'anthropic:claude-haiku-4-5');
+  const body = 'Synthetic meeting notes about weekly check-ins and pricing reviews. '.repeat(10);
+  await engine.transaction(tx => withCoordinatedWrite(tx, ['default'], () => tx.putPage('meetings/d2-stale-pack',
+    { type: 'meeting', title: 'd2', compiled_truth: body, timeline: '', frontmatter: {} }, { sourceId: 'default' })));
+  // Baseline A (declares extract_atoms); reads: preflight (1), atoms' gate (2), the first pre-call transaction (3).
+  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK; const A = await measureCyclePack();
+  let calls = 0; packHook = async () => { if (++calls === 3) process.env.GBRAIN_SCHEMA_PACK = NO_LENS_PACK; return A; };
+  const { job, token, control } = await f.claim({});
+  expect(await control.runPhases(job.id, token)).toMatchObject({ state: 'parked', reason: 'pack_changed_restart_required' });
+  expect(calls).toBe(3); expect(chatCalls).toBe(0);
+  const files = await artifacts(job.id);
+  expect(files.some(n => n.includes('extract_atoms.plan'))).toBe(true); // the plan was frozen before the gate tx
+  expect(files.some(n => n.includes('extract_atoms.attempt'))).toBe(false); // no attempt marker: nothing disclosed
+  // The live pack changing before extract_atoms' own gate (read 2): parked before any plan or provider work.
+  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK;
+  calls = 0; packHook = async () => { if (++calls === 2) process.env.GBRAIN_SCHEMA_PACK = NO_LENS_PACK; return A; };
+  const early = await f.claim({});
+  expect(await early.control.runPhases(early.job.id, early.token)).toMatchObject({ state: 'parked', reason: 'pack_changed_restart_required' });
+  expect((await artifacts(early.job.id)).some(n => n.includes('extract_atoms.'))).toBe(false);
+  expect(chatCalls).toBe(0);
+}, 120_000);

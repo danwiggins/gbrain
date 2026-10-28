@@ -48,7 +48,7 @@ const DISPOSITION = { checkout: 'no_brain_dir', pack: 'not_in_active_pack', flag
 
 export type SkipMeasurement =
   | { gate: 'checkout'; sourceBound: boolean; sourceLocalPath: string | null; inputRepoPath: string | null; configRepoPath: string | null }
-  | { gate: 'pack'; pack: PackMeasurement | null }
+  | { gate: 'pack'; pack: PackMeasurement | null; changed?: true }
   | { gate: 'flag'; key: string; value: string | null };
 export interface SkipOutcome extends PhaseHeader { disposition: string; measured: SkipMeasurement; }
 
@@ -66,22 +66,29 @@ export function ownerPackSource(): PackSource {
   return () => (once ??= measureCyclePack().then(m => Object.freeze({ ...m, declared: Object.freeze([...m.declared]) as string[] }),
     (error: unknown) => { once = undefined; throw error; }));
 }
+/** The live pack no longer equals the owner's baseline: nothing pack-gated may run until the worker restarts. */
+export class PackChangedError extends OperationError {
+  constructor() { super('pack_changed_restart_required', 'The active schema pack changed since the protected runtime resolved it; restart the worker.'); }
+}
+const canonical = (m: PackMeasurement): PackMeasurement => ({ identity: m.identity, manifestSha8: m.manifestSha8,
+  aliasClosureHash: m.aliasClosureHash, declared: [...m.declared].sort() });
 /**
- * The ONE strict protected pack read (extract_atoms' gate and synthesize_concepts' proof): the owner's bound
- * measurement. Throws when no source is bound or the pack cannot be resolved; never "not declared" by default.
+ * The ONE strict protected pack read (extract_atoms' gate and synthesize_concepts' proof). The owner's bound
+ * measurement is the BASELINE; every call also re-reads the live pack (measureCyclePack) and returns the
+ * baseline only when the two are identical. Throws when no source is bound or the pack cannot be resolved
+ * (never "not declared" by default) and PackChangedError when the live pack differs from the baseline.
  */
 export async function ownerPackMeasurement(owner: BrainEngine | undefined): Promise<PackMeasurement> {
   const source = owner && packSources.get(owner);
   if (!source) throw new OperationError('pack_unavailable', 'No owner-bound schema pack measurement is installed.');
-  return source();
+  const baseline = canonical(await source());
+  const live = canonical(await measureCyclePack());
+  if (stableJson(live) !== stableJson(baseline)) throw new PackChangedError();
+  return baseline;
 }
 async function measurePack(owner: BrainEngine | undefined): Promise<SkipMeasurement> {
-  const source = owner && packSources.get(owner);
-  if (!source) return { gate: 'pack', pack: null };
-  try {
-    const m = await source();
-    return { gate: 'pack', pack: { identity: m.identity, manifestSha8: m.manifestSha8, aliasClosureHash: m.aliasClosureHash, declared: [...m.declared].sort() } };
-  } catch { return { gate: 'pack', pack: null }; }
+  try { return { gate: 'pack', pack: await ownerPackMeasurement(owner) }; }
+  catch (error) { return error instanceof PackChangedError ? { gate: 'pack', pack: null, changed: true } : { gate: 'pack', pack: null }; }
 }
 
 async function measure(phase: SkipPhase, db: BrainEngine, b: Readonly<WorkerExecutionBinding>,
@@ -113,6 +120,7 @@ export function skipRefusal(phase: SkipPhase, m: SkipMeasurement | null | undefi
     return legacyCycleBrainDir(m, m.sourceLocalPath) !== null || m.sourceLocalPath ? `${phase}_checkout_present` : null;
   }
   if (m.gate === 'pack') {
+    if (m.changed === true && m.pack === null && exactKeys(m, ['gate', 'pack', 'changed'])) return `${phase}_pack_changed_restart_required`;
     if (!exactKeys(m, ['gate', 'pack'])) return malformed;
     if (m.pack === null) return `${phase}_pack_unresolved`;
     const p = m.pack;

@@ -33,6 +33,16 @@ async function phaseReadiness(): Promise<{ details: Record<string, unknown> | nu
   }
 }
 
+/** Protected jobs released as parked (WorkerTaskParkedError), by job name and bounded reason. */
+async function parkedByReason(engine: BrainEngine): Promise<Record<string, number> | null> {
+  try {
+    const rows = await engine.executeRaw<{ name: string; reason: string; n: number | string }>(
+      `SELECT name, substring(error_text from 'Protected native task parked: ([a-z0-9_-]+)') AS reason, count(*) AS n
+         FROM minion_jobs WHERE status='delayed' AND error_text LIKE 'Protected native task parked: %' GROUP BY 1,2 ORDER BY 1,2`);
+    return Object.fromEntries(rows.map(r => [`${r.name}:${r.reason}`, Number(r.n)]));
+  } catch { return null; }
+}
+
 export async function computeAutopilotPauseCheck(
   engine: BrainEngine | null,
   opts: { config?: GBrainConfig | null } = {},
@@ -52,13 +62,21 @@ export async function computeAutopilotPauseCheck(
     }
   }
   const readiness = await phaseReadiness();
+  // Parked protected work stays visible in every state (never a silent loop).
+  const byReason = engine ? await parkedByReason(engine) : null;
+  const parkedReasons = byReason && Object.keys(byReason).length
+    ? ` Parked protected jobs by reason: ${Object.entries(byReason).map(([k, n]) => `${k}=${n}`).join(', ')}.` : '';
   const ignored = ignoredDbKeys.length
     ? ` DB-plane key(s) ${ignoredDbKeys.join(', ')} are IGNORED: the pause control is file-plane only (config.json autopilot.pause).`
     : '';
   if (state.state === 'running') {
     return ignored
-      ? { name: 'autopilot_pause', status: 'warn', message: `${formatAutopilotPause(state)}.${ignored}`, details: { state: 'running', ignored_db_keys: ignoredDbKeys, phase_verifiers: readiness.details } }
-      : { name: 'autopilot_pause', status: 'ok', message: formatAutopilotPause(state), details: { state: 'running', phase_verifiers: readiness.details } };
+      ? { name: 'autopilot_pause', status: 'warn', message: `${formatAutopilotPause(state)}.${ignored}${parkedReasons}`,
+        details: { state: 'running', ignored_db_keys: ignoredDbKeys, phase_verifiers: readiness.details, parked_by_reason: byReason } }
+      : parkedReasons
+        ? { name: 'autopilot_pause', status: 'warn', message: `${formatAutopilotPause(state)}.${parkedReasons}`,
+          details: { state: 'running', phase_verifiers: readiness.details, parked_by_reason: byReason } }
+        : { name: 'autopilot_pause', status: 'ok', message: formatAutopilotPause(state), details: { state: 'running', phase_verifiers: readiness.details, parked_by_reason: byReason } };
   }
   const count = parked
     ? ` Parked autopilot jobs: ${parked.total}${parked.total ? ` (${Object.entries(parked.byName).map(([n, c]) => `${n}=${c}`).join(', ')})` : ''}, reason=${AUTOPILOT_PAUSE_PARK_REASON}; waiting rows are untouched and resume on unpause + restart.`
@@ -77,12 +95,13 @@ export async function computeAutopilotPauseCheck(
     ...(state.state === 'paused' ? { since: state.since, reason: state.reason } : { error: state.error }),
     ...(ignoredDbKeys.length ? { ignored_db_keys: ignoredDbKeys } : {}),
     phase_verifiers: readiness.details,
+    parked_by_reason: byReason,
   };
   return {
     name: 'autopilot_pause',
     // A paused engine is never "healthy": warn while paused, fail when the control is invalid.
     status: state.state === 'invalid' ? 'fail' : 'warn',
-    message: `${formatAutopilotPause(state, parked?.total)}.${count}${ignored}${cycleNeeds}${readiness.summary}`,
+    message: `${formatAutopilotPause(state, parked?.total)}.${count}${ignored}${cycleNeeds}${parkedReasons}${readiness.summary}`,
     details,
   };
 }
