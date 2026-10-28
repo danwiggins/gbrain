@@ -16,6 +16,14 @@ scheduled maintenance and recovery artifacts; retained clone capacity is account
 without blocking subsequent qualified publication. Deployment must still pass the
 writer, identity, database and recovery gates recorded by the wrapper project.
 
+Protected autopilot-cycle jobs now record proven skips for lint, backlinks,
+sync, synthesize, extract, patterns, synthesize_concepts, enrich_thin, skillopt
+and drift. These phases join the pause allow list a cycle job's adapters need.
+A cycle job is still claimed only when every cycle phase is allowed, and
+`gbrain doctor` names the missing phases while paused. A checkout,
+synthesize_concepts in the active pack, or an enabled enrich_thin/skillopt/drift
+keeps such jobs parked; it is not run.
+
 To qualify this candidate, use the isolated downstream build and test procedures.
 Do not use an upstream install/update command to promote it or treat these source
 changes as approval to issue production credentials.
