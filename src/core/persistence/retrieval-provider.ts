@@ -8,7 +8,8 @@ import { OperationError } from '../ops/contract.ts';
  * This binds the requested/resolved native route; it is not vendor attestation.
  * The gateway has no embedding fallback chain. Every subbatch gets the exact
  * captured provider:model and dimensions, including after async scheduling. */
-export function nativeMaintenanceEmbedding(prepared: Pick<ProjectionSnapshot, 'embeddingModel' | 'embeddingDimensions'>) {
+export function nativeMaintenanceEmbedding(prepared: Pick<ProjectionSnapshot, 'embeddingModel' | 'embeddingDimensions'>,
+  hooks: { beforeSend?: (texts: number) => Promise<void> } = {}) {
   const tracker = getCurrentBudgetTracker();
   if (!tracker) throw new OperationError('maintenance_job_budget_required', 'Maintenance provider work requires the existing source-job budget scope.');
   const model = getEmbeddingModel(), dimensions = getEmbeddingDimensions();
@@ -37,7 +38,7 @@ export function nativeMaintenanceEmbedding(prepared: Pick<ProjectionSnapshot, 'e
       options.abortSignal?.throwIfAborted();
       const batch = texts.slice(offset, offset + 100);
       const result = await embed(batch, { embeddingModel: model, dimensions,
-        inputType: 'document', maxRetries: 0, splitOnTokenLimit: false, abortSignal: options.abortSignal });
+        inputType: 'document', maxRetries: 0, splitOnTokenLimit: false, beforeSend: hooks.beforeSend, abortSignal: options.abortSignal });
       verify();
       if (result.length !== batch.length || result.some(vector => vector.length !== dimensions
         || Array.from(vector).some(value => !Number.isFinite(value)))) {

@@ -1915,6 +1915,8 @@ export interface EmbedOpts {
   dimensions?: number;
   /** false: a token-limit rejection throws instead of re-sending halves (budgeted maintenance). */
   splitOnTokenLimit?: boolean;
+  /** Awaited before EVERY provider send (each pre-split sub-batch); a throw stops before that send. */
+  beforeSend?: (texts: number) => Promise<void>;
 }
 
 export async function embed(texts: string[], opts?: EmbedOpts): Promise<Float32Array[]> {
@@ -2000,6 +2002,7 @@ export async function embed(texts: string[], opts?: EmbedOpts): Promise<Float32A
   let _embedThrew = false;
   try {
     for (const batch of batches) {
+      await opts?.beforeSend?.(batch.length);
       const result = await embedSubBatch(batch, model, providerOpts, expected, recipe, modelId, opts);
       allEmbeddings.push(...result);
     }
