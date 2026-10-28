@@ -659,6 +659,11 @@ test('propose_takes: per-attempt guard admits only the settled two attempts; tru
     .rejects.toMatchObject({ code: 'budget_exhausted' });
   await expect(proposeAttemptGuard(bytes, costForUsage(MODEL, bytes, 2048, 'chat')!, undefined)({ operation: 'x', kind: 'chat', model: MODEL, maxOutputTokens: 4096 }))
     .rejects.toMatchObject({ code: 'budget_exhausted' });
+  // A zero-priced (local) model: the attempt count alone bounds it to the two settled attempts.
+  const free = proposeAttemptGuard(bytes, 0, undefined);
+  await free({ operation: 'x', kind: 'chat', model: 'ollama:llama3', maxOutputTokens: 2048 });
+  await free({ operation: 'x', kind: 'chat', model: 'ollama:llama3', maxOutputTokens: 4096 });
+  await expect(free({ operation: 'x', kind: 'chat', model: 'ollama:llama3', maxOutputTokens: 4096 })).rejects.toMatchObject({ code: 'budget_exhausted' });
   // Integration: a truncated answer is retried exactly once (two guarded attempts), then recorded malformed (never tombstoned).
   await seedPage('notes/a', '# A\n\nPROPOSE-TWO first page.');
   const f = await fixture();
