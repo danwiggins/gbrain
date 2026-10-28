@@ -48,6 +48,7 @@ import { applyCanonicalFactRows, compileCanonicalFactRows } from '../src/core/pe
 import { runExtractFacts } from '../src/core/cycle/extract-facts.ts';
 import { protectedPageCheckpointKey } from '../src/core/cycle/extract-atoms.ts';
 import { FACTS_PAGE_LIMIT } from '../src/core/autopilot-service/worker-phase-facts.ts';
+import { assertSafeE2eDatabaseUrl } from './helpers/db-guard.ts';
 import { __setChatTransportForTests, __setEmbedTransportForTests, type ChatOpts, type ChatResult } from '../src/core/ai/gateway.ts';
 
 const BACKEND = process.env.GBRAIN_TEST_PHASE_BACKEND === 'postgres' ? 'postgres' : 'pglite';
@@ -77,6 +78,7 @@ function reply(content: string): string {
 }
 
 beforeAll(async () => {
+  if (BACKEND === 'postgres') assertSafeE2eDatabaseUrl(process.env.DATABASE_URL ?? '');
   engine = await createOperatorEngine({ engine: BACKEND } as never);
   await engine.connect(BACKEND === 'postgres' ? { engine: 'postgres', database_url: process.env.DATABASE_URL } as never : { engine: 'pglite' } as never);
   await engine.initSchema();
