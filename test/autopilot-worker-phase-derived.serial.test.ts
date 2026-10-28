@@ -41,6 +41,8 @@ import { withCoordinatedWrite } from '../src/core/persistence/context.ts';
 import { registerLocalWriter } from '../src/core/persistence/identity.ts';
 import { assertSafeE2eDatabaseUrl } from './helpers/db-guard.ts';
 import { installSyntheticPacks } from './helpers/synthetic-schema-pack.ts';
+import { bindProtectedPackSource } from '../src/core/autopilot-service/worker-phase-skips.ts';
+import { measureCyclePack } from '../src/core/cycle/phase-gates.ts';
 import { __setChatTransportForTests, __setEmbedTransportForTests } from '../src/core/ai/gateway.ts';
 
 const BACKEND = process.env.GBRAIN_TEST_PHASE_BACKEND === 'postgres' ? 'postgres' : 'pglite';
@@ -80,6 +82,8 @@ beforeAll(async () => {
   bindWorkerPhasePump(engine, createWorkerPhasePump(engine, { config, credential: {
     async prepare() {}, current: clientId => { const b = bearers.get(clientId); if (!b) throw new Error('unknown client'); return b; } } }));
   bindWorkerTaskCompletion(engine, createWorkerCompletionVerifier(engine, brainId));
+  // The owner's pack measurement (D2): the default source's whole plan proves the synthesize_concepts pack skip with it.
+  bindProtectedPackSource(engine, measureCyclePack);
 }, 120_000);
 afterAll(async () => {
   for (const [key, value] of Object.entries(priorEnv)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }

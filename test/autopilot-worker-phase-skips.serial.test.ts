@@ -306,8 +306,8 @@ test('checkoutless source, freshness plan: four no_brain_dir skips recorded with
   expect(await verify('synthesize', b)).toBe(true);
   expect(await outcomeOf(job.id, 'synthesize', b.generation)).toBeNull();
   expect((await artifacts(job.id)).filter(n => n.includes('.outcome.')).sort()).toEqual(
-    ['backlinks', 'extract', 'extract_facts', 'lint', 'sync'].map(p => `${PHASE_ARTIFACT_PREFIX}${p}.outcome.g${b.generation}.json`));
-  // Partial proof never stamps freshness; recompute_emotional_weight etc. still lack a verifier.
+    ['backlinks', 'extract', 'extract_facts', 'lint', 'recompute_emotional_weight', 'sync'].map(p => `${PHASE_ARTIFACT_PREFIX}${p}.outcome.g${b.generation}.json`));
+  // Partial proof never stamps freshness; consolidate etc. still lack a verifier.
   expect(await sourceConfig(f.sourceId)).toEqual(before); expect(await engine.getConfig('autopilot.last_global_at')).toBe(globalBefore);
   expect(chatCalls).toBe(0); expect(embedCalls).toBe(0); expect(readdirSync(checkoutDir)).toEqual([]);
 }, 120_000);
@@ -437,7 +437,7 @@ test('pause: the pump parks before any skip-adapter write unless every planned a
     expect(await paused.runPhases(job.id, token)).toEqual({ state: 'parked', phases: [], reason: 'autopilot_paused' });
   }
   expect(await artifacts(job.id)).toEqual([]);
-  const allowed = f.port(pauseOf(['lint', 'backlinks', 'sync', 'extract', 'extract_facts']));
+  const allowed = f.port(pauseOf(['lint', 'backlinks', 'sync', 'extract', 'extract_facts', 'recompute_emotional_weight']));
   expect(await allowed.startup({ queue: 'default', registeredNames: ['autopilot-cycle'] })).toMatchObject({ state: 'ready' });
   const result = await allowed.runPhases(job.id, token);
   expect(result.state).toBe('completed');
@@ -451,8 +451,9 @@ test('doctor: phase readiness lists verified vs unverified phases per protected 
   const cycle = coverage.find(c => c.task === 'autopilot-cycle')!;
   expect(cycle.verified).toEqual([...PROTECTED_PHASES]);
   expect(cycle.unverified).toEqual(ALL_PHASES.filter(p => !(PROTECTED_PHASES as readonly string[]).includes(p)));
-  expect(cycle.unverified).toContain('recompute_emotional_weight');
-  expect(SOURCE_FRESHNESS_PHASES.filter(p => cycle.unverified.includes(p))).toEqual(['recompute_emotional_weight']);
+  expect(cycle.unverified).toContain('consolidate');
+  // D3: every source-freshness phase now has a verifier; the required set is still the full superset, so freshness never stamps.
+  expect(SOURCE_FRESHNESS_PHASES.filter(p => cycle.unverified.includes(p))).toEqual([]);
   expect(coverage.find(c => c.task === 'autopilot-global-maintenance')).toEqual(
     { task: 'autopilot-global-maintenance', verified: [], unverified: [...MAINTENANCE_PHASES] });
   const running = await computeAutopilotPauseCheck(engine, { config: { engine: BACKEND } as GBrainConfig });
