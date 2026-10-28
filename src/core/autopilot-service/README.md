@@ -392,3 +392,105 @@ checkout never suppresses them.
   both `resolved_chunk_id` and `ambiguous`, or a resolution to a deleted
   target; `readEdgeResolution` then prefers `resolved_chunk_id`. The protected
   writer is exclusive; switching the legacy writer is an owner decision.
+## Track D4: takes-phase adapters
+
+### Native behaviour measured before building (legacy cycle routes)
+
+These four phases appear in a protected `autopilot-cycle` plan only for the
+`default` source (any other source's plan is the freshness set).
+
+- `consolidate` (cycle/phases/consolidate.ts). **No provider call**: it is
+  deterministic (the "Sonnet synthesis" comments describe a v0.32 TODO that
+  never landed). Brain-wide, not source-scoped: it scans every
+  `(source_id, entity_slug)` bucket of facts with `consolidated_at IS NULL`,
+  `expired_at IS NULL`, `valid_until` NULL or future, `entity_slug` set,
+  `COUNT(*) >= 3`. Per bucket it reads up to 100 active unconsolidated facts
+  (`valid_from DESC, id DESC`, all visibilities, audit rows included), skips
+  the bucket when fewer than 3 or the oldest `valid_from` is under 24h old,
+  clusters greedily by embedding cosine >= 0.85 (facts without an embedding
+  are singletons), and skips the bucket when the entity page is missing. Each
+  cluster of >= 2 becomes one take: claim = highest-confidence fact text,
+  `kind='fact'`, `holder='self'`, weight = mean confidence clamped to [0,1],
+  `since` = earliest valid_from date, source = distinct source_session/source
+  joined (200 chars). It reuses an existing take with the same claim on the
+  page (`kind='fact' AND holder='self'`, any active state) and otherwise
+  INSERTs a takes row directly (`addTakesBatch`, MAX(row_num)+1) and refreshes
+  the reused take's `source` by raw UPDATE. Then it sets `consolidated_at`
+  and `consolidated_into` on every member and writes chronological
+  `valid_until = next.valid_from` with `IS DISTINCT FROM` (it can move or
+  clear an existing bound). Under the writer guard every one of these writes
+  is refused (`takes`/`facts` triggers), and a direct takes row is not in the
+  page's Markdown fence, so the next publication of that page deletes it.
+- `propose_takes` (cycle/propose-takes.ts). One provider call per page (plus
+  one retry at `dream.propose_takes.retry_max_tokens`, default 4096, when the
+  first answer stops on `length` at `dream.propose_takes.max_tokens`, default
+  2048). Off switch `cycle.propose_takes.enabled` (only an explicit falsy value
+  disables). Candidates: the 100 most recently updated live pages of the
+  source (`type <> 'extract_receipt'`), non-empty `compiled_truth`. The cache
+  key is `(source_id, page_slug, sha256(compiled_truth), prompt_version)` in
+  `take_proposals`; a hit costs nothing. The provider receives the WHOLE
+  compiled_truth (private fence rows and private pages included) and the
+  page's takes-fence rows of every holder. Each claim is INSERTed into
+  `take_proposals` with `status='pending'` (user review: `gbrain takes
+  propose --accept N` is the only route to the fence); a well-formed empty
+  answer writes one `status='rejected'` tombstone so the page is a cache hit
+  next time; a malformed answer or provider error writes nothing and retries
+  next cycle. Budget: `cycle.propose_takes.budget_usd` from the file-plane
+  config (default $5), fixed 1500+500 token estimate per page. It also writes
+  an `extract_receipt` page (`takes.proposed`) and an extract rollup.
+- `grade_takes` (cycle/grade-takes.ts). Brain-wide (`listTakes` is not
+  source-scoped): up to 50 unresolved active takes, oldest `since_date` first,
+  skips takes under 6 months old, retrieves evidence by hybrid search
+  (source-scoped, all visibilities), and asks a judge per take; the cache is
+  `take_grade_cache(take_id, prompt_version, judge_model_id,
+  evidence_signature)`. Confidence policy actually in force: the cycle passes
+  no `autoResolve`, and no code reads `cycle.grade_takes.auto_resolve.*`, so
+  **the cycle never resolves a take** (`applied=false` on every verdict); the
+  ensemble path is likewise never enabled from the cycle.
+- `calibration_profile` (cycle/calibration-profile.ts). Owner holder
+  (`emotional_weight.user_holder`) scorecard over all sources; under 5 resolved
+  takes it is a no-write skip (`insufficient_data`). Otherwise several provider
+  calls (voice-gated pattern statements with regenerations, bias tags) and an
+  INSERT of a NEW `calibration_profiles` row on every run (no cache, unbounded
+  growth).
+
+### What this part implements
+
+`consolidate` and `propose_takes` (worker-phase-consolidate.ts,
+worker-phase-propose.ts; native publication helpers in
+worker-phase-native.ts). `grade_takes` and `calibration_profile` have no
+adapter yet (next part): their plans keep the job unverified, so no freshness
+stamps.
+
+- `consolidate` (source-scoped to the bound source; `world`-visibility facts
+  only, audit rows excluded; thresholds unchanged). A plan (eligibility
+  measurement + clusters, each with a reserved request ID) is frozen
+  insert-once in a fenced transaction. Each cluster's take is published as a
+  native `takes_add` under the worker's OAuth principal with receipt digest
+  match. OAuth principals may only write `holder='world'` takes, so the
+  protected take is `kind='fact', holder='world'` (OWNER DECISION, below); an
+  existing same-claim `kind='fact'` take held by `world` or legacy `self` is
+  reused instead. After the committed receipt, one fenced coordinated-write
+  transaction re-checks every member fact, sets `consolidated_at` /
+  `consolidated_into`, and FILLS chronological `valid_until` only where it is
+  NULL (an existing bound is never cleared or moved; kept bounds are recorded).
+  No take `source` refresh (a reused take is not edited). The verifier
+  re-proves each receipt, take row, marker and filled bound, and re-measures
+  eligibility in the completion transaction: any eligible cluster left (new
+  facts, an aged bucket) is unfinished work. `no_eligible` verifies only when
+  the re-measurement is still empty.
+- `propose_takes`. Disabled switch, provider availability and price are
+  measured; `disabled` verifies only while the key still reads disabled;
+  `provider_unavailable`/`provider_unpriced` never verify. The candidate window
+  is frozen in an insert-once plan. Per page, in one fenced transaction
+  immediately before the call: content hash unchanged, cache miss, not private,
+  provider text REBUILT by providerSafeText (D1) with only active
+  `world`-holder fence takes sent for dedup, the cross-job unresolved-attempt
+  bound, the insert-once attempt marker and the SETTLED estimate (UTF-8-byte
+  upper bound for both the call and its one truncation retry). Proposals land
+  `pending` (never accepted), a well-formed empty answer writes the legacy
+  tombstone, spend is reconciled in the same fenced record transaction. The
+  verifier requires every planned page settled, every recorded proposal row
+  still present with its exact cache tuple, and a re-measured window with no
+  page needing a provider call. No `extract_receipt` page is written
+  (not migrated, as in D1).
