@@ -308,10 +308,13 @@ export function parseCurrentAuthOverlay(value: unknown): CurrentAuthOverlay {
  * revocation time is kept, and a credential absent from the restore is recorded
  * (it cannot authenticate). Client revocation mirrors oauth-grants.ts
  * revokeClient: mark deleted and remove its codes and tokens (sessions). */
-export async function applyCurrentAuthOverlay(target: BrainEngine, input: unknown) {
+export async function applyCurrentAuthOverlay(target: BrainEngine, input: unknown,
+  options: { guard?: (tx: BrainEngine) => Promise<void> } = {}) {
   // Schema-qualified: a session search_path can never redirect a revocation.
   const overlay = parseCurrentAuthOverlay(input);
   return target.transaction(async tx => {
+    // The caller's identity proof runs in the SAME session and transaction as the writes.
+    if (options.guard) await options.guard(tx);
     const result = { accessTokensRevoked: [] as string[], accessTokensAbsent: [] as string[],
       oauthClientsRevoked: [] as string[], oauthClientsAbsent: [] as string[], oauthTokensDeleted: 0,
       localWritersRevoked: [] as string[], localWritersAbsent: [] as string[], configApplied: [] as string[],

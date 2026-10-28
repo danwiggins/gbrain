@@ -31,7 +31,9 @@ export class PersistenceConsumer {
     private opts: { hostId?: string; concurrency?: number; pollMs?: number; onError?: (error: unknown) => void;
       /** Fenced recovery: claim/publish only. No root registration, topology,
        * effects, receipt compaction or projection workers. */
-      publicationOnly?: boolean } = {}) {
+      publicationOnly?: boolean;
+      /** Fenced recovery: the only request ids this consumer may claim, release or recover. */
+      claimOnly?: readonly string[] } = {}) {
     this.hostId = opts.hostId ?? localHostId();
   }
   start(): void { this.stopping = false; this.abort = new AbortController(); this.schedule(0); }
@@ -55,10 +57,10 @@ export class PersistenceConsumer {
     const excluded = [...this.activeRoots, ...this.recoveryRetryAfter.keys()];
     const recovery = await this.engine.executeRaw<WriteRequest>(`SELECT r.* FROM persistence_requests r
       JOIN persistence_worktrees w ON w.id=r.worktree_id
-      WHERE w.owner_host_id=$1::uuid AND r.recovery IS NOT NULL AND NOT(r.worktree_id::text=ANY($2::text[]))
+      WHERE w.owner_host_id=$1::uuid AND r.recovery IS NOT NULL AND NOT(r.worktree_id::text=ANY($2::text[]))${this.opts.claimOnly ? ' AND r.id = ANY($3::uuid[])' : ''}
       AND NOT EXISTS (SELECT 1 FROM persistence_requests earlier WHERE earlier.worktree_id=r.worktree_id
         AND earlier.recovery IS NOT NULL AND earlier.sequence<r.sequence)
-      ORDER BY r.updated_at,r.sequence LIMIT 16`, [this.hostId, excluded]);
+      ORDER BY r.updated_at,r.sequence LIMIT 16`, this.opts.claimOnly ? [this.hostId, excluded, [...this.opts.claimOnly]] : [this.hostId, excluded]);
     for (const row of recovery) {
       const root = row.worktree_id!;
       // Always skip at least the next scheduled poll for an unresolved root.
@@ -76,16 +78,18 @@ export class PersistenceConsumer {
     }
     await this.engine.executeRaw(`UPDATE persistence_requests r SET state='queued',execution_token=NULL,claim_expires_at=NULL
       WHERE r.state='running' AND r.recovery IS NULL AND r.claim_expires_at<now()
-      AND (r.worktree_id IS NULL OR EXISTS (SELECT 1 FROM persistence_worktrees w WHERE w.id=r.worktree_id AND w.owner_host_id=$1::uuid))`, [this.hostId]);
+      AND (r.worktree_id IS NULL OR EXISTS (SELECT 1 FROM persistence_worktrees w WHERE w.id=r.worktree_id AND w.owner_host_id=$1::uuid))${this.opts.claimOnly ? ' AND r.id = ANY($2::uuid[])' : ''}`,
+      this.opts.claimOnly ? [this.hostId, [...this.opts.claimOnly]] : [this.hostId]);
     if (publicationConcurrency(this.engine) === 0) {
       await this.engine.executeRaw(`UPDATE persistence_requests SET blocked_reason='writer_pool_capacity'
-        WHERE state='queued' AND blocked_reason IS DISTINCT FROM 'writer_pool_capacity'`);
+        WHERE state='queued' AND blocked_reason IS DISTINCT FROM 'writer_pool_capacity'${this.opts.claimOnly ? ' AND id = ANY($1::uuid[])' : ''}`,
+        this.opts.claimOnly ? [[...this.opts.claimOnly]] : undefined);
       return;
     }
     const concurrency = this.opts.concurrency ?? 2;
     const attemptedRoots = new Set(this.activeRoots);
     while (!this.stopping && this.active.size < concurrency) {
-      const row = await claimNextWrite(this.engine, this.hostId, 30_000, [...attemptedRoots]);
+      const row = await claimNextWrite(this.engine, this.hostId, 30_000, [...attemptedRoots], this.opts.claimOnly);
       if (!row) break;
       const key = row.worktree_id ?? `db:${row.source_incarnation}`;
       attemptedRoots.add(key);

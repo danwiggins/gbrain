@@ -151,8 +151,11 @@ async function prepareAdmission(engine: BrainEngine, input: WriteAdmission, over
 }
 
 /** Claims commit before OS-lock waits. An unresolved head blocks its entire root. */
-export async function claimNextWrite(engine: BrainEngine, hostId: string, leaseMs = 30_000, excludeRoots: string[] = []): Promise<WriteRequest | null> {
+export async function claimNextWrite(engine: BrainEngine, hostId: string, leaseMs = 30_000, excludeRoots: string[] = [],
+  onlyIds?: readonly string[]): Promise<WriteRequest | null> {
   return engine.transactionDirect(async tx => {
+    // onlyIds (fenced recovery): never claim outside the gated request set.
+    const only = onlyIds ? ' AND r.id = ANY($3::uuid[])' : '';
     const [row] = await tx.executeRaw<WriteRequest>(`SELECT r.* FROM persistence_requests r
       LEFT JOIN persistence_worktrees w ON w.id=r.worktree_id
       WHERE r.state='queued' AND (r.worktree_id IS NULL OR (w.owner_host_id=$1::uuid AND w.state='active'))
@@ -163,7 +166,7 @@ export async function claimNextWrite(engine: BrainEngine, hostId: string, leaseM
         WHERE COALESCE(earlier.worktree_id::text,'db:'||earlier.source_incarnation::text)
               =COALESCE(r.worktree_id::text,'db:'||r.source_incarnation::text)
         AND earlier.sequence<r.sequence AND earlier.state IN ('queued','running','recovering'))
-      ORDER BY r.sequence LIMIT 1 FOR UPDATE OF r SKIP LOCKED`, [hostId, excludeRoots]);
+      ${only} ORDER BY r.sequence LIMIT 1 FOR UPDATE OF r SKIP LOCKED`, onlyIds ? [hostId, excludeRoots, [...onlyIds]] : [hostId, excludeRoots]);
     if (!row) return null;
     const [claimed] = await tx.executeRaw<WriteRequest>(`UPDATE persistence_requests SET state='running',
       execution_token=$2::uuid,claim_expires_at=now()+($3::double precision*interval '1 millisecond'),
