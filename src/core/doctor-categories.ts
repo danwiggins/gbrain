@@ -114,6 +114,7 @@ export const BRAIN_CHECK_NAMES: ReadonlySet<string> = new Set([
   'pglite_scratch_probe',
   'quarantined_pages',
   'raw_provenance',
+  'retrieval_readiness',
   'flagged_pages',
   'salience_health',
   'scraper_junk_pages',
