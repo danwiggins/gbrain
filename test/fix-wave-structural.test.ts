@@ -375,7 +375,8 @@ describe('v0.42.43.0 #2095 — volunteer-events sink + cycle purge wiring (struc
     expect(maintenance).toMatch(/withAutomaticRetention\('volunteer-telemetry', hours => purgeVolunteerEventsOlderThanHours\(engine, hours\)\)/);
     expect(maintenance).toMatch(/purged_volunteer_events_count/);
     expect(policy).toMatch(/RETENTION_CLASSES = \[[^\]]*'volunteer-telemetry'/);
-    expect(events).toMatch(/assertAutomaticRetention\('volunteer-telemetry', hours\);\s*const rows = await engine\.executeRaw/);
+    expect(events).toMatch(/assertAutomaticRetention\('volunteer-telemetry', hours\);[\s\S]*?DELETE FROM context_volunteer_events/);
+    // Behavioral proof of the call (exactly once): test/volunteer-retention-hold.test.ts.
   });
 });
 

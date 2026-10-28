@@ -4,15 +4,17 @@
  * the volunteer_retention doctor check makes the growth visible.
  * Approved-window deletion is qualified separately (qualification/volunteer).
  */
-import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, expect, spyOn, test } from 'bun:test';
 import type { BrainEngine } from '../src/core/engine.ts';
 import { runCycle } from '../src/core/cycle.ts';
 import { runRetentionPurge } from '../src/core/retention-maintenance.ts';
 import { RETENTION_CLASSES, currentRetentionDecision, parseRetentionPolicy, retentionDecision,
   withAutomaticRetention } from '../src/core/retention-policy.ts';
 import { purgeStaleVolunteerEvents, purgeVolunteerEventsOlderThanHours } from '../src/core/context/volunteer-events.ts';
+import * as policyModule from '../src/core/retention-policy.ts';
+import * as eventsModule from '../src/core/context/volunteer-events.ts';
 import { checkVolunteerRetention } from '../src/commands/doctor.ts';
-import { deploymentRuntime } from '../src/core/persistence/deployment-runtime.ts';
+import { deploymentRuntime, isDeploymentRuntime, requiresDeploymentWriter } from '../src/core/persistence/deployment-runtime.ts';
 import { openVolunteerRetentionBackend, seedVolunteerEvents, volunteerSlugs } from './helpers/volunteer-retention-backend.ts';
 
 let engine: BrainEngine;
@@ -51,10 +53,40 @@ test('hold: shared maintenance, dry-run and the cycle purge phase delete nothing
   expect(await volunteerSlugs(engine)).toEqual(ALL);
 });
 
+test('shared maintenance invokes the governed volunteer purge exactly once with the admitted window (CI seam, no policy file)', async () => {
+  // Admit only this class (the real loader cannot be pointed at a fixture in CI)
+  // and stub the purge, so a removed or commented-out call fails here.
+  const realAdmission = policyModule.withAutomaticRetention;
+  const admitted: string[] = [];
+  const admission = spyOn(policyModule, 'withAutomaticRetention').mockImplementation((async (
+    dataClass: policyModule.RetentionClass, action: (hours: number) => Promise<unknown>) => {
+    admitted.push(dataClass);
+    return dataClass === 'volunteer-telemetry' ? action(96) : realAdmission(dataClass, action);
+  }) as typeof policyModule.withAutomaticRetention);
+  const purge = spyOn(eventsModule, 'purgeVolunteerEventsOlderThanHours').mockImplementation(async () => 7);
+  try {
+    expect(await runRetentionPurge(engine, true)).toMatchObject({ purged_volunteer_events_count: 0 });
+    expect(purge).toHaveBeenCalledTimes(0);
+    const result = await runRetentionPurge(engine);
+    expect(purge).toHaveBeenCalledTimes(1);
+    expect(purge).toHaveBeenCalledWith(engine, 96);
+    expect(admitted.filter(c => c === 'volunteer-telemetry')).toHaveLength(1);
+    expect(admitted[admitted.length - 1]).toBe('volunteer-telemetry');
+    expect(result).toMatchObject({ purged_volunteer_events_count: 7 });
+    const report = await runCycle(engine, { brainDir: null, phases: ['purge'] });
+    expect(purge).toHaveBeenCalledTimes(2);
+    expect(report.phases[0]).toMatchObject({ status: 'warn', details: { purged_volunteer_events_count: 7 } });
+  } finally { admission.mockRestore(); purge.mockRestore(); }
+  expect(await volunteerSlugs(engine)).toEqual(ALL);
+});
+
 test('hold: every direct expiry entry point refuses before SQL, including zero TTL and a held admission', async () => {
   await expect(purgeStaleVolunteerEvents(engine)).rejects.toMatchObject({ code: 'retention_held' });
-  await expect(purgeStaleVolunteerEvents(engine, 0)).rejects.toMatchObject({ code: 'retention_held' });
   await expect(purgeVolunteerEventsOlderThanHours(engine, 1)).rejects.toMatchObject({ code: 'retention_held' });
+  for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    await expect(purgeVolunteerEventsOlderThanHours(engine, bad)).rejects.toBeInstanceOf(RangeError);
+  }
+  await expect(purgeStaleVolunteerEvents(engine, 0)).rejects.toBeInstanceOf(RangeError);
   let ran = false;
   const admitted = await withAutomaticRetention('volunteer-telemetry', async hours => { ran = true; return purgeVolunteerEventsOlderThanHours(engine, hours); });
   expect(ran).toBe(false);
@@ -87,8 +119,35 @@ test('doctor volunteer_retention is ok when held rows are younger than 90 days o
   expect(failed.message).not.toContain('private connection detail');
 });
 
-// Last: wrapping registers the raw engine as a deployment target.
+test('doctor volunteer_retention reports a malformed or untrusted operator policy as warn, not a query failure', async () => {
+  await engine.executeRaw("DELETE FROM context_volunteer_events WHERE slug <> 'e1-fresh'");
+  for (const problem of ['untrusted', 'malformed', 'unreadable'] as const) {
+    const inspect = spyOn(policyModule, 'inspectRetentionPolicy').mockReturnValue({ policy: { version: 1, state: 'hold' }, problem });
+    try {
+      const check = await checkVolunteerRetention(engine);
+      expect(check).toMatchObject({ status: 'warn', details: { policy_problem: problem, rows: 1 } });
+      expect(check.message).toContain(`operator retention policy ${problem}`);
+    } finally { inspect.mockRestore(); }
+  }
+  const missing = spyOn(policyModule, 'inspectRetentionPolicy').mockReturnValue({ policy: { version: 1, state: 'hold' }, problem: 'missing' });
+  try { expect(await checkVolunteerRetention(engine)).toMatchObject({ status: 'ok', details: { policy_problem: null } }); }
+  finally { missing.mockRestore(); }
+  const thrown = spyOn(policyModule, 'inspectRetentionPolicy').mockImplementation(() => { throw new Error('private'); });
+  try {
+    const check = await checkVolunteerRetention(engine);
+    expect(check).toMatchObject({ status: 'warn', details: { policy_problem: 'unevaluable', retention_status: 'retention-held' } });
+    expect(check.message).not.toContain('private');
+  } finally { thrown.mockRestore(); }
+});
+
 test('doctor volunteer_retention runs through the ordinary read-only runtime facade', async () => {
-  const check = await checkVolunteerRetention(deploymentRuntime(engine));
+  // Wrap a disposable delegating view, never the shared engine: the facade's
+  // target registry is module-private with no unregister (by design), so the
+  // only registered object is this view, unreachable after the test.
+  const view = { kind: engine.kind, executeRaw: engine.executeRaw.bind(engine),
+    transaction: engine.transaction.bind(engine) } as unknown as BrainEngine;
+  const check = await checkVolunteerRetention(deploymentRuntime(view));
   expect(check).toMatchObject({ status: 'warn', details: { rows: 3, rows_older_than_legacy_window: 2 } });
+  expect(isDeploymentRuntime(engine)).toBe(false);
+  expect(requiresDeploymentWriter(engine)).toBe(false);
 });

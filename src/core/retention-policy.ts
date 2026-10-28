@@ -48,9 +48,12 @@ export function olderThanRetentionWindow(ageHours: number, decision: RetentionDe
 function warning(reason: string): void {
   console.error(`[retention-policy] retention-held: ${reason}; operator owns ${OPERATOR_RETENTION_POLICY_PATH}`);
 }
+/** Fixed diagnostic label only; never policy bytes, filesystem errors or private paths. */
+export type RetentionPolicyProblem = 'missing' | 'untrusted' | 'unreadable' | 'malformed' | 'unverifiable-platform';
 /** Root-owned immutable-to-engine policy. Windows remains held until an ACL-verifying loader is qualified. */
-export function loadRetentionPolicy(): RetentionPolicy {
+export function inspectRetentionPolicy(): { policy: RetentionPolicy; problem?: RetentionPolicyProblem } {
   let fd: number | undefined;
+  let text: string | undefined;
   try {
     if (process.platform === 'win32') throw new Error('operator policy ownership cannot be verified on this platform');
     for (let path = dirname(OPERATOR_RETENTION_POLICY_PATH); ; path = dirname(path)) {
@@ -63,12 +66,19 @@ export function loadRetentionPolicy(): RetentionPolicy {
     fd = openSync(OPERATOR_RETENTION_POLICY_PATH, constants.O_RDONLY | constants.O_NOFOLLOW);
     const opened = fstatSync(fd);
     if (opened.dev !== leaf.dev || opened.ino !== leaf.ino || opened.size > 64 * 1024) throw new Error('changed or oversized policy file');
-    return parseRetentionPolicy(JSON.parse(readFileSync(fd, 'utf8')));
-  } catch {
+    text = readFileSync(fd, 'utf8');
+    return { policy: parseRetentionPolicy(JSON.parse(text)) };
+  } catch (error) {
     // Do not echo untrusted policy bytes or filesystem errors with private paths.
     warning('missing, unreadable, malformed or untrusted operator policy');
-    return { version: 1, state: 'hold' };
+    const code = error && typeof error === 'object' && 'code' in error ? (error as { code?: unknown }).code : undefined;
+    const problem: RetentionPolicyProblem = process.platform === 'win32' ? 'unverifiable-platform'
+      : text !== undefined ? 'malformed' : code === 'ENOENT' ? 'missing' : typeof code === 'string' ? 'unreadable' : 'untrusted';
+    return { policy: { version: 1, state: 'hold' }, problem };
   } finally { if (fd !== undefined) closeSync(fd); }
+}
+export function loadRetentionPolicy(): RetentionPolicy {
+  return inspectRetentionPolicy().policy;
 }
 export function currentRetentionDecision(dataClass: RetentionClass): RetentionDecision {
   const decision = retentionDecision(loadRetentionPolicy(), dataClass);

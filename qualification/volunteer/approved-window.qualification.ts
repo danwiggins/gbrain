@@ -32,7 +32,8 @@ test('only the volunteer class is approved; others stay held', () => {
 
 test('strict 96 h boundary through the admitted path; manual and shorter windows denied', async () => {
   await seedVolunteerEvents(engine, { 'e1-fresh': 1, 'e1-old': 200 * 24 });
-  await expect(purgeStaleVolunteerEvents(engine, 0)).rejects.toMatchObject({ code: 'retention_held' });
+  await expect(purgeStaleVolunteerEvents(engine, 0)).rejects.toBeInstanceOf(RangeError);
+  await expect(purgeStaleVolunteerEvents(engine, 1)).rejects.toMatchObject({ code: 'retention_held' });
   await expect(purgeVolunteerEventsOlderThanHours(engine, 96)).rejects.toMatchObject({ code: 'retention_held' });
   await expect(withAutomaticRetention('volunteer-telemetry', () => purgeVolunteerEventsOlderThanHours(engine, 1)))
     .rejects.toMatchObject({ code: 'retention_held' });
@@ -66,7 +67,9 @@ test('dry-run is inert; shared maintenance and the cycle purge phase delete and 
 });
 
 test('a database failure in the volunteer class fails the phase with its progress, never a healthy zero', async () => {
-  await engine.executeRaw('ALTER TABLE context_volunteer_events RENAME TO e1_volunteer_events_unavailable');
+  await seedVolunteerEvents(engine, { 'e1-old': 200 * 24 });
+  // Table present, statement fails (undefined column): a real fault, not "pre-v117".
+  await engine.executeRaw('ALTER TABLE context_volunteer_events RENAME COLUMN volunteered_at TO e1_volunteered_at_unavailable');
   try {
     let caught: unknown;
     try { await runRetentionPurge(engine); } catch (error) { caught = error; }
@@ -75,6 +78,18 @@ test('a database failure in the volunteer class fails the phase with its progres
     const report = await runCycle(engine, { brainDir: null, phases: ['purge'] });
     expect(report.phases[0]).toMatchObject({ phase: 'purge', status: 'fail',
       details: { retention_progress: { failed_class: 'volunteer-telemetry' } } });
+  } finally {
+    await engine.executeRaw('ALTER TABLE context_volunteer_events RENAME COLUMN e1_volunteered_at_unavailable TO volunteered_at');
+  }
+});
+
+test('approved window on a brain without the table (pre-v117) expires nothing and does not fail the cycle', async () => {
+  await engine.executeRaw('ALTER TABLE context_volunteer_events RENAME TO e1_volunteer_events_unavailable');
+  try {
+    expect(await withAutomaticRetention('volunteer-telemetry', hours => purgeVolunteerEventsOlderThanHours(engine, hours))).toBe(0);
+    expect(await runRetentionPurge(engine)).toMatchObject({ status: 'retention-held', purged_volunteer_events_count: 0 });
+    const report = await runCycle(engine, { brainDir: null, phases: ['purge'] });
+    expect(report.phases[0]).toMatchObject({ phase: 'purge', status: 'skipped', details: { purged_volunteer_events_count: 0 } });
   } finally {
     await engine.executeRaw('ALTER TABLE e1_volunteer_events_unavailable RENAME TO context_volunteer_events');
   }

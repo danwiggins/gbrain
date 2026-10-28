@@ -258,11 +258,20 @@ export async function purgeStaleVolunteerEvents(
 /**
  * Governed expiry, called only through runRetentionPurge. Hold, a missing
  * window, or a call outside withAutomaticRetention throws retention_held
- * before any SQL runs. Database failures propagate (no false zero count);
- * the caller's engine is the write boundary, as for op_checkpoints.
+ * before any SQL runs; a non-positive or non-finite window is a RangeError.
+ * A missing table (pre-v117) is 0; any other database failure propagates (no
+ * false zero count). The caller's engine is the write boundary, as for
+ * op_checkpoints: on the ordinary read-only facade the DELETE is rejected by
+ * the READ ONLY transaction (25006), like the sibling classes.
  */
 export async function purgeVolunteerEventsOlderThanHours(engine: BrainEngine, hours: number): Promise<number> {
+  if (!Number.isFinite(hours) || hours <= 0) throw new RangeError('volunteer retention window must be a positive finite number of hours');
   assertAutomaticRetention('volunteer-telemetry', hours);
+  // Pre-v117 brain (no table): nothing to expire, as before the retention patch.
+  // Checked only after authority, so a held class never touches the database.
+  const [table] = await engine.executeRaw<{ present: boolean }>(
+    "SELECT to_regclass('context_volunteer_events') IS NOT NULL AS present");
+  if (table?.present !== true) return 0;
   const rows = await engine.executeRaw<{ count: string | number }>(
     `WITH deleted AS (
        DELETE FROM context_volunteer_events

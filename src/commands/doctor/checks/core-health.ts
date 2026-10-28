@@ -11,7 +11,7 @@ import type { BrainEngine } from '../../../core/engine.ts';
 import { REPAIR_SOURCE_CONFIG_SQL } from '../../../core/source-config-sql.ts';
 import { checkLinkSourceCheck } from '../../../core/link-source-check-repair.ts';
 import { loadConfig } from '../../../core/config.ts';
-import { loadRetentionPolicy, retentionDecision } from '../../../core/retention-policy.ts';
+import { inspectRetentionPolicy, retentionDecision, type RetentionDecision, type RetentionPolicyProblem } from '../../../core/retention-policy.ts';
 import { VOLUNTEER_EVENTS_TTL_DAYS } from '../../../core/context/volunteer-events.ts';
 import type { ProgressReporter } from '../../../core/progress.ts';
 import type { Check } from '../../doctor.ts';
@@ -423,8 +423,24 @@ export async function checkVolunteerChannels(
 export async function checkVolunteerRetention(engine: BrainEngine): Promise<Check> {
   const name = 'volunteer_retention';
   const legacyDays = VOLUNTEER_EVENTS_TTL_DAYS;
+  // The policy is evaluated on its own: a malformed or untrusted operator file
+  // is a configuration fault (every class silently held), never "query failed".
+  let decision: RetentionDecision;
+  let policyProblem: RetentionPolicyProblem | 'unevaluable' | undefined;
   try {
-    const decision = retentionDecision(loadRetentionPolicy(), 'volunteer-telemetry');
+    const inspected = inspectRetentionPolicy();
+    if (inspected.problem && inspected.problem !== 'missing') policyProblem = inspected.problem;
+    decision = retentionDecision(inspected.policy, 'volunteer-telemetry');
+  } catch {
+    policyProblem = 'unevaluable';
+    decision = { status: 'retention-held', reason: 'operator policy could not be evaluated' };
+  }
+  const policyNote = policyProblem
+    ? `operator retention policy ${policyProblem}: every class is held until the owner repairs it; ` : '';
+  const held = decision.status === 'retention-held';
+  const base = { retention_class: 'volunteer-telemetry', retention_status: decision.status, retention_reason: decision.reason,
+    policy_problem: policyProblem ?? null, window_hours: decision.hours ?? null, legacy_window_days: legacyDays };
+  try {
     const [row] = await engine.executeRaw<{ n: string | number; past_legacy: string | number; past_window: string | number;
       oldest: string | Date | null; newest: string | Date | null }>(
       `SELECT count(*)::bigint::text AS n,
@@ -440,27 +456,24 @@ export async function checkVolunteerRetention(engine: BrainEngine): Promise<Chec
     const iso = (v: string | Date | null | undefined) => (v ? new Date(v).toISOString() : null);
     const oldest = iso(row?.oldest), newest = iso(row?.newest);
     const ageDays = oldest ? Math.floor((Date.now() - Date.parse(oldest)) / 86_400_000) : 0;
-    const held = decision.status === 'retention-held';
-    const details = { retention_class: 'volunteer-telemetry', retention_status: decision.status,
-      retention_reason: decision.reason, window_hours: decision.hours ?? null, legacy_window_days: legacyDays,
-      rows, rows_older_than_legacy_window: pastLegacy, rows_older_than_window: held ? null : pastWindow,
-      oldest, newest, oldest_age_days: ageDays };
+    const details = { ...base, rows, rows_older_than_legacy_window: pastLegacy,
+      rows_older_than_window: held ? null : pastWindow, oldest, newest, oldest_age_days: ageDays };
     const span = rows ? `${rows} row(s), oldest ${ageDays}d (${oldest}), newest ${newest}` : 'no rows';
     if (held && pastLegacy > 0) {
       return { name, status: 'warn', details,
-        message: `context_volunteer_events retention-held (${decision.reason}): ${span}; ${pastLegacy} row(s) are older than the legacy ${legacyDays}-day window and will not be deleted. Owner: approve a 'volunteer-telemetry' window in the operator retention policy, or accept the growth` };
+        message: `${policyNote}context_volunteer_events retention-held (${decision.reason}): ${span}; ${pastLegacy} row(s) are older than the legacy ${legacyDays}-day window and will not be deleted. Owner: approve a 'volunteer-telemetry' window in the operator retention policy, or accept the growth` };
     }
-    return { name, status: 'ok', details,
-      message: held
+    return { name, status: policyProblem ? 'warn' : 'ok', details,
+      message: policyNote + (held
         ? `context_volunteer_events retention-held (${decision.reason}): ${span}; none older than the legacy ${legacyDays}-day window`
-        : `context_volunteer_events approved window ${decision.hours}h: ${span}${pastWindow > 0 ? `; ${pastWindow} row(s) past the window await the next purge phase` : ''}` };
+        : `context_volunteer_events approved window ${decision.hours}h: ${span}${pastWindow > 0 ? `; ${pastWindow} row(s) past the window await the next purge phase` : ''}`) };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     const tableAbsent = /does not exist|undefined table|no such table|42P01/i.test(msg);
-    return { name, status: 'ok', details: { retention_class: 'volunteer-telemetry' },
-      message: tableAbsent
+    return { name, status: policyProblem ? 'warn' : 'ok', details: base,
+      message: policyNote + (tableAbsent
         ? 'volunteer-events table not available (pre-v117 brain); nothing to retain'
-        : 'volunteer_retention query failed (info-only; may be transient)' };
+        : 'volunteer_retention row query failed (info-only; may be transient)') };
   }
 }
 
