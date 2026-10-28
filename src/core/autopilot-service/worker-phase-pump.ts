@@ -25,13 +25,18 @@ import { assertHeader, CycleLockLostError, outcomeFile, phaseHeader, planProtect
   readPhaseArtifact, type PhaseReport, type ProtectedPhase, type WorkerPhaseResult } from './worker-phase-contract.ts';
 import { runProtectedExtractFacts, verifyProtectedExtractFacts, type PhaseRunResult } from './worker-phase-facts.ts';
 import { runProtectedExtractAtoms, verifyProtectedExtractAtoms, type AtomsDeps } from './worker-phase-atoms.ts';
+import { plannedSkipRefusal, runProtectedSkip, SKIP_PHASES, verifyProtectedSkip, type SkipPhase } from './worker-phase-skips.ts';
 
 const denied = (): never => { throw new OperationError('permission_denied', 'A current owner-bound native worker execution permit is required.'); };
 
 type Run = (raw: BrainEngine, permit: WorkerExecutionPermit, deps: AtomsDeps, guard: PhaseFence,
   signal?: AbortSignal, shutdownSignal?: AbortSignal) => Promise<PhaseRunResult>;
 type Verify = (tx: BrainEngine, b: Readonly<WorkerExecutionBinding>) => Promise<boolean>;
+const SKIP_ADAPTERS = Object.fromEntries(SKIP_PHASES.map(phase => [phase, {
+  run: ((raw, permit, _deps, guard) => runProtectedSkip(phase, raw, permit, guard)) as Run,
+  verify: ((tx, b) => verifyProtectedSkip(phase, tx, b)) as Verify }])) as Record<SkipPhase, { run: Run; verify: Verify }>;
 const ADAPTERS: Readonly<Record<ProtectedPhase, { run: Run; verify: Verify }>> = Object.freeze({
+  ...SKIP_ADAPTERS,
   extract_facts: { run: (raw, permit, _deps, guard, signal, shutdown) => runProtectedExtractFacts(raw, permit, guard, signal, shutdown),
     verify: verifyProtectedExtractFacts },
   extract_atoms: { run: runProtectedExtractAtoms, verify: verifyProtectedExtractAtoms },
@@ -58,6 +63,10 @@ export function createWorkerPhasePump(raw: BrainEngine, deps: AtomsDeps): Worker
     }
     const phases: PhaseReport[] = PROTECTED_PHASES.filter(p => !planned.includes(p)).map(phase => ({ phase, state: 'excluded' as const }));
     if (!selected.length) return { state: 'completed', phases };
+    // A planned genuine-skip phase whose condition does not hold is unmigrated
+    // real work: park before any adapter (and before any paid call) runs.
+    const refusal = await plannedSkipRefusal(raw, b, selected);
+    if (refusal) return { state: 'parked', phases, reason: refusal };
     // The same per-source cycle lock runCycle takes: one cycle's phases at a time per source.
     const { cycleLockIdFor, LOCK_TTL_MINUTES } = await import('../cycle.ts');
     const lock = await tryAcquireDbLock(raw, cycleLockIdFor(b.sourceId), LOCK_TTL_MINUTES);
@@ -101,6 +110,8 @@ export function createWorkerPhasePump(raw: BrainEngine, deps: AtomsDeps): Worker
  * native proof decides. Integrity and pending-receipt conditions throw.
  */
 export async function verifyProtectedPhase(phase: ProtectedPhase, tx: BrainEngine, b: Readonly<WorkerExecutionBinding>): Promise<boolean> {
+  // Adapters run only inside autopilot-cycle jobs: another task's (empty) plan is no exclusion proof.
+  if (b.task !== 'autopilot-cycle') return false;
   if (!(await plan(tx, b)).includes(phase)) return true;
   return ADAPTERS[phase].verify(tx, b);
 }

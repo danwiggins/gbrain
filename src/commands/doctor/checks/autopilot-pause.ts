@@ -8,12 +8,30 @@
  *
  * File-plane only (config.json `autopilot.pause`). Runs with or without a DB;
  * the parked-job count needs one and says so when it is unavailable.
+ *
+ * Phase readiness rides along in `details.phase_verifiers` (and in the paused
+ * message): which required phases of each protected task have a completion
+ * verifier. While any is missing, protected completion never stamps freshness.
  */
 import type { BrainEngine } from '../../../core/engine.ts';
 import { loadConfig, type GBrainConfig } from '../../../core/config.ts';
 import { AUTOPILOT_PAUSE_PARK_REASON, countParkedAutopilotJobs, formatAutopilotPause,
   resolveAutopilotPause } from '../../../core/autopilot-service/autopilot-pause.ts';
 import type { Check } from '../../doctor.ts';
+
+async function phaseReadiness(): Promise<{ details: Record<string, unknown> | null; summary: string }> {
+  try {
+    const { protectedPhaseVerifierCoverage } = await import('../../../core/autopilot-service/worker-runtime-binding.ts');
+    const coverage = await protectedPhaseVerifierCoverage();
+    const details: Record<string, unknown> = {};
+    for (const c of coverage) details[c.task] = { verified: c.verified, unverified: c.unverified, freshness_can_stamp: c.unverified.length === 0 };
+    const counts = coverage.map(c => `${c.task} ${c.verified.length}/${c.verified.length + c.unverified.length}`).join(', ');
+    const blocked = coverage.some(c => c.unverified.length > 0);
+    return { details, summary: ` Protected phase verifiers: ${counts}${blocked ? '; protected completion never stamps freshness until every required phase has one' : ''}.` };
+  } catch (e) {
+    return { details: null, summary: ` Protected phase verifier coverage unavailable (${e instanceof Error ? e.message : String(e)}).` };
+  }
+}
 
 export async function computeAutopilotPauseCheck(
   engine: BrainEngine | null,
@@ -33,13 +51,14 @@ export async function computeAutopilotPauseCheck(
       catch (e) { parkedError = e instanceof Error ? e.message : String(e); }
     }
   }
+  const readiness = await phaseReadiness();
   const ignored = ignoredDbKeys.length
     ? ` DB-plane key(s) ${ignoredDbKeys.join(', ')} are IGNORED: the pause control is file-plane only (config.json autopilot.pause).`
     : '';
   if (state.state === 'running') {
     return ignored
-      ? { name: 'autopilot_pause', status: 'warn', message: `${formatAutopilotPause(state)}.${ignored}`, details: { state: 'running', ignored_db_keys: ignoredDbKeys } }
-      : { name: 'autopilot_pause', status: 'ok', message: formatAutopilotPause(state), details: { state: 'running' } };
+      ? { name: 'autopilot_pause', status: 'warn', message: `${formatAutopilotPause(state)}.${ignored}`, details: { state: 'running', ignored_db_keys: ignoredDbKeys, phase_verifiers: readiness.details } }
+      : { name: 'autopilot_pause', status: 'ok', message: formatAutopilotPause(state), details: { state: 'running', phase_verifiers: readiness.details } };
   }
   const count = parked
     ? ` Parked autopilot jobs: ${parked.total}${parked.total ? ` (${Object.entries(parked.byName).map(([n, c]) => `${n}=${c}`).join(', ')})` : ''}, reason=${AUTOPILOT_PAUSE_PARK_REASON}; waiting rows are untouched and resume on unpause + restart.`
@@ -52,12 +71,13 @@ export async function computeAutopilotPauseCheck(
     parked_by_name: parked?.byName ?? null,
     ...(state.state === 'paused' ? { since: state.since, reason: state.reason } : { error: state.error }),
     ...(ignoredDbKeys.length ? { ignored_db_keys: ignoredDbKeys } : {}),
+    phase_verifiers: readiness.details,
   };
   return {
     name: 'autopilot_pause',
     // A paused engine is never "healthy": warn while paused, fail when the control is invalid.
     status: state.state === 'invalid' ? 'fail' : 'warn',
-    message: `${formatAutopilotPause(state, parked?.total)}.${count}${ignored}`,
+    message: `${formatAutopilotPause(state, parked?.total)}.${count}${ignored}${readiness.summary}`,
     details,
   };
 }

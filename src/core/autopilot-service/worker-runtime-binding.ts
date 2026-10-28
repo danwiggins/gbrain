@@ -196,6 +196,23 @@ async function requiredPhases(task: string): Promise<readonly string[]> {
   return task === 'autopilot-cycle' ? ALL_PHASES : MAINTENANCE_PHASES;
 }
 
+export interface PhaseVerifierCoverage { task: string; verified: string[]; unverified: string[]; }
+/**
+ * Doctor visibility: per protected task, which required phases have an outcome
+ * verifier that can prove them. Phase adapters run only inside autopilot-cycle
+ * jobs, so global maintenance has none yet. Freshness stamps only when a task's
+ * `unverified` list is empty.
+ */
+export async function protectedPhaseVerifierCoverage(): Promise<PhaseVerifierCoverage[]> {
+  const coverage: PhaseVerifierCoverage[] = [];
+  for (const task of EXTRACTION_TASKS) {
+    const required = await requiredPhases(task);
+    const verified = task === 'autopilot-cycle' ? required.filter(p => PHASE_OUTCOME_VERIFIERS.has(p)) : [];
+    coverage.push({ task, verified, unverified: required.filter(p => !verified.includes(p)) });
+  }
+  return coverage;
+}
+
 /** Native completion proof. Runs inside the completion TX under a READ ONLY savepoint. */
 export function createWorkerCompletionVerifier(raw: BrainEngine, brainId: string): WorkerTaskCompletionVerifier {
   if (isDeploymentRuntime(raw)) return denied();

@@ -1,0 +1,401 @@
+/**
+ * Track D2: protected genuine-skip phase adapters (lint, backlinks, sync,
+ * synthesize, extract, patterns, synthesize_concepts, drift, enrich_thin,
+ * skillopt) behind the B3 pause switch.
+ *
+ * Same harness as the D1 suite: actual MinionWorker loop over the finite
+ * protected port, the REAL jobs.ts handlers, genuine OAuth clients/permits, the
+ * deployment writer guard ENABLED, the real phase pump and completion verifier.
+ * No skip is asserted without asserting the measured condition it recorded.
+ *
+ * Backend: PGLite by default; GBRAIN_TEST_PHASE_BACKEND=postgres with
+ * DATABASE_URL runs the same file against PostgreSQL (harness only).
+ */
+import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { createOperatorEngine } from '../src/core/engine-factory.ts';
+import type { BrainEngine } from '../src/core/engine.ts';
+import type { GBrainConfig } from '../src/core/config.ts';
+import { GBrainOAuthProvider } from '../src/core/oauth-provider.ts';
+import { sqlQueryForEngine } from '../src/core/sql-query.ts';
+import { createAutopilotControlService } from '../src/core/autopilot-service/queue-control.ts';
+import type { ServiceApproval } from '../src/core/autopilot-service/contracts.ts';
+import type { WorkerControlApproval, WorkerControlPort } from '../src/core/autopilot-service/worker-control-contract.ts';
+import { createWorkerControlPort } from '../src/core/autopilot-service/worker-control.ts';
+import { bindWorkerExtractionPump, bindWorkerPhasePump, type WorkerExecutionBinding } from '../src/core/autopilot-service/worker-extraction-permit.ts';
+import { bindWorkerTaskCompletion } from '../src/core/autopilot-service/worker-completion.ts';
+import { createWorkerCompletionVerifier, createWorkerExtractionPump, protectedPhaseVerifierCoverage } from '../src/core/autopilot-service/worker-runtime-binding.ts';
+import { createWorkerPhasePump, verifyProtectedPhase } from '../src/core/autopilot-service/worker-phase-pump.ts';
+import { PHASE_ARTIFACT_PREFIX, PROTECTED_PHASES, outcomeFile, readPhaseArtifact, type ProtectedPhase } from '../src/core/autopilot-service/worker-phase-contract.ts';
+import { SKIP_PHASES, skipRefusal, type SkipMeasurement, type SkipOutcome, type SkipPhase } from '../src/core/autopilot-service/worker-phase-skips.ts';
+import { digest, sha256, stableJson } from '../src/core/persistence/digest.ts';
+import { ALL_PHASES, MAINTENANCE_PHASES, packDeclaresPhase, SOURCE_FRESHNESS_PHASES } from '../src/core/cycle.ts';
+import { PHASE_ENABLE_GATES, readActivePackPhases } from '../src/core/cycle/phase-gates.ts';
+import { resolveAutopilotPause, type AutopilotPauseState } from '../src/core/autopilot-service/autopilot-pause.ts';
+import { computeAutopilotPauseCheck } from '../src/commands/doctor/checks/autopilot-pause.ts';
+import { MinionWorker } from '../src/core/minions/worker.ts';
+import { registerBuiltinHandlers } from '../src/commands/jobs.ts';
+import { deploymentRuntime } from '../src/core/persistence/deployment-runtime.ts';
+import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
+import { registerLocalWriter } from '../src/core/persistence/identity.ts';
+import { assertSafeE2eDatabaseUrl } from './helpers/db-guard.ts';
+import { ATOMS_ONLY_PACK, installSyntheticPacks } from './helpers/synthetic-schema-pack.ts';
+import { __setChatTransportForTests, __setEmbedTransportForTests } from '../src/core/ai/gateway.ts';
+
+const BACKEND = process.env.GBRAIN_TEST_PHASE_BACKEND === 'postgres' ? 'postgres' : 'pglite';
+const SINCE = '2026-10-28T00:00:00.000Z';
+const CONCEPTS_PACK = 'synthetic-atoms-and-concepts';
+const CHECKOUT = ['lint', 'backlinks', 'sync', 'synthesize', 'extract', 'patterns'] as const;
+const FLAGS = { enrich_thin: 'cycle.enrich_thin.enabled', skillopt: 'cycle.skillopt.enabled', drift: 'dream.drift.enabled' } as const;
+const pauseOf = (allow_phases: string[]) => resolveAutopilotPause({ engine: BACKEND,
+  autopilot: { pause: { paused: true, reason: 'engine-cutover', since: SINCE, allow_phases } } } as unknown as GBrainConfig);
+
+let engine: BrainEngine; let provider: GBrainOAuthProvider; let brainId: string;
+const bearers = new Map<string, string>();
+const config = { engine: BACKEND } as unknown as GBrainConfig;
+let chatCalls = 0; let embedCalls = 0;
+let checkoutDir: string; let checkoutSource: string; let restorePacks: () => void;
+const priorEnv = { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY, GBRAIN_SCHEMA_PACK: process.env.GBRAIN_SCHEMA_PACK };
+const pool = Array.from({ length: 6 }, () => `skip-${randomUUID().replaceAll('-', '').slice(0, 16)}`);
+
+/** Sources are topology: change them with the writer guard off, as the fixtures create them. */
+async function topology(sql: string, params: unknown[]) {
+  await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
+  try { await engine.executeRaw(sql, params); } finally { await engine.executeRaw('UPDATE persistence_brain SET enabled=true WHERE singleton=1'); }
+}
+
+beforeAll(async () => {
+  if (BACKEND === 'postgres') assertSafeE2eDatabaseUrl(process.env.DATABASE_URL ?? '');
+  engine = await createOperatorEngine({ engine: BACKEND } as never);
+  await engine.connect(BACKEND === 'postgres' ? { engine: 'postgres', database_url: process.env.DATABASE_URL } as never : { engine: 'pglite' } as never);
+  await engine.initSchema();
+  await engine.setConfig('sync.write_through', 'false');
+  provider = new GBrainOAuthProvider({ sql: sqlQueryForEngine(engine), transaction: fn => engine.transaction(tx => fn(sqlQueryForEngine(tx))) });
+  [{ brain_id: brainId }] = await engine.executeRaw<{ brain_id: string }>('SELECT brain_id FROM persistence_brain WHERE singleton=1');
+  process.env.ANTHROPIC_API_KEY = 'synthetic-no-network';
+  __setChatTransportForTests(async () => { chatCalls++; throw new Error('no provider call is expected in skip adapters'); });
+  __setEmbedTransportForTests(async () => { embedCalls++; throw new Error('no embedding call is expected in skip adapters'); });
+  restorePacks = installSyntheticPacks({ [CONCEPTS_PACK]: ['extract_atoms', 'synthesize_concepts'] });
+  checkoutDir = mkdtempSync(join(tmpdir(), 'gbrain-d2-checkout-'));
+  checkoutSource = `skip-co-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
+  for (const id of pool) await engine.executeRaw('INSERT INTO sources(id,name) VALUES($1,$1)', [id]);
+  await engine.executeRaw('INSERT INTO sources(id,name,local_path) VALUES($1,$1,$2)', [checkoutSource, checkoutDir]);
+  await engine.executeRaw("UPDATE sources SET local_path=NULL WHERE id='default'");
+  await registerLocalWriter(engine, 'cli');
+  await engine.executeRaw('UPDATE persistence_brain SET enabled=true WHERE singleton=1');
+  bindWorkerExtractionPump(engine, createWorkerExtractionPump(engine, {} as never, {} as never));
+  bindWorkerPhasePump(engine, createWorkerPhasePump(engine, { config, credential: {
+    async prepare() {}, current: clientId => { const b = bearers.get(clientId); if (!b) throw new Error('unknown client'); return b; } } }));
+  bindWorkerTaskCompletion(engine, createWorkerCompletionVerifier(engine, brainId));
+}, 120_000);
+afterAll(async () => {
+  for (const [key, value] of Object.entries(priorEnv)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  __setChatTransportForTests(null); __setEmbedTransportForTests(null); restorePacks();
+  await disposePersistenceConsumer(engine);
+  await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
+  const clients = [...bearers.keys()];
+  await engine.executeRaw('DELETE FROM oauth_tokens WHERE client_id=ANY($1::text[])', [clients]);
+  await engine.executeRaw('DELETE FROM oauth_clients WHERE client_id=ANY($1::text[])', [clients]);
+  await engine.disconnect();
+  rmSync(checkoutDir, { recursive: true, force: true });
+}, 60_000);
+beforeEach(async () => {
+  await engine.executeRaw('DELETE FROM minion_jobs');
+  await engine.executeRaw('DELETE FROM config WHERE key=ANY($1::text[])', [[...Object.values(FLAGS), 'sync.repo_path']]);
+  chatCalls = 0; embedCalls = 0; process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK;
+});
+
+let poolNext = 0;
+async function fixture(sourceId = pool[poolNext++], pause?: AutopilotPauseState) {
+  const [{ incarnation }] = await engine.executeRaw<{ incarnation: string }>('SELECT incarnation FROM sources WHERE id=$1', [sourceId]);
+  const client = await provider.registerClientManual(`synthetic-skip-${randomUUID().slice(0, 8)}`, ['client_credentials'], 'read write', [], sourceId, [sourceId], 'client_secret_post');
+  const bearer = (await provider.exchangeClientCredentials(client.clientId, client.clientSecret!, 'read write')).access_token;
+  bearers.set(client.clientId, bearer);
+  const tasks = [{ name: 'autopilot-cycle', requiresPublication: false, publicationOperations: [] as string[] }];
+  const approval: ServiceApproval = { clientId: client.clientId, sourceId, roles: ['scheduler', 'worker'], tasks };
+  const workerApproval: WorkerControlApproval = { version: 1, protocol: 'worker-control-v1', clientId: client.clientId, sourceId,
+    sourceIncarnation: incarnation, queues: ['default'], tasks };
+  const port = (state?: AutopilotPauseState) => createWorkerControlPort(engine, { enabled: true, approval: workerApproval,
+    credential: { async prepare() {}, current: () => bearer }, privateDomains: { serviceApprovals: [approval], extractionApprovals: [], ownerDomains: [] },
+    ...(state ? { pause: state } : {}) });
+  const service = createAutopilotControlService(engine, { enabled: true, approvals: [approval], queue: 'default' });
+  const schedule = (input: Record<string, unknown> = { source_id: sourceId }) =>
+    service.schedule(bearer, { requestId: randomUUID(), task: 'autopilot-cycle', input, publications: [] });
+  const claim = async (input?: Record<string, unknown>, control: WorkerControlPort = port(pause)) => {
+    const job = await schedule(input);
+    expect(await control.startup({ queue: 'default', registeredNames: ['autopilot-cycle'] })).toMatchObject({ state: 'ready' });
+    expect((await control.claim(`lease-${job.id}`, 60000, 'default', ['autopilot-cycle']))?.id).toBe(job.id);
+    return { job, token: `lease-${job.id}`, control };
+  };
+  return { sourceId, incarnation, client, control: port(pause), port, schedule, claim };
+}
+
+async function runWorker(control: WorkerControlPort, jobId: number, maxMs = 30_000) {
+  const daemon = new MinionWorker(deploymentRuntime(engine), { workerControl: control, queue: 'default', concurrency: 1,
+    pollInterval: 10, healthCheckInterval: 0, stalledInterval: 100000 });
+  await registerBuiltinHandlers(daemon, deploymentRuntime(engine), { quiet: true });
+  let settled = false; let daemonError: unknown;
+  const running = daemon.start().catch(error => { daemonError = error; }).finally(() => { settled = true; });
+  try {
+    for (let waited = 0; waited < maxMs && !settled; waited += 50) {
+      const [row] = await engine.executeRaw<{ status: string }>('SELECT status FROM minion_jobs WHERE id=$1', [jobId]);
+      if (row && !['waiting', 'active'].includes(row.status)) break;
+      await Bun.sleep(50);
+    }
+  } finally { daemon.stop(); await running; }
+  expect(daemonError).toBeUndefined();
+  const [row] = await engine.executeRaw<{ status: string; attempts_made: number; result: Record<string, any> | null; error_text: string | null }>(
+    'SELECT status,attempts_made,result,error_text FROM minion_jobs WHERE id=$1', [jobId]);
+  return row;
+}
+
+async function bindingOf(jobId: number): Promise<WorkerExecutionBinding> {
+  const [row] = await engine.executeRaw<{ id: number; name: string; queue: string; claim_generation: string | number; a: Record<string, any> }>(
+    'SELECT id,name,queue,claim_generation,submission_authority AS a FROM minion_jobs WHERE id=$1', [jobId]);
+  const a = row.a;
+  return { jobId: Number(row.id), requestId: a.requestId, task: row.name, queue: row.queue, clientId: a.clientId, sourceId: a.sourceId,
+    sourceIncarnation: a.sourceIncarnation, inputDigest: a.inputDigest, policyDigest: digest(a.policy), generation: String(row.claim_generation), deadlineAtMs: null };
+}
+const verify = (phase: ProtectedPhase, b: WorkerExecutionBinding) => engine.transaction(tx => verifyProtectedPhase(phase, tx, b));
+const artifacts = async (jobId: number) => (await engine.executeRaw<{ filename: string }>(
+  'SELECT filename FROM minion_attachments WHERE job_id=$1 ORDER BY filename', [jobId])).map(r => r.filename);
+const outcomeOf = (jobId: number, phase: SkipPhase, generation: string) => readPhaseArtifact<SkipOutcome>(engine, jobId, outcomeFile(phase, generation));
+const sourceConfig = async (sourceId: string) => (await engine.executeRaw<{ config: Record<string, unknown> }>('SELECT config FROM sources WHERE id=$1', [sourceId]))[0].config;
+/** Rewrite a recorded outcome consistently (size + sha) so only its CONTENT is wrong. */
+async function rewriteOutcome(jobId: number, phase: SkipPhase, generation: string, edit: (o: SkipOutcome) => SkipOutcome) {
+  const current = (await outcomeOf(jobId, phase, generation))!;
+  const bytes = Buffer.from(stableJson(edit(structuredClone(current))));
+  await engine.executeRaw('UPDATE minion_attachments SET content=$3,size_bytes=$4,sha256=$5 WHERE job_id=$1 AND filename=$2',
+    [jobId, outcomeFile(phase, generation), bytes, bytes.length, sha256(bytes)]);
+  return async () => {
+    const original = Buffer.from(stableJson(current));
+    await engine.executeRaw('UPDATE minion_attachments SET content=$3,size_bytes=$4,sha256=$5 WHERE job_id=$1 AND filename=$2',
+      [jobId, outcomeFile(phase, generation), original, original.length, sha256(original)]);
+  };
+}
+
+test('registry: skip adapters are ten census phases in original cycle order; legacy gates share the same predicates', async () => {
+  expect(ALL_PHASES.filter(p => (PROTECTED_PHASES as readonly string[]).includes(p))).toEqual([...PROTECTED_PHASES]);
+  expect(SKIP_PHASES).toEqual(['lint', 'backlinks', 'sync', 'synthesize', 'extract', 'patterns', 'synthesize_concepts', 'drift', 'enrich_thin', 'skillopt']);
+  expect(Object.fromEntries(Object.entries(PHASE_ENABLE_GATES).map(([p, g]) => [p, g.key]))).toEqual(FLAGS);
+  for (const off of [null, 'false', ' OFF ', '0', 'no', '']) expect(PHASE_ENABLE_GATES.enrich_thin.enabled(off)).toBe(false);
+  for (const on of ['true', 'yes', '1']) expect(PHASE_ENABLE_GATES.enrich_thin.enabled(on)).toBe(true);
+  for (const p of ['skillopt', 'drift'] as const) {
+    expect(PHASE_ENABLE_GATES[p].enabled('true')).toBe(true);
+    for (const off of [null, 'TRUE', 'yes', '1']) expect(PHASE_ENABLE_GATES[p].enabled(off)).toBe(false);
+  }
+  // Pack resolution: the legacy gate maps an unresolvable pack to "not declared"; the strict read throws.
+  process.env.GBRAIN_SCHEMA_PACK = 'synthetic-missing-pack';
+  await expect(readActivePackPhases()).rejects.toThrow();
+  expect(await packDeclaresPhase(engine, 'synthesize_concepts')).toBe(false);
+  process.env.GBRAIN_SCHEMA_PACK = CONCEPTS_PACK;
+  expect(await packDeclaresPhase(engine, 'synthesize_concepts')).toBe(true);
+  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK;
+  expect(await readActivePackPhases()).toMatchObject({ phases: ['extract_atoms'] });
+  expect(await packDeclaresPhase(engine, 'synthesize_concepts')).toBe(false);
+});
+
+test('refusal predicate: every gate refuses a flipped or malformed measurement (no skip without its condition)', () => {
+  const checkout = { gate: 'checkout', sourceBound: true, sourceLocalPath: null, inputRepoPath: null, configRepoPath: '/ignored/for/bound' } as SkipMeasurement;
+  expect(skipRefusal('lint', checkout)).toBeNull(); // source-bound input: legacy ignores sync.repo_path
+  expect(skipRefusal('lint', { ...checkout, sourceLocalPath: '/x' } as SkipMeasurement)).toBe('lint_checkout_present');
+  const unbound = { gate: 'checkout', sourceBound: false, sourceLocalPath: null, inputRepoPath: null, configRepoPath: null } as SkipMeasurement;
+  expect(skipRefusal('sync', unbound)).toBeNull();
+  expect(skipRefusal('sync', { ...unbound, configRepoPath: '/repo' } as SkipMeasurement)).toBe('sync_checkout_present');
+  expect(skipRefusal('sync', { ...unbound, inputRepoPath: '' } as SkipMeasurement)).toBe('sync_checkout_present');
+  expect(skipRefusal('sync', { ...unbound, sourceLocalPath: '/x' } as SkipMeasurement)).toBe('sync_checkout_present');
+  expect(skipRefusal('sync', { ...unbound, extra: 1 } as unknown as SkipMeasurement)).toBe('sync_measurement_invalid');
+  expect(skipRefusal('sync', { gate: 'flag', key: FLAGS.drift, value: null })).toBe('sync_measurement_invalid');
+  expect(skipRefusal('patterns', null)).toBe('patterns_measurement_invalid');
+  const pack = { gate: 'pack', pack: 'p@1+x', declared: ['extract_atoms'] } as SkipMeasurement;
+  expect(skipRefusal('synthesize_concepts', pack)).toBeNull();
+  expect(skipRefusal('synthesize_concepts', { ...pack, declared: ['synthesize_concepts'] } as SkipMeasurement)).toBe('synthesize_concepts_declared_by_pack');
+  expect(skipRefusal('synthesize_concepts', { gate: 'pack', pack: null, declared: null })).toBe('synthesize_concepts_pack_unresolved');
+  for (const [phase, key] of Object.entries(FLAGS) as [SkipPhase, string][]) {
+    expect(skipRefusal(phase, { gate: 'flag', key, value: null })).toBeNull();
+    expect(skipRefusal(phase, { gate: 'flag', key, value: 'true' })).toBe(`${phase}_enabled`);
+    expect(skipRefusal(phase, { gate: 'flag', key: 'some.other.key', value: null })).toBe(`${phase}_measurement_invalid`);
+  }
+});
+
+test('checkoutless source, freshness plan: four no_brain_dir skips recorded with their measurement; no filesystem, provider or freshness', async () => {
+  const f = await fixture();
+  const before = await sourceConfig(f.sourceId); const globalBefore = await engine.getConfig('autopilot.last_global_at');
+  const job = await f.schedule();
+  const row = await runWorker(f.control, job.id);
+  expect(row.status).toBe('completed');
+  const reports = row.result?.phases.phases as { phase: string; state: string; disposition?: string }[];
+  for (const phase of ['lint', 'backlinks', 'sync', 'extract']) expect(reports).toContainEqual({ phase, state: 'ran', disposition: 'no_brain_dir' });
+  for (const phase of ['synthesize', 'patterns', 'synthesize_concepts', 'drift', 'enrich_thin', 'skillopt', 'extract_atoms']) {
+    expect(reports).toContainEqual({ phase, state: 'excluded' }); // not in the implicit non-default plan
+  }
+  const b = await bindingOf(job.id);
+  for (const phase of ['lint', 'backlinks', 'sync', 'extract'] as const) {
+    const outcome = await outcomeOf(job.id, phase, b.generation);
+    expect(outcome).toMatchObject({ phase, jobId: job.id, generation: b.generation, inputDigest: b.inputDigest, disposition: 'no_brain_dir',
+      measured: { gate: 'checkout', sourceBound: true, sourceLocalPath: null, inputRepoPath: null, configRepoPath: null } });
+    expect(await verify(phase, b)).toBe(true);
+    expect(await verify(phase, { ...b, generation: String(Number(b.generation) + 1) })).toBe(false); // another claim: unproven
+    expect(await verify(phase, { ...b, task: 'autopilot-global-maintenance' })).toBe(false); // no maintenance adapter path
+  }
+  // Excluded by the original plan: a genuine exclusion, with no outcome recorded.
+  expect(await verify('synthesize', b)).toBe(true);
+  expect(await outcomeOf(job.id, 'synthesize', b.generation)).toBeNull();
+  expect((await artifacts(job.id)).filter(n => n.includes('.outcome.')).sort()).toEqual(
+    ['backlinks', 'extract', 'extract_facts', 'lint', 'sync'].map(p => `${PHASE_ARTIFACT_PREFIX}${p}.outcome.g${b.generation}.json`));
+  // Partial proof never stamps freshness; recompute_emotional_weight etc. still lack a verifier.
+  expect(await sourceConfig(f.sourceId)).toEqual(before); expect(await engine.getConfig('autopilot.last_global_at')).toBe(globalBefore);
+  expect(chatCalls).toBe(0); expect(embedCalls).toBe(0); expect(readdirSync(checkoutDir)).toEqual([]);
+}, 120_000);
+
+test('default source, whole plan: all ten skips recorded and proven; replay never re-measures; completion stamps nothing', async () => {
+  const f = await fixture('default');
+  const { job, token, control } = await f.claim({});
+  const first = await control.runPhases(job.id, token);
+  expect(first.state).toBe('completed');
+  const want: Record<SkipPhase, string> = { lint: 'no_brain_dir', backlinks: 'no_brain_dir', sync: 'no_brain_dir', synthesize: 'no_brain_dir',
+    extract: 'no_brain_dir', patterns: 'no_brain_dir', synthesize_concepts: 'not_in_active_pack', drift: 'disabled', enrich_thin: 'disabled', skillopt: 'disabled' };
+  expect(first.phases.filter(p => (SKIP_PHASES as readonly string[]).includes(p.phase)))
+    .toEqual(SKIP_PHASES.map(phase => ({ phase, state: 'ran', disposition: want[phase] })));
+  const b = await bindingOf(job.id);
+  for (const phase of CHECKOUT) {
+    expect((await outcomeOf(job.id, phase, b.generation))?.measured).toEqual(
+      { gate: 'checkout', sourceBound: false, sourceLocalPath: null, inputRepoPath: null, configRepoPath: null });
+  }
+  const pack = (await outcomeOf(job.id, 'synthesize_concepts', b.generation))!.measured;
+  expect(pack).toMatchObject({ gate: 'pack', declared: ['extract_atoms'] });
+  expect((pack as { pack: string }).pack).toStartWith(`${ATOMS_ONLY_PACK}@`);
+  for (const [phase, key] of Object.entries(FLAGS) as [SkipPhase, string][]) {
+    expect((await outcomeOf(job.id, phase, b.generation))?.measured).toEqual({ gate: 'flag', key, value: null });
+  }
+  for (const phase of SKIP_PHASES) expect(await verify(phase, b)).toBe(true);
+  // Same generation: replayed from the record, nothing re-written.
+  const files = await artifacts(job.id);
+  const again = await control.runPhases(job.id, token);
+  expect(again.phases.filter(p => p.phase === 'lint')).toEqual([{ phase: 'lint', state: 'replayed', disposition: 'no_brain_dir' }]);
+  expect(await artifacts(job.id)).toEqual(files);
+  const globalBefore = await engine.getConfig('autopilot.last_global_at'); const before = await sourceConfig('default');
+  expect(await control.completeJob(job.id, token, { status: 'native_phase_completed' })).toMatchObject({ status: 'completed' });
+  expect(await engine.getConfig('autopilot.last_global_at')).toBe(globalBefore); expect(await sourceConfig('default')).toEqual(before);
+  expect(chatCalls).toBe(0); expect(embedCalls).toBe(0);
+}, 120_000);
+
+test('mutation: flipping each measured condition (live or recorded) makes its verifier false; restoring it makes it true', async () => {
+  const f = await fixture('default');
+  const { job, token, control } = await f.claim({});
+  expect((await control.runPhases(job.id, token)).state).toBe('completed');
+  const b = await bindingOf(job.id);
+  for (const phase of SKIP_PHASES) expect(await verify(phase, b)).toBe(true);
+  // Live flips, measured again in the completion transaction.
+  await topology("UPDATE sources SET local_path=$1 WHERE id='default'", [checkoutDir]);
+  for (const phase of CHECKOUT) expect(await verify(phase, b)).toBe(false);
+  await topology("UPDATE sources SET local_path=NULL WHERE id='default'", []);
+  await engine.setConfig('sync.repo_path', checkoutDir); // input has no source_id: the legacy handler would use it
+  for (const phase of CHECKOUT) expect(await verify(phase, b)).toBe(false);
+  await engine.executeRaw("DELETE FROM config WHERE key='sync.repo_path'");
+  for (const phase of CHECKOUT) expect(await verify(phase, b)).toBe(true);
+  process.env.GBRAIN_SCHEMA_PACK = CONCEPTS_PACK;
+  expect(await verify('synthesize_concepts', b)).toBe(false);
+  process.env.GBRAIN_SCHEMA_PACK = 'synthetic-missing-pack';
+  expect(await verify('synthesize_concepts', b)).toBe(false); // unresolvable is not proof
+  process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK;
+  expect(await verify('synthesize_concepts', b)).toBe(true);
+  for (const [phase, key] of Object.entries(FLAGS) as [SkipPhase, string][]) {
+    await engine.setConfig(key, 'true');
+    expect(await verify(phase, b)).toBe(false);
+    await engine.setConfig(key, 'false');
+    expect(await verify(phase, b)).toBe(true);
+    await engine.executeRaw('DELETE FROM config WHERE key=$1', [key]);
+  }
+  expect(await verify('enrich_thin', b)).toBe(true);
+  await engine.setConfig(FLAGS.enrich_thin, 'yes'); // enrich_thin's own spelling rule
+  expect(await verify('enrich_thin', b)).toBe(false);
+  await engine.executeRaw('DELETE FROM config WHERE key=$1', [FLAGS.enrich_thin]);
+  // Recorded flips: a consistent (size/sha-valid) record whose measurement does not prove the skip.
+  const recorded: Record<SkipPhase, (m: any) => any> = {
+    lint: m => ({ ...m, configRepoPath: '/repo' }), backlinks: m => ({ ...m, inputRepoPath: '/repo' }), sync: m => ({ ...m, sourceLocalPath: '/repo' }),
+    synthesize: m => ({ ...m, sourceBound: 'yes' }), extract: m => ({ ...m, extra: true }), patterns: m => ({ ...m, gate: 'flag' }),
+    synthesize_concepts: m => ({ ...m, declared: [...m.declared, 'synthesize_concepts'] }),
+    drift: m => ({ ...m, value: 'true' }), enrich_thin: m => ({ ...m, value: 'on' }), skillopt: m => ({ ...m, key: 'cycle.other.enabled' }),
+  };
+  for (const phase of SKIP_PHASES) {
+    const restore = await rewriteOutcome(job.id, phase, b.generation, o => ({ ...o, measured: recorded[phase](o.measured) }));
+    expect(await verify(phase, b)).toBe(false);
+    await restore();
+    expect(await verify(phase, b)).toBe(true);
+  }
+  const restore = await rewriteOutcome(job.id, 'lint', b.generation, o => ({ ...o, disposition: 'disabled' }));
+  expect(await verify('lint', b)).toBe(false); await restore();
+  // A header bound to another job/claim is an integrity failure, not a quiet false.
+  const forged = await rewriteOutcome(job.id, 'lint', b.generation, o => ({ ...o, inputDigest: '0'.repeat(64) }));
+  await expect(verify('lint', b)).rejects.toMatchObject({ code: 'phase_integrity' }); await forged();
+}, 120_000);
+
+test('condition does not hold: the job parks with a bounded reason before ANY adapter runs and records nothing', async () => {
+  const cases: { name: string; source?: string; input?: Record<string, unknown>; arrange: () => Promise<void>; reason: string }[] = [
+    { name: 'checkout source', source: checkoutSource, arrange: async () => {}, reason: 'lint_checkout_present' },
+    { name: 'input repoPath', source: 'default', input: { repoPath: checkoutDir }, arrange: async () => {}, reason: 'lint_checkout_present' },
+    { name: 'pack declares concepts', source: 'default', input: {}, arrange: async () => { process.env.GBRAIN_SCHEMA_PACK = CONCEPTS_PACK; }, reason: 'synthesize_concepts_declared_by_pack' },
+    { name: 'pack unresolved', source: 'default', input: {}, arrange: async () => { process.env.GBRAIN_SCHEMA_PACK = 'synthetic-missing-pack'; }, reason: 'synthesize_concepts_pack_unresolved' },
+    { name: 'drift enabled', source: 'default', input: {}, arrange: () => engine.setConfig(FLAGS.drift, 'true'), reason: 'drift_enabled' },
+    { name: 'enrich_thin enabled', source: 'default', input: {}, arrange: () => engine.setConfig(FLAGS.enrich_thin, 'yes'), reason: 'enrich_thin_enabled' },
+    { name: 'skillopt enabled', source: 'default', input: {}, arrange: () => engine.setConfig(FLAGS.skillopt, 'true'), reason: 'skillopt_enabled' },
+  ];
+  for (const c of cases) {
+    await engine.executeRaw('DELETE FROM minion_jobs');
+    await engine.executeRaw('DELETE FROM config WHERE key=ANY($1::text[])', [Object.values(FLAGS)]);
+    process.env.GBRAIN_SCHEMA_PACK = ATOMS_ONLY_PACK;
+    const f = await fixture(c.source);
+    await c.arrange();
+    const job = await f.schedule(c.input);
+    const row = await runWorker(f.control, job.id);
+    expect({ name: c.name, status: row.status, attempts: row.attempts_made }).toEqual({ name: c.name, status: 'delayed', attempts: 0 });
+    expect(row.error_text).toContain(c.reason);
+    expect(await artifacts(job.id)).toEqual([]); // not even extract_facts ran
+    expect(chatCalls).toBe(0);
+  }
+  expect(readdirSync(checkoutDir)).toEqual([]);
+}, 240_000);
+
+test('pause: the pump parks before any skip-adapter write unless every planned adapter phase is allowed', async () => {
+  const f = await fixture();
+  const { job, token } = await f.claim();
+  for (const allow of [[], ['extract_facts'], ['lint', 'backlinks', 'sync', 'extract_facts']]) {
+    const paused = f.port(pauseOf(allow));
+    expect(await paused.startup({ queue: 'default', registeredNames: ['autopilot-cycle'] })).toMatchObject({ state: 'ready' });
+    expect(await paused.runPhases(job.id, token)).toEqual({ state: 'parked', phases: [], reason: 'autopilot_paused' });
+  }
+  expect(await artifacts(job.id)).toEqual([]);
+  const allowed = f.port(pauseOf(['lint', 'backlinks', 'sync', 'extract', 'extract_facts']));
+  expect(await allowed.startup({ queue: 'default', registeredNames: ['autopilot-cycle'] })).toMatchObject({ state: 'ready' });
+  const result = await allowed.runPhases(job.id, token);
+  expect(result.state).toBe('completed');
+  expect(result.phases).toContainEqual({ phase: 'lint', state: 'ran', disposition: 'no_brain_dir' });
+  const b = await bindingOf(job.id);
+  expect((await outcomeOf(job.id, 'lint', b.generation))?.measured).toMatchObject({ gate: 'checkout', sourceLocalPath: null });
+}, 120_000);
+
+test('doctor: phase readiness lists verified vs unverified phases per protected task; freshness never stamps', async () => {
+  const coverage = await protectedPhaseVerifierCoverage();
+  const cycle = coverage.find(c => c.task === 'autopilot-cycle')!;
+  expect(cycle.verified).toEqual([...PROTECTED_PHASES]);
+  expect(cycle.unverified).toEqual(ALL_PHASES.filter(p => !(PROTECTED_PHASES as readonly string[]).includes(p)));
+  expect(cycle.unverified).toContain('recompute_emotional_weight');
+  expect(SOURCE_FRESHNESS_PHASES.filter(p => cycle.unverified.includes(p))).toEqual(['recompute_emotional_weight']);
+  expect(coverage.find(c => c.task === 'autopilot-global-maintenance')).toEqual(
+    { task: 'autopilot-global-maintenance', verified: [], unverified: [...MAINTENANCE_PHASES] });
+  const running = await computeAutopilotPauseCheck(engine, { config: { engine: BACKEND } as GBrainConfig });
+  expect(running).toMatchObject({ status: 'ok', message: 'autopilot: running (no pause control)' });
+  expect(running.details?.phase_verifiers).toMatchObject({
+    'autopilot-cycle': { verified: [...PROTECTED_PHASES], freshness_can_stamp: false },
+    'autopilot-global-maintenance': { verified: [], freshness_can_stamp: false } });
+  const paused = await computeAutopilotPauseCheck(engine, { config: { engine: BACKEND, autopilot: { pause: {
+    paused: true, reason: 'engine-cutover', since: SINCE, allow_phases: [] } } } as unknown as GBrainConfig });
+  expect(paused.status).toBe('warn');
+  expect(paused.message).toContain(`Protected phase verifiers: autopilot-cycle ${PROTECTED_PHASES.length}/${ALL_PHASES.length}, `
+    + `autopilot-global-maintenance 0/${MAINTENANCE_PHASES.length}; protected completion never stamps freshness`);
+});

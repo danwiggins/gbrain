@@ -151,9 +151,13 @@ count. A PR that moves a phase onto its own job must update
 
 `worker-phase-pump.ts` runs the protected adapters of an `autopilot-cycle`
 job's original whole-phase plan through the controlled job context
-(`runProtectedPhases`). Adapters exist for `extract_facts` and
-`extract_atoms` only; every other census phase still has no verifier, so
-completion never stamps source-cycle or global freshness.
+(`runProtectedPhases`). Adapters exist for `extract_facts`, `extract_atoms`
+and the genuine-skip phases below; every other census phase still has no
+verifier, so completion never stamps source-cycle or global freshness (doctor
+`autopilot_pause` lists verified vs unverified phases per protected task in
+`details.phase_verifiers`, and in its message while paused). Adapters run only
+inside `autopilot-cycle` jobs: no `autopilot-global-maintenance` phase is
+verified yet.
 
 - The plan is recomputed from the job's original admitted input, bound to the
   native permit's digests, with the legacy handler's normalization. A phase the
@@ -229,3 +233,35 @@ completion never stamps source-cycle or global freshness.
 - A non_authoritative page that becomes harmlessly in_sync at the same revision
   fails verification closed (false) until the next walk.
 - Sources larger than FACTS_PAGE_LIMIT never verify (no cross-job cursor-chain proof).
+
+### Genuine-skip adapters (Track D2)
+
+`worker-phase-skips.ts` covers the census phases whose correct protected
+behaviour is the skip the legacy cycle already takes. The adapter does no
+filesystem, provider or page work: it measures the skip condition inside the
+transaction that re-asserts the live permit phase and records that measurement
+insert-once as the generation's outcome.
+
+| Phases | Disposition | Measured condition |
+|---|---|---|
+| lint, backlinks, sync, synthesize, extract, patterns | `no_brain_dir` | The legacy handler's checkout for this job is null (source-bound input: the source's `local_path`; otherwise the input's `repoPath`, else `sync.repo_path`), and the bound source has no `local_path`. |
+| synthesize_concepts | `not_in_active_pack` | The active pack resolves and does not declare the phase. An unresolvable pack is not proof (the legacy gate maps it to "not declared"). |
+| enrich_thin, skillopt, drift | `disabled` | The DB-plane enable key reads OFF under the phase's own predicate (`cycle/phase-gates.ts`, shared with the legacy wrappers). |
+
+- The verifier accepts only a record whose measurement proves the skip, and
+  measures again in the completion transaction. A checkout, pack declaration or
+  enable key that appears later makes the phase unproven.
+- When a planned skip phase's condition does not hold, the phase is real work
+  that is not migrated. The pump parks the job before any adapter runs, with
+  reason `<phase>_checkout_present`, `<phase>_declared_by_pack`,
+  `<phase>_pack_unresolved` or `<phase>_enabled`. Nothing is recorded and no
+  attempt is consumed. Turning such a phase on is a later adapter's job, not a
+  config flip.
+- `drift` is not in the deployed-pin census: the phase was wired into the cycle
+  after that pin. Default OFF (`dream.drift.enabled`), and its skip does not
+  depend on a checkout. Enabled, it is real work: up to `max_per_cycle` paid
+  judge calls under a `BudgetMeter`, then one `reports/drift-<date>` page
+  written through raw `engine.putPage` into the default source. A protected
+  adapter would need principal-scoped spend, a frozen candidate plan before any
+  paid call, and that page published as a native `put_page` request with a
+  reserved request ID. That adapter is not built; enabling drift parks the job.
