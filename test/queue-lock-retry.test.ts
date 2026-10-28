@@ -23,7 +23,7 @@ function connEndedError(): Error & { code: string } {
 }
 
 function isAuthorityInventory(sql: string): boolean {
-  return sql.includes('SELECT id, submission_authority FROM minion_jobs') &&
+  return sql.includes('SELECT id, submission_authority, jsonb_typeof(submission_authority) AS authority_type FROM minion_jobs') &&
     sql.includes('submission_authority IS DISTINCT FROM');
 }
 

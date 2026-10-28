@@ -12,6 +12,9 @@ import { describe, expect, test } from 'bun:test';
 import { MinionQueue } from '../src/core/minions/queue.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
 
+// The generic renewal reads the ORIGINAL queue/authority on the same direct
+// route (same caller signal), then CASes those bytes in the UPDATE.
+const AUTHORITY = { version: 1, kind: 'application' };
 function makeCaptureEngine() {
   const calls: Array<{
     sql: string;
@@ -26,6 +29,9 @@ function makeCaptureEngine() {
       opts?: { signal?: AbortSignal },
     ) => {
       calls.push({ sql, params, opts });
+      if (sql.startsWith('SELECT queue, submission_authority')) {
+        return [{ queue: 'default', submission_authority: AUTHORITY, authority_type: 'object' }];
+      }
       return [{ id: 1 }];
     },
   } as unknown as BrainEngine;
@@ -41,10 +47,13 @@ describe('MinionQueue.renewLock signal forwarding (issue #6)', () => {
     const ok = await queue.renewLock(7, 'tok-xyz', 30_000, { signal: ac.signal });
 
     expect(ok).toBe(true);
-    expect(calls.length).toBe(1);
-    expect(calls[0].sql).toContain('UPDATE minion_jobs SET lock_until');
-    expect(calls[0].params).toEqual([30_000, 7, 'tok-xyz']);
+    expect(calls.length).toBe(2);
+    expect(calls[0].sql).toContain('SELECT queue, submission_authority');
+    expect(calls[0].params).toEqual([7]);
     expect(calls[0].opts?.signal).toBe(ac.signal);
+    expect(calls[1].sql).toContain('UPDATE minion_jobs SET lock_until');
+    expect(calls[1].params).toEqual([30_000, 7, 'tok-xyz', AUTHORITY, 'default']);
+    expect(calls[1].opts?.signal).toBe(ac.signal);
   });
 
   test('legacy 3-arg call still works (opts undefined)', async () => {
@@ -54,7 +63,8 @@ describe('MinionQueue.renewLock signal forwarding (issue #6)', () => {
     const ok = await queue.renewLock(7, 'tok-xyz', 30_000);
 
     expect(ok).toBe(true);
-    expect(calls[0].opts).toBeUndefined();
+    expect(calls.length).toBe(2);
+    expect(calls.every(call => call.opts === undefined)).toBe(true);
   });
 
   test('token-fence miss returns false regardless of signal', async () => {

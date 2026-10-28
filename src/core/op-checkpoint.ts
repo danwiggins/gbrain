@@ -2,6 +2,7 @@ import { assertAutomaticRetention } from './retention-policy.ts';
 import { createHash } from 'crypto';
 import type { BrainEngine } from './engine.ts';
 import { withRetry, BULK_RETRY_OPTS, RetryAbortError } from './retry.ts';
+import { assertGenericCheckpointOp, RETENTION_SWEEP_OP } from './minions/retention-sweep-contract.ts';
 
 /** Max paths per append-INSERT round-trip; bounds the param-array size. */
 const APPEND_CHUNK = 1000;
@@ -39,6 +40,7 @@ async function durableWrite(
   label: string,
   fn: () => Promise<unknown>,
 ): Promise<boolean> {
+  assertGenericCheckpointOp(key.op);
   try {
     await withRetry(fn, BULK_RETRY_OPTS);
     return true;
@@ -116,6 +118,7 @@ export async function loadOpCheckpoint(
   engine: BrainEngine,
   key: OpCheckpointKey,
 ): Promise<string[]> {
+  assertGenericCheckpointOp(key.op);
   try {
     // v0.42.x (#1794): union the new append-only child rows (op_checkpoint_paths)
     // with the legacy `completed_keys` JSONB array (recordCompleted consumers +
@@ -177,6 +180,7 @@ export async function recordCompleted(
   key: OpCheckpointKey,
   keys: string[],
 ): Promise<boolean> {
+  assertGenericCheckpointOp(key.op);
   // REPLACE semantics (kept deliberately — #1794 V3). Callers like
   // extract-conversation-facts serialize a MUTABLE map through here and rely on
   // stale keys being REMOVED; an append would make them unremovable. The full
@@ -219,6 +223,7 @@ export async function appendCompleted(
   key: OpCheckpointKey,
   deltaKeys: string[],
 ): Promise<boolean> {
+  assertGenericCheckpointOp(key.op);
   if (deltaKeys.length === 0) return true;
   for (let i = 0; i < deltaKeys.length; i += APPEND_CHUNK) {
     const chunk = deltaKeys.slice(i, i + APPEND_CHUNK);
@@ -242,6 +247,7 @@ export async function appendCompletedOnce(
   key: OpCheckpointKey,
   deltaKeys: string[],
 ): Promise<boolean> {
+  assertGenericCheckpointOp(key.op);
   if (deltaKeys.length === 0) return true;
   try {
     await engine.executeRawDirect(APPEND_PATHS_SQL, [key.op, key.fingerprint, deltaKeys]);
@@ -263,6 +269,7 @@ export async function clearOpCheckpoint(
   engine: BrainEngine,
   key: OpCheckpointKey,
 ): Promise<void> {
+  assertGenericCheckpointOp(key.op);
   // Delete the parent (FK ON DELETE CASCADE drops the child rows), then a
   // belt-and-suspenders child delete for any rows whose parent was somehow
   // absent. Both routed through the direct pool + retry so a clean-exit clear
@@ -499,11 +506,11 @@ export async function purgeStaleCheckpoints(
     const rows = await engine.executeRaw<{ count: string | number }>(
       `WITH deleted AS (
          DELETE FROM op_checkpoints
-         WHERE updated_at < now() - ($1 || ' days')::interval
+         WHERE updated_at < now() - ($1 || ' days')::interval AND op<>$2
          RETURNING 1
        )
        SELECT count(*)::text AS count FROM deleted`,
-      [String(ttlDays)],
+      [String(ttlDays), RETENTION_SWEEP_OP],
     );
     return Number(rows[0]?.count ?? 0);
   } catch (e) {

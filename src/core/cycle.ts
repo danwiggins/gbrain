@@ -47,6 +47,7 @@ import { existsSync, readFileSync, writeFileSync, unlinkSync, mkdirSync, statSyn
 import { join } from 'path';
 import { gbrainPath } from './config.ts';
 import type { BrainEngine } from './engine.ts';
+import type { RetentionFailureProgress } from './retention-maintenance.ts';
 import { createProgress, type ProgressReporter } from './progress.ts';
 import { getCliOptions, cliOptsToProgressOptions } from './cli-options.ts';
 import { tryAcquireDbLock, reapDeadHolderLocks, LockStolenError, type DbLockHandle } from './db-lock.ts';
@@ -1660,16 +1661,18 @@ async function runPhaseEmbed(engine: BrainEngine, dryRun: boolean, signal?: Abor
 
 /** Retention holds are explicit results and do not stop other maintenance phases. */
 async function runPhasePurge(engine: BrainEngine, dryRun: boolean): Promise<PhaseResult> {
+  let progress: RetentionFailureProgress | undefined;
   try {
     const { runRetentionPurge } = await import('./retention-maintenance.ts');
-    const result = await runRetentionPurge(engine, dryRun);
+    const result = await runRetentionPurge(engine, dryRun, value => { progress = value; });
     const changed = ['purged_pages_count','purged_sources_count','purged_checkpoints_count','purged_jobs_count'].some(key => Number(result[key] ?? 0) > 0);
-    return { phase: 'purge', status: result.status === 'retention-held' ? changed ? 'warn' : 'skipped' : 'ok', duration_ms: 0,
-      summary: result.status === 'retention-held' ? changed ? 'approved retention maintenance ran; other classes retention-held' : 'retention-held: irreversible maintenance held by operator policy' : 'approved retention maintenance completed',
+    const incomplete = result.jobs_prune_incomplete === true;
+    return { phase: 'purge', status: incomplete ? 'warn' : result.status === 'retention-held' ? changed ? 'warn' : 'skipped' : 'ok', duration_ms: 0,
+      summary: incomplete ? `bounded retention batch finished; further admitted job ranges remain${result.status === 'retention-held' ? '; other classes retention-held' : ''}` : result.status === 'retention-held' ? changed ? 'approved retention maintenance ran; other classes retention-held' : 'retention-held: irreversible maintenance held by operator policy' : 'approved retention maintenance completed',
       details: result };
   } catch (e) {
     return { phase: 'purge', status: 'fail', duration_ms: 0, summary: 'retention maintenance failed',
-      details: {}, error: makeErrorFromException(e) };
+      details: progress ? { retention_progress: progress } : {}, error: makeErrorFromException(e) };
   }
 }
 
