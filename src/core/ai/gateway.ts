@@ -1913,6 +1913,8 @@ export interface EmbedOpts {
    * rejects the insert/search. NULL preserves the global-default.
    */
   dimensions?: number;
+  /** false: a token-limit rejection throws instead of re-sending halves (budgeted maintenance). */
+  splitOnTokenLimit?: boolean;
 }
 
 export async function embed(texts: string[], opts?: EmbedOpts): Promise<Float32Array[]> {
@@ -2213,7 +2215,7 @@ async function embedSubBatch(
     // On token-limit error, tighten the recipe's effective safety factor
     // (so the next embed() pre-splits smaller) and recursively halve THIS
     // batch to make forward progress without dropping work.
-    if (isTokenLimitError(err) && texts.length > MIN_SUB_BATCH) {
+    if (opts?.splitOnTokenLimit !== false && isTokenLimitError(err) && texts.length > MIN_SUB_BATCH) {
       shrinkOnMiss(recipe);
       const mid = Math.ceil(texts.length / 2);
       const left = await embedSubBatch(texts.slice(0, mid), model, providerOpts, expectedDims, recipe, modelId, opts);

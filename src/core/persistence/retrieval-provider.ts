@@ -37,7 +37,7 @@ export function nativeMaintenanceEmbedding(prepared: Pick<ProjectionSnapshot, 'e
       options.abortSignal?.throwIfAborted();
       const batch = texts.slice(offset, offset + 100);
       const result = await embed(batch, { embeddingModel: model, dimensions,
-        inputType: 'document', maxRetries: 0, abortSignal: options.abortSignal });
+        inputType: 'document', maxRetries: 0, splitOnTokenLimit: false, abortSignal: options.abortSignal });
       verify();
       if (result.length !== batch.length || result.some(vector => vector.length !== dimensions
         || Array.from(vector).some(value => !Number.isFinite(value)))) {
