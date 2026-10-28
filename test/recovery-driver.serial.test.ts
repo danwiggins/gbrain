@@ -134,6 +134,8 @@ describe('fence primitives (pure)', () => {
       expect(routingEnvironment(env)).toEqual(Object.keys(env));
       expect(refusalCode(() => assertFencedTarget(s, t, env))).toBe('routing_environment_present');
     }
+    expect(routingEnvironment({ PGDATA: '/var/lib/postgresql/data', PG_MAJOR: '16', PATH: '/bin' })).toEqual([]);  // server-only / image metadata
+    expect(routingEnvironment({ PGDATA: '/x', PGHOSTADDR: '10.0.0.1' })).toEqual(['PGHOSTADDR']);
     withConfig({ engine: 'postgres', database_url: 'postgres://u@prod-alias:5432/brain' });
     try { expect(refusalCode(() => assertFencedTarget(s, t, {}))).toBe('configured_brain_present'); }
     finally { withConfig(null); }

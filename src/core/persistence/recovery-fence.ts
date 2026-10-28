@@ -134,9 +134,12 @@ export const pathIdentity = (path: string): PathIdentity => ({ path: canonicalPa
 // ---------------------------------------------------------------------------
 // Configured brain and route-influencing environment
 
-/** Names of every environment variable that could route an engine or libpq. */
+/** Server-only variables that no client (libpq, postgres.js) reads. */
+const SERVER_ONLY_PG_ENV = new Set(['PGDATA']);
+/** Names of every environment variable that could route an engine or libpq
+ * (deliberately broader than libpq's documented set). */
 export function routingEnvironment(env: NodeJS.ProcessEnv = process.env): string[] {
-  return Object.keys(env).filter(name => env[name] !== undefined && env[name] !== ''
+  return Object.keys(env).filter(name => env[name] !== undefined && env[name] !== '' && !SERVER_ONLY_PG_ENV.has(name)
     && (/^PG[A-Z]/.test(name) || ['DATABASE_URL', 'GBRAIN_DATABASE_URL', 'GBRAIN_DIRECT_DATABASE_URL'].includes(name))).sort();
 }
 export interface ConfiguredBrain { home: string; databasePath: string | null; databaseUrlConfigured: boolean }
