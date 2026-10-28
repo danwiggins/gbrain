@@ -12,6 +12,8 @@
  * Unknown identity always refuses.
  */
 import { createHash } from 'node:crypto';
+import { isIP } from 'node:net';
+import { lookup } from 'node:dns/promises';
 import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { BrainEngine } from '../engine.ts';
@@ -27,10 +29,11 @@ export function refuse(code: string, message: string, details?: unknown): never 
 // ---------------------------------------------------------------------------
 // PostgreSQL connection strings: a strict subset of libpq URIs
 
-const ALLOWED_QUERY = new Set(['sslmode', 'application_name']);
+const ALLOWED_QUERY = new Set(['sslmode', 'application_name', 'sslrootcert']);
 const SSLMODES = new Set(['disable', 'allow', 'prefer', 'require', 'verify-ca', 'verify-full']);
 const SAFE_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}$/;
-export interface PgConnection { host: string; port: string; database: string; user: string; password: string | null; sslmode: string | null; applicationName: string | null }
+export interface PgConnection { host: string; port: string; database: string; user: string; password: string | null; sslmode: string | null; applicationName: string | null;
+  /** Native tools only (libpq PGSSLROOTCERT); never sent to the engine. */ sslrootcert: string | null }
 export function parsePgConnection(raw: unknown, role: string): PgConnection {
   const bad = (why: string): never => refuse('locator_invalid', `PostgreSQL ${role}: ${why}`);
   if (typeof raw !== 'string' || !/^postgres(ql)?:\/\//.test(raw)) bad('must be a postgres:// URI (keyword/value strings are refused).');
@@ -39,7 +42,7 @@ export function parsePgConnection(raw: unknown, role: string): PgConnection {
   if (url.hash) bad('fragments are refused.');
   const seen = new Set<string>();
   for (const [key] of url.searchParams) {
-    if (!ALLOWED_QUERY.has(key)) refuse('locator_query_parameter_refused', `PostgreSQL ${role}: query parameter "${key}" is refused (allowed: sslmode, application_name).`);
+    if (!ALLOWED_QUERY.has(key)) refuse('locator_query_parameter_refused', `PostgreSQL ${role}: query parameter "${key}" is refused (allowed: sslmode, application_name, sslrootcert).`);
     if (seen.has(key)) bad(`duplicate query parameter "${key}".`);
     seen.add(key);
   }
@@ -58,7 +61,9 @@ export function parsePgConnection(raw: unknown, role: string): PgConnection {
   if (sslmode !== null && !SSLMODES.has(sslmode)) bad('invalid sslmode.');
   const applicationName = url.searchParams.get('application_name');
   if (applicationName !== null && !SAFE_NAME.test(applicationName)) bad('invalid application_name.');
-  return { host, port, database, user, password, sslmode, applicationName };
+  const sslrootcert = url.searchParams.get('sslrootcert');
+  if (sslrootcert !== null && (!isAbsolute(sslrootcert) || !existsSync(sslrootcert) || !statSync(sslrootcert).isFile())) bad('sslrootcert must be an existing absolute file.');
+  return { host, port, database, user, password, sslmode, applicationName, sslrootcert };
 }
 /** Canonical URI rebuilt from the parsed fields: the only form an engine sees
  * (never logged; receipts carry redactPgUrl of it). */
@@ -68,15 +73,34 @@ export function canonicalPgUrl(c: PgConnection): string {
   url.username = encodeURIComponent(c.user); if (c.password !== null) url.password = encodeURIComponent(c.password);
   if (c.sslmode !== null) url.searchParams.set('sslmode', c.sslmode);
   if (c.applicationName !== null) url.searchParams.set('application_name', c.applicationName);
+  if (c.sslrootcert !== null) url.searchParams.set('sslrootcert', c.sslrootcert);
   const rebuilt = url.toString();
   // Round-trip: the canonical form must parse back to exactly these fields.
   const again = parsePgConnection(rebuilt, 'canonical');
   if (JSON.stringify(again) !== JSON.stringify(c)) refuse('locator_invalid', 'PostgreSQL URI does not round-trip canonically.');
   return rebuilt;
 }
-/** Discrete libpq environment for native tools; service/password files disabled. */
-export function nativeToolEnv(c: PgConnection, emptyDir: string): Record<string, string> {
+/** The URI an engine connects with: canonical, minus tool-only fields. */
+export function engineUrl(c: PgConnection): string {
+  const url = new URL(canonicalPgUrl(c)); url.searchParams.delete('sslrootcert'); return url.toString();
+}
+/** Resolve the host ONCE. Several addresses (round-robin, localhost -> ::1 and
+ * 127.0.0.1) are ambiguous and refuse: the operator must name one address. */
+export async function pinnedAddress(c: PgConnection,
+  resolve: (host: string) => Promise<Array<{ address: string }>> = host => lookup(host, { all: true, verbatim: true })): Promise<string> {
+  const host = c.host.replace(/^\[|\]$/g, '');
+  if (isIP(host)) return host;
+  let addresses: string[];
+  try { addresses = [...new Set((await resolve(host)).map(a => a.address))]; } catch { refuse('host_unresolved', `Cannot resolve ${host}.`); }
+  if (addresses.length !== 1) refuse('ambiguous_host_resolution', `${host} resolves to ${addresses.length} addresses; name exactly one (an IP literal).`, addresses);
+  return addresses[0];
+}
+/** Discrete libpq environment for native tools: the host is pinned to one
+ * address (PGHOSTADDR; PGHOST kept for TLS verification), service/password
+ * files disabled. Every writing tool session re-proves identity in-session. */
+export function nativeToolEnv(c: PgConnection, emptyDir: string, hostaddr?: string): Record<string, string> {
   return { PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C.UTF-8', PGHOST: c.host.replace(/^\[|\]$/g, ''), PGPORT: c.port,
+    ...(hostaddr ? { PGHOSTADDR: hostaddr } : {}), ...(c.sslrootcert !== null ? { PGSSLROOTCERT: c.sslrootcert } : {}),
     PGDATABASE: c.database, PGUSER: c.user, ...(c.password !== null ? { PGPASSWORD: c.password } : {}),
     ...(c.sslmode !== null ? { PGSSLMODE: c.sslmode } : {}), PGAPPNAME: c.applicationName ?? 'gbrain-recovery',
     PGSERVICEFILE: '/dev/null', PGPASSFILE: '/dev/null', PGSYSCONFDIR: emptyDir, PGOPTIONS: '', HOME: emptyDir };
@@ -94,8 +118,8 @@ export function parseRecoveryLocator(engine: RecoveryEngine, raw: unknown, role:
     return { engine, key: 'pglite:' + foldCase(path), display: path, path };
   }
   const pg = parsePgConnection(raw, role);
-  return { engine, key: `postgres://${pg.host.toLowerCase()}:${pg.port}/${pg.database}`, display: redactPgUrl(canonicalPgUrl(pg)),
-    url: canonicalPgUrl(pg), pg };
+  return { engine, key: `postgres://${pg.host.toLowerCase()}:${pg.port}/${pg.database}`, display: redactPgUrl(engineUrl(pg)),
+    url: engineUrl(pg), pg };
 }
 
 // ---------------------------------------------------------------------------
@@ -184,18 +208,25 @@ export function assertFencedTarget(source: RecoveryLocator, target: RecoveryLoca
 export interface LiveIdentity {
   system_identifier: string | null; database: string; database_oid: string; server_addr: string | null; server_port: string | null;
   server_version: string; cluster_name: string; postmaster_started: string | null;
+  /** Control-file timeline (increments on PITR promotion); null if unreadable. */
+  timeline_id: string | null;
+  /** Target-only marker `gbrain.recovery_fence` (custom setting); '' when unset. */
+  recovery_fence: string;
 }
 type Sql = Pick<BrainEngine, 'executeRaw'>;
 async function identityVia(sql: Sql): Promise<LiveIdentity> {
-  const [row] = await sql.executeRaw<{ database: string; oid: string; version: string; addr: string | null; port: string | null; cluster: string; started: string | null }>(
-    `SELECT current_database() AS database, (SELECT oid::text FROM pg_catalog.pg_database WHERE datname=current_database()) AS oid,
-      current_setting('server_version_num') AS version, inet_server_addr()::text AS addr, inet_server_port()::text AS port,
-      current_setting('cluster_name') AS cluster, pg_catalog.pg_postmaster_start_time()::text AS started`);
-  let system: string | null = null;
-  try { system = (await sql.executeRaw<{ id: string }>('SELECT system_identifier::text AS id FROM pg_catalog.pg_control_system()'))[0]?.id ?? null; }
-  catch { system = null; }
-  return { system_identifier: system, database: row.database, database_oid: row.oid, server_addr: row.addr, server_port: row.port,
-    server_version: row.version, cluster_name: row.cluster ?? '', postmaster_started: row.started };
+  // Every function is pg_catalog-qualified: a search_path cannot shadow it.
+  const [row] = await sql.executeRaw<{ database: string; oid: string; version: string; addr: string | null; port: string | null; cluster: string; started: string | null; fence: string | null }>(
+    `SELECT pg_catalog.current_database() AS database,
+      (SELECT d.oid::text FROM pg_catalog.pg_database d WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()) AS oid,
+      pg_catalog.current_setting('server_version_num') AS version, pg_catalog.host(pg_catalog.inet_server_addr()) AS addr,
+      pg_catalog.inet_server_port()::text AS port, pg_catalog.current_setting('cluster_name') AS cluster,
+      pg_catalog.pg_postmaster_start_time()::text AS started, pg_catalog.current_setting('gbrain.recovery_fence', true) AS fence`);
+  const control = async (q: string) => { try { return (await sql.executeRaw<{ v: string }>(q))[0]?.v ?? null; } catch { return null; } };
+  return { system_identifier: await control('SELECT system_identifier::text AS v FROM pg_catalog.pg_control_system()'),
+    database: row.database, database_oid: row.oid, server_addr: row.addr, server_port: row.port, server_version: row.version,
+    cluster_name: row.cluster ?? '', postmaster_started: row.started, recovery_fence: row.fence ?? '',
+    timeline_id: await control('SELECT timeline_id::text AS v FROM pg_catalog.pg_control_checkpoint()') };
 }
 /** Identity through BOTH the pooled and the direct route; they must agree, and
  * no engine table may resolve outside `public` (search_path shadowing). */
@@ -209,33 +240,68 @@ export async function assertSingleDestination(engine: BrainEngine): Promise<Live
     if (pooled[key] !== direct[key]) refuse('split_destination', 'The pooled and direct connections reach different databases.', { pooled, direct });
   }
   const names = RECOVERY_TABLES.map(t => t.table);
-  const shadowed = await engine.executeRaw<{ name: string }>(`SELECT n AS name FROM unnest($1::text[]) AS n
-    WHERE to_regclass(quote_ident(n)) IS DISTINCT FROM to_regclass('public.' || quote_ident(n))`, [names]);
+  const shadowed = await engine.executeRaw<{ name: string }>(`SELECT n AS name FROM pg_catalog.unnest($1::text[]) AS n
+    WHERE pg_catalog.to_regclass(pg_catalog.quote_ident(n)) IS DISTINCT FROM pg_catalog.to_regclass('public.' OPERATOR(pg_catalog.||) pg_catalog.quote_ident(n))`, [names]);
   if (shadowed.length) refuse('search_path_shadowed', 'Engine tables resolve outside public under the session search_path.', shadowed.map(r => r.name));
   return pooled;
 }
 export type FenceMode = 'fresh-logical' | 'pre-restored' | 'physical-clone';
+/** Operator expectations for --physical-clone, checked LIVE at every step. */
+export interface PhysicalCloneExpectation { clusterName: string; fenceMarker: string }
 /** Refuse unless the target is provably a different database (PostgreSQL). */
-export function assertLiveFence(source: LiveIdentity | undefined, target: LiveIdentity, mode: FenceMode): void {
+export function assertLiveFence(source: LiveIdentity | undefined, target: LiveIdentity, mode: FenceMode, clone?: PhysicalCloneExpectation): void {
   if (!source?.system_identifier || !target.system_identifier || !source.database_oid || !target.database_oid) {
     refuse('cluster_identity_unknown', 'Cannot prove the target is not the source (system identifier or database oid unavailable).');
   }
-  if (source.system_identifier !== target.system_identifier) return;
-  const sameDatabase = source.database_oid === target.database_oid || source.database === target.database;
   if (mode === 'physical-clone') {
     // A physical/PITR clone shares system identifier, oid and name with its
-    // source. Only a different running server can be told apart: the clone
-    // must carry its own non-empty cluster_name (a postmaster setting).
-    if (!target.cluster_name || target.cluster_name === source.cluster_name) {
-      refuse('physical_clone_unproven', 'A physical clone must set a cluster_name distinct from the source server.');
+    // source, so the clone must prove it is a DIFFERENT running server with
+    // live, target-only evidence; a historical label is never enough:
+    //  - its live cluster_name equals the operator's --expect-cluster-name,
+    //    which differs from the source's captured cluster_name;
+    //  - it carries gbrain.recovery_fence = the capture receipt sha256 (set on
+    //    the clone only; the source cannot hold a digest computed after capture);
+    //  - same system identifier => its timeline is strictly after the captured one.
+    if (!clone || !clone.clusterName || clone.clusterName === source.cluster_name || target.cluster_name !== clone.clusterName) {
+      refuse('physical_clone_unproven', 'The clone\'s live cluster_name must equal --expect-cluster-name, distinct from the source.');
+    }
+    if (!/^[a-f0-9]{64}$/.test(clone.fenceMarker) || target.recovery_fence !== clone.fenceMarker) {
+      refuse('physical_clone_unproven', 'The clone must set gbrain.recovery_fence to the capture receipt sha256.');
+    }
+    if (source.system_identifier === target.system_identifier
+      && (!source.timeline_id || !target.timeline_id || !(BigInt(target.timeline_id) > BigInt(source.timeline_id)))) {
+      refuse('physical_clone_unproven', 'A clone sharing the source system identifier must be on a later timeline.');
     }
     return;
   }
+  if (source.system_identifier !== target.system_identifier) return;
+  const sameDatabase = source.database_oid === target.database_oid || source.database === target.database;
   if (sameDatabase) refuse('target_is_source', 'The fenced target is the source database (same cluster and database identity).');
   refuse('target_shares_source_cluster', 'The fenced target must be on a separate cluster from the source.');
 }
+/** First statement of every writing tool session: abort unless this session
+ * reaches the fenced database (closes the probe -> reconnect window). */
+export function identityGuardSql(target: LiveIdentity): string {
+  for (const v of [target.system_identifier, target.database_oid]) if (!v || !/^[0-9]+$/.test(v)) refuse('cluster_identity_unknown', 'Fenced target identity is unknown.');
+  return `DO $gbrain_fence$ BEGIN
+  IF (SELECT system_identifier::text FROM pg_catalog.pg_control_system()) IS DISTINCT FROM '${target.system_identifier}'
+     OR (SELECT d.oid::text FROM pg_catalog.pg_database d WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()) IS DISTINCT FROM '${target.database_oid}'
+  THEN RAISE EXCEPTION 'gbrain recovery fence: tool session is not the fenced target'; END IF;
+END $gbrain_fence$;
+`;
+}
+/** Drop `CREATE ROLE x;` for roles the target already has (quoted or not);
+ * every ALTER/GRANT is kept. */
+export function filterExistingRoles(sql: string, existing: ReadonlySet<string>): string {
+  return sql.split('\n').filter(line => {
+    const m = /^CREATE ROLE ("(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*);$/.exec(line);
+    if (!m) return true;
+    const name = m[1].startsWith('"') ? m[1].slice(1, -1).replaceAll('""', '"') : m[1].toLowerCase();
+    return !existing.has(name);
+  }).join('\n');
+}
 export async function assertPublicConnectRevoked(engine: BrainEngine): Promise<void> {
-  const [{ open }] = await engine.executeRaw<{ open: boolean }>(`SELECT has_database_privilege('public', current_database(), 'CONNECT') AS open`);
+  const [{ open }] = await engine.executeRaw<{ open: boolean }>(`SELECT pg_catalog.has_database_privilege('public', pg_catalog.current_database(), 'CONNECT') AS open`);
   if (open !== false) refuse('target_not_fenced', 'PUBLIC can CONNECT to the fenced target; REVOKE CONNECT, TEMPORARY ... FROM PUBLIC first.');
 }
 

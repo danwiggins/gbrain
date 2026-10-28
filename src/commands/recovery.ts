@@ -16,8 +16,12 @@ export const RECOVERY_HELP = `Usage: gbrain recovery <subcommand> [flags]
 
 Fenced same-schema159 native recovery driver (G5). Not a production gate:
 every receipt records servingActivated: false and production_gates_passed: [].
-Never point --fenced-target at a live brain; it refuses when the target is the
-source, overlaps it, lies inside GBRAIN_HOME, or equals DATABASE_URL.
+Never point --fenced-target at a live brain. It refuses by IDENTITY: a target
+that is the source database (any address alias) or on the source's cluster;
+a PGLite target that is/overlaps the source, GBRAIN_HOME or the configured
+database_path; and it refuses outright while any PG* / DATABASE_URL /
+GBRAIN_DATABASE_URL / GBRAIN_DIRECT_DATABASE_URL variable is set or GBRAIN_HOME
+configures a PostgreSQL brain.
 
 Subcommands (run in this order; each later step names the earlier --out dir):
   identify        Read-only: brain id + schema fingerprint to pin for capture
@@ -36,9 +40,11 @@ Required on every subcommand:
   --out <new absolute dir>          Private evidence dir (never overwritten;
                                     every refusal writes its receipt here)
   ${NOT_PRODUCTION_ACK}
-PostgreSQL URIs: one TCP host, explicit user and database; the only query
-parameters accepted are sslmode and application_name. No PG* / DATABASE_URL
-environment and no configured PostgreSQL brain in GBRAIN_HOME.
+PostgreSQL URIs: one TCP host that resolves to exactly ONE address (else name
+an IP literal), explicit user and database; the only query parameters accepted
+are sslmode, application_name and sslrootcert (native tools only). Native tools
+are pinned to that address and every writing tool session re-proves the target
+identity in-session, in one transaction.
 Driver identity (one of):
   (git checkout)                    Must be clean, or --allow-dirty (recorded)
   --driver-manifest <MANIFEST.json> Compiled toolchain artifact (bun-compiled), or
@@ -50,8 +56,12 @@ capture:         --expected-brain-id <uuid> --expected-schema-sha256 <hex>
 restore-verify:  --capture <capture out dir> --capture-sha256 <its receipt_sha256>
                  --sequences strict|ahead-only   (owner choice; no default)
                  --target-state fresh|pre-restored
-                 [--physical-clone]  (PostgreSQL pre-restored physical/PITR clone:
-                                      requires a distinct cluster_name)
+                 [--physical-clone --expect-cluster-name <name>]
+                     (PostgreSQL pre-restored physical/PITR clone only: the clone's
+                      LIVE cluster_name must equal <name> (distinct from the
+                      source's), it must set gbrain.recovery_fence = the capture
+                      receipt sha256, and, sharing the source system identifier,
+                      be on a later timeline; re-checked at every later step)
 overlay-auth:    --prior <restore-verify out dir> --prior-sha256 <hex> --overlay <overlay.json>
 reconcile:       --prior <overlay-auth out dir> --prior-sha256 <hex> --surviving <surviving.json>
                  [--max-wait-seconds N]   (default 30)
@@ -72,7 +82,7 @@ const BOOLEANS = new Set(['allow-dirty', 'physical-clone']);
 const FLAGS: Record<RecoverySubcommand, string[]> = {
   identify: COMMON,
   capture: [...COMMON, 'expected-brain-id', 'expected-schema-sha256', 'producer-source', 'producer-artifact-sha256'],
-  'restore-verify': [...COMMON, 'capture', 'capture-sha256', 'sequences', 'target-state'],
+  'restore-verify': [...COMMON, 'capture', 'capture-sha256', 'sequences', 'target-state', 'expect-cluster-name'],
   'overlay-auth': [...COMMON, 'prior', 'prior-sha256', 'overlay'],
   reconcile: [...COMMON, 'prior', 'prior-sha256', 'surviving', 'max-wait-seconds'],
 };
@@ -115,8 +125,14 @@ export async function runRecoveryCli(args: string[], write: (text: string) => vo
     }
   } catch (error) { parseError = error; }
   // Any refusal from here on writes its receipt, once --out is a safe new dir.
+  // The datastores are pre-scanned from EVERY occurrence of their flags (both
+  // spellings), independent of where strict parsing stopped.
   try {
-    if (values.out) dir = createEvidenceDir(values.out, [values.source, values['fenced-target'], configuredBrain().databasePath]);
+    const all = (name: string) => args.flatMap((a, i) => a === '--' + name ? [args[i + 1]] : a.startsWith('--' + name + '=') ? [a.slice(name.length + 3)] : [])
+      .filter((v): v is string => typeof v === 'string');
+    const outs = all('out');
+    if (outs.length > 1) fail('duplicate_flag', '--out given twice; no evidence directory is created.');
+    if (outs.length === 1) dir = createEvidenceDir(outs[0], [...all('source'), ...all('fenced-target'), configuredBrain().databasePath]);
   } catch (error) { parseError ??= error; }
   try {
     if (parseError) throw parseError;
@@ -126,6 +142,8 @@ export async function runRecoveryCli(args: string[], write: (text: string) => vo
       receipt.unproven_boundaries.push('driver-source-uncommitted');
     }
     if (receipt.driver.runtime !== 'bun-compiled') receipt.unproven_boundaries.push('driver-not-compiled-manifest-bound');
+    if (receipt.driver.source_commit_basis !== 'git') receipt.unproven_boundaries.push('driver-source-commit-asserted');
+    if (receipt.driver.dependencies.installed_tree === 'unbound') receipt.unproven_boundaries.push('driver-dependencies-unbound');
     if (!ack) fail('acknowledgement_required', `Refusing without ${NOT_PRODUCTION_ACK}.`);
     const engine = values.engine;
     if (engine !== 'pglite' && engine !== 'postgres') fail('engine_required', '--engine pglite|postgres is required (no default).');
@@ -146,7 +164,7 @@ export async function runRecoveryCli(args: string[], write: (text: string) => vo
     receipt.target = { engine, key: target.key, locator: target.display };
     const configured = assertFencedTarget(source, target);
     if (!dir) fail('out_invalid', '--out is required.');
-    await runRecoveryDriver({ subcommand: subcommand!, engine, source, target, values, flags }, receipt, dir, configured);
+    await runRecoveryDriver({ subcommand: subcommand!, engine, source, target, values, flags, driver: receipt.driver }, receipt, dir, configured);
   } catch (error) {
     receipt.status = 'refused';
     receipt.refusal = asRefusal(error);

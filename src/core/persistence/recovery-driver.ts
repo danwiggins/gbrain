@@ -39,10 +39,11 @@ import { applyCurrentAuthOverlay, applySequencePolicy, assertOverlayOnlyDelta, c
   readNativeRecoveryEvidence, reconcileRecoveredJournal, restoreNativePgliteDump, SEQUENCE_POLICIES,
   type NativeRecoveryComparison, type SequencePolicy, type SurvivingRecoveryEvidence,
 } from './recovery-restore.ts';
-import { assertFencedTarget, assertLiveFence, assertPublicConnectRevoked, assertSingleDestination, nativeToolEnv, pathIdentity,
-  pathRelation, RecoveryDriverRefusal, refuse, routingEnvironment, treeDigest, type ConfiguredBrain, type FenceMode, type LiveIdentity,
-  type PathIdentity, type PgConnection, type RecoveryLocator } from './recovery-fence.ts';
-import type { DriverIdentity } from './recovery-driver-identity.ts';
+import { assertFencedTarget, assertLiveFence, assertPublicConnectRevoked, assertSingleDestination, filterExistingRoles, identityGuardSql,
+  nativeToolEnv, pathIdentity, pathRelation, pinnedAddress, RecoveryDriverRefusal, refuse, routingEnvironment, treeDigest,
+  type ConfiguredBrain, type FenceMode, type LiveIdentity, type PathIdentity, type PgConnection, type PhysicalCloneExpectation,
+  type RecoveryLocator } from './recovery-fence.ts';
+import { driverFingerprint, type DriverIdentity } from './recovery-driver-identity.ts';
 
 export { parseRecoveryLocator, RecoveryDriverRefusal } from './recovery-fence.ts';
 export { driverIdentity } from './recovery-driver-identity.ts';
@@ -104,7 +105,7 @@ export function writeReceipt(dir: string, receipt: RecoveryReceipt): string {
 }
 interface Prior { dir: string; receipt: RecoveryReceipt; sha256: string }
 /** A prior receipt is accepted only at the sha256 the operator pinned. */
-function loadPrior(dir: unknown, subcommand: RecoverySubcommand, status: string, expectedSha: unknown): Prior {
+function loadPrior(dir: unknown, subcommand: RecoverySubcommand, status: string, expectedSha: unknown, driver: DriverIdentity): Prior {
   if (typeof dir !== 'string' || !isAbsolute(dir)) refuse('prior_invalid', `A ${subcommand} evidence directory (absolute) is required.`);
   if (typeof expectedSha !== 'string' || !/^[a-f0-9]{64}$/.test(expectedSha)) refuse('prior_sha256_required', `The pinned ${subcommand} receipt sha256 is required.`);
   const root = realpathSync.native(dir);
@@ -113,6 +114,10 @@ function loadPrior(dir: unknown, subcommand: RecoverySubcommand, status: string,
   const receipt = JSON.parse(bytes.toString('utf8')) as RecoveryReceipt;
   if (receipt?.format !== RECOVERY_RECEIPT_FORMAT || receipt.subcommand !== subcommand || receipt.status !== status
     || receipt.servingActivated !== false) refuse('prior_not_accepted', `The prior evidence is not an accepted ${subcommand} receipt.`);
+  if (driverFingerprint(receipt.driver) !== driverFingerprint(driver)) {
+    refuse('driver_changed_across_chain', `The ${subcommand} step ran under a different driver executable/source.`,
+      { prior: receipt.driver?.executable_sha256, current: driver.executable_sha256 });
+  }
   return { dir: root, receipt, sha256: expectedSha };
 }
 function boundFile(dir: string, entry: unknown): string {
@@ -139,9 +144,9 @@ async function openEngine(locator: RecoveryLocator, path?: string): Promise<{ en
   try { return { engine, live: await assertSingleDestination(engine) }; }
   catch (error) { await engine.disconnect(); throw error; }
 }
-async function runTool(tool: string, args: string[], pg: PgConnection | null, work: string): Promise<string> {
+async function runTool(tool: string, args: string[], pg: { conn: PgConnection; hostaddr: string } | null, work: string): Promise<string> {
   const scratch = mkdtempSync(join(work, '.tool-'));
-  const env = pg ? nativeToolEnv(pg, scratch) : { PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C.UTF-8', HOME: scratch };
+  const env = pg ? nativeToolEnv(pg.conn, scratch, pg.hostaddr) : { PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C.UTF-8', HOME: scratch };
   try {
     const child = spawn(tool, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
     const out: Buffer[] = [], err: Buffer[] = [];
@@ -168,17 +173,22 @@ function snapshotPgliteSource(source: RecoveryLocator, out: string): { copy: str
   if (peekLock(path).held) refuse('source_in_use', 'A live process holds the PGLite source; quiesce it first.');
   const before = treeDigest(path, hashFile);
   const copy = join(out, 'source-copy');
-  cpSync(path, copy, { recursive: true, errorOnExist: true, force: false, preserveTimestamps: true });
-  chmodSync(copy, 0o700);
-  const after = treeDigest(path, hashFile), copied = treeDigest(copy, hashFile);
-  if (before !== after || before !== copied) refuse('source_changed_during_copy', 'The PGLite source changed while it was copied (not quiescent).');
+  try {
+    cpSync(path, copy, { recursive: true, errorOnExist: true, force: false, preserveTimestamps: true });
+    chmodSync(copy, 0o700);
+    const after = treeDigest(path, hashFile), copied = treeDigest(copy, hashFile);
+    if (before !== after || before !== copied) refuse('source_changed_during_copy', 'The PGLite source changed while it was copied (not quiescent).');
+  } catch (error) { rmSync(copy, { recursive: true, force: true }); throw error; }
   return { copy, identity: { ...pathIdentity(path), tree_sha256: before } };
 }
 async function openSource(o: RecoveryDriverOptions, out: string) {
   if (o.engine === 'postgres') { const opened = await openEngine(o.source); return { ...opened, cleanup: () => {}, sourceIdentity: { live: opened.live } }; }
   const snap = snapshotPgliteSource(o.source, out);
-  const opened = await openEngine(o.source, snap.copy);
-  return { ...opened, cleanup: () => rmSync(snap.copy, { recursive: true, force: true }), sourceIdentity: { path_identity: snap.identity, live: opened.live } };
+  const cleanup = () => rmSync(snap.copy, { recursive: true, force: true });
+  try {
+    const opened = await openEngine(o.source, snap.copy);
+    return { ...opened, cleanup, sourceIdentity: { path_identity: snap.identity, live: opened.live } };
+  } catch (error) { cleanup(); throw error; }  // never leave a source copy behind
 }
 
 // ---------------------------------------------------------------------------
@@ -191,6 +201,7 @@ export interface RecoveryDriverOptions {
   target: RecoveryLocator;
   values: Record<string, string>;
   flags: Set<string>;
+  driver: DriverIdentity;
 }
 type Run = (o: RecoveryDriverOptions, receipt: RecoveryReceipt, out: string) => Promise<void>;
 
@@ -222,7 +233,10 @@ const capture: Run = async (o, receipt, out) => {
     let nativeDump: Record<string, unknown>, roles: Record<string, unknown> | null = null, tools: Record<string, string> = {};
     let result: Awaited<ReturnType<typeof createNativeRecoveryCapture>>;
     if (o.engine === 'postgres') {
-      const pg = o.source.pg!;
+      // One resolved address, the one the engine reached; the snapshot id binds pg_dump to this capture's server.
+      const hostaddr = await pinnedAddress(o.source.pg!);
+      const pg = { conn: o.source.pg!, hostaddr };
+      receipt.source = { ...receipt.source, tool_hostaddr: hostaddr };
       tools = { pg_dump: await toolVersion('pg_dump', out), pg_dumpall: await toolVersion('pg_dumpall', out) };
       const dumpFile = join(out, 'native.dump');
       result = await createNativeRecoveryCapture(engine, { directory: staging, expected,
@@ -253,26 +267,37 @@ const capture: Run = async (o, receipt, out) => {
 };
 
 async function pgRestoreFresh(o: RecoveryDriverOptions, captureDir: string, cap: Record<string, any>, out: string, sourceLive?: LiveIdentity) {
-  const pg = o.target.pg!;
+  const hostaddr = await pinnedAddress(o.target.pg!);
+  const pg = { conn: o.target.pg!, hostaddr };
   const probe = await openEngine(o.target);
+  let live: LiveIdentity;
   try {
-    assertLiveFence(sourceLive, probe.live, 'fresh-logical');
-    const [{ relations }] = await probe.engine.executeRaw<{ relations: string }>(`SELECT count(*)::text AS relations FROM pg_catalog.pg_class c
-      JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public'`);
+    live = probe.live;
+    assertLiveFence(sourceLive, live, 'fresh-logical');
+    const [{ relations }] = await probe.engine.executeRaw<{ relations: string }>(`SELECT pg_catalog.count(*)::text AS relations FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace WHERE n.nspname OPERATOR(pg_catalog.=) 'public'`);
     if (relations !== '0') refuse('target_not_fresh', 'The fenced target database is not empty.');
     await assertPublicConnectRevoked(probe.engine);
   } finally { await probe.engine.disconnect(); }
+  // Every writing tool session starts with the identity guard and runs as ONE
+  // transaction (psql -1): if the pinned address reaches any other database,
+  // the guard raises before a single statement applies.
+  const guard = identityGuardSql(live);
   const existing = new Set((await runTool('psql', ['-X', '-At', '--no-password', '-c', 'SELECT rolname FROM pg_catalog.pg_roles'], pg, out)).trim().split('\n'));
-  const rolesSql = readFileSync(boundFile(captureDir, cap.roles), 'utf8').split('\n')
-    .filter(line => { const m = /^CREATE ROLE ([a-z_][a-z0-9_]*);$/.exec(line); return !(m && existing.has(m[1])); });
-  const rolesFile = join(out, 'roles-applied.sql'); writeFileSync(rolesFile, rolesSql.join('\n'), { mode: 0o600, flag: 'wx' });
-  await runTool('psql', ['-X', '-v', 'ON_ERROR_STOP=1', '-q', '--no-password', '-f', rolesFile], pg, out);
-  // Existing native restore: data loads before post-data triggers exist. The
-  // database is named, never given as a connection string.
-  await runTool('pg_restore', ['--exit-on-error', '--single-transaction', '--no-password', '--dbname', pg.database,
-    boundFile(captureDir, cap.native_dump)], pg, out);
-  return { roles_applied: { ...fileEntry(out, rolesFile), mutates_target_cluster_roles: true },
-    tools: { psql: await toolVersion('psql', out), pg_restore: await toolVersion('pg_restore', out) } };
+  const rolesFile = join(out, 'roles-applied.sql');
+  writeFileSync(rolesFile, guard + filterExistingRoles(readFileSync(boundFile(captureDir, cap.roles), 'utf8'), existing), { mode: 0o600, flag: 'wx' });
+  await runTool('psql', ['-X', '-1', '-v', 'ON_ERROR_STOP=1', '-q', '--no-password', '-f', rolesFile], pg, out);
+  // Existing native restore, streamed through a guarded session: pg_restore
+  // renders the dump (data before post-data triggers, as a direct restore),
+  // psql applies it in one transaction after the guard.
+  const script = join(out, 'restore.sql');
+  writeFileSync(script, guard, { mode: 0o600, flag: 'wx' });
+  const rendered = join(out, 'restore-rendered.sql');
+  await runTool('pg_restore', ['--exit-on-error', '--no-password', '--file', rendered, boundFile(captureDir, cap.native_dump)], null, out);
+  writeFileSync(script, readFileSync(rendered), { flag: 'a' }); rmSync(rendered);
+  await runTool('psql', ['-X', '-1', '-v', 'ON_ERROR_STOP=1', '-q', '--no-password', '-f', script], pg, out);
+  return { tool_hostaddr: hostaddr, identity_guard: 'in-session, single transaction', roles_applied: { ...fileEntry(out, rolesFile), mutates_target_cluster_roles: true },
+    restore_script: fileEntry(out, script), tools: { psql: await toolVersion('psql', out), pg_restore: await toolVersion('pg_restore', out) } };
 }
 
 function captureSourceLive(cap: RecoveryReceipt): LiveIdentity | undefined {
@@ -280,11 +305,11 @@ function captureSourceLive(cap: RecoveryReceipt): LiveIdentity | undefined {
 }
 /** Every step that touches the target re-proves the fence and that the target
  * is the database that was verified. */
-async function fencedTarget(o: RecoveryDriverOptions, cap: RecoveryReceipt, mode: FenceMode, verified: RecoveryReceipt | null) {
+async function fencedTarget(o: RecoveryDriverOptions, cap: Prior, mode: FenceMode, verified: RecoveryReceipt | null, clone?: PhysicalCloneExpectation) {
   const opened = await openEngine(o.target);
   try {
     if (o.engine === 'postgres') {
-      assertLiveFence(captureSourceLive(cap), opened.live, mode);
+      assertLiveFence(captureSourceLive(cap.receipt), opened.live, mode, clone);
       await assertPublicConnectRevoked(opened.engine);
       const was = (verified?.target as { live?: LiveIdentity } | null)?.live;
       if (verified && (!was || was.system_identifier !== opened.live.system_identifier || was.database_oid !== opened.live.database_oid
@@ -293,7 +318,7 @@ async function fencedTarget(o: RecoveryDriverOptions, cap: RecoveryReceipt, mode
       }
     } else {
       const now = pathIdentity(o.target.path!);
-      const sourceId = (cap.source as { path_identity?: PathIdentity } | null)?.path_identity;
+      const sourceId = (cap.receipt.source as { path_identity?: PathIdentity } | null)?.path_identity;
       if (!now.dev_ino || (sourceId?.dev_ino && sourceId.dev_ino === now.dev_ino)) refuse('target_is_source', 'The fenced target is the source datastore.');
       const was = (verified?.target as { path_identity?: PathIdentity } | null)?.path_identity;
       if (verified && was?.dev_ino !== now.dev_ino) refuse('target_identity_changed', 'The fenced target is not the datastore that was verified.');
@@ -309,12 +334,14 @@ const restoreVerify: Run = async (o, receipt, out) => {
   const state = o.values['target-state'];
   const physical = o.flags.has('physical-clone');
   if (physical && (state !== 'pre-restored' || o.engine !== 'postgres')) refuse('physical_clone_invalid', '--physical-clone applies only to a PostgreSQL --target-state pre-restored target.');
+  if (physical !== !!o.values['expect-cluster-name']) refuse('physical_clone_invalid', '--physical-clone and --expect-cluster-name go together.');
   const mode: FenceMode = state === 'fresh' ? 'fresh-logical' : physical ? 'physical-clone' : 'pre-restored';
-  const cap = loadPrior(o.values.capture, 'capture', 'captured', o.values['capture-sha256']);
+  const cap = loadPrior(o.values.capture, 'capture', 'captured', o.values['capture-sha256'], o.driver);
+  const clone = physical ? { clusterName: o.values['expect-cluster-name'], fenceMarker: cap.sha256 } : undefined;
   assertSameLineage(o, cap.receipt);
   receipt.prior = { dir: cap.dir, subcommand: 'capture', receipt_sha256: cap.sha256 };
   receipt.capture = { ...cap.receipt.capture, receipt_sha256: cap.sha256 };
-  receipt.fence = { ...receipt.fence, mode };
+  receipt.fence = { ...receipt.fence, mode, ...(clone ? { physical_clone: clone } : {}) };
   const c = cap.receipt.capture as Record<string, any>;
   const sourceEvidence = readNativeRecoveryEvidence(boundFile(cap.dir, c.archive), privateDir(out, 'source-evidence'));
   let restore: Record<string, unknown> = { performed_by: state === 'fresh' ? 'driver' : 'external' };
@@ -324,7 +351,7 @@ const restoreVerify: Run = async (o, receipt, out) => {
   } else if (state === 'fresh') {
     restore = { ...restore, method: 'pg_restore-single-transaction', ...(await pgRestoreFresh(o, cap.dir, c, out, captureSourceLive(cap.receipt))) };
   }
-  const { engine, live } = await fencedTarget(o, cap.receipt, mode, null);
+  const { engine, live } = await fencedTarget(o, cap, mode, null, clone);
   try {
     receipt.target = { ...receipt.target, ...targetRecord(o, live) };
     const target = await captureEvidence(engine, c.expected as RecoveryIdentity, out, 'target');
@@ -344,14 +371,17 @@ function assertSameLineage(o: RecoveryDriverOptions, prior: RecoveryReceipt): vo
 }
 /** overlay-auth and reconcile re-authenticate the whole chain back to capture. */
 function verifiedChain(o: RecoveryDriverOptions, verifyDir: unknown, verifySha: unknown) {
-  const verified = loadPrior(verifyDir, 'restore-verify', 'verified', verifySha);
-  const cap = loadPrior(verified.receipt.prior?.dir, 'capture', 'captured', verified.receipt.prior?.receipt_sha256);
+  const verified = loadPrior(verifyDir, 'restore-verify', 'verified', verifySha, o.driver);
+  const cap = loadPrior(verified.receipt.prior?.dir, 'capture', 'captured', verified.receipt.prior?.receipt_sha256, o.driver);
   assertSameLineage(o, verified.receipt); assertSameLineage(o, cap.receipt);
-  return { verified, cap, mode: ((verified.receipt.fence as { mode?: FenceMode } | null)?.mode ?? 'pre-restored') as FenceMode };
+  const fence = verified.receipt.fence as { mode?: FenceMode; physical_clone?: PhysicalCloneExpectation } | null;
+  const mode = (fence?.mode ?? 'pre-restored') as FenceMode;
+  if (mode === 'physical-clone' && fence?.physical_clone?.fenceMarker !== cap.sha256) refuse('physical_clone_unproven', 'The verified clone expectation does not bind this capture.');
+  return { verified, cap, mode, clone: mode === 'physical-clone' ? fence!.physical_clone : undefined };
 }
 
 const overlayAuth: Run = async (o, receipt, out) => {
-  const { verified, cap, mode } = verifiedChain(o, o.values.prior, o.values['prior-sha256']);
+  const { verified, cap, mode, clone } = verifiedChain(o, o.values.prior, o.values['prior-sha256']);
   receipt.prior = { dir: verified.dir, subcommand: 'restore-verify', receipt_sha256: verified.sha256 };
   receipt.capture = verified.receipt.capture; receipt.sequence_policy = verified.receipt.sequence_policy;
   receipt.fence = { ...receipt.fence, mode };
@@ -361,13 +391,15 @@ const overlayAuth: Run = async (o, receipt, out) => {
   const overlay = parseCurrentAuthOverlay(overlayInput);
   const expected = (cap.receipt.capture as { expected: RecoveryIdentity }).expected;
   const baseline = readNativeRecoveryEvidence(boundFile(verified.dir, (verified.receipt.result as any).target_capture), privateDir(out, 'verified-evidence'));
-  const { engine, live } = await fencedTarget(o, cap.receipt, mode, verified.receipt);
+  const { engine, live } = await fencedTarget(o, cap, mode, verified.receipt, clone);
   try {
     receipt.target = { ...receipt.target, ...targetRecord(o, live) };
     const before = await captureEvidence(engine, expected, out, 'before');
     try { assertOverlayOnlyDelta(compareNativeRecoveryEvidence(baseline, before.evidence)); }
     catch (error) { refuse('target_drifted_since_verification', 'The fenced target changed outside auth/config tables since restore-verify.', (error as { details?: unknown }).details); }
-    const applied = await applyCurrentAuthOverlay(engine, overlay);
+    // Identity is re-proven inside the overlay's own transaction.
+    const applied = await applyCurrentAuthOverlay(engine, overlay, { guard: o.engine === 'postgres'
+      ? async tx => { await tx.executeRaw(identityGuardSql(live)); } : undefined });
     const after = await captureEvidence(engine, expected, out, 'after');
     const delta = compareNativeRecoveryEvidence(baseline, after.evidence);
     assertOverlayOnlyDelta(delta);
@@ -379,8 +411,8 @@ const overlayAuth: Run = async (o, receipt, out) => {
 };
 
 const reconcile: Run = async (o, receipt, out) => {
-  const overlaid = loadPrior(o.values.prior, 'overlay-auth', 'applied', o.values['prior-sha256']);
-  const { verified, cap, mode } = verifiedChain(o, overlaid.receipt.prior?.dir, overlaid.receipt.prior?.receipt_sha256);
+  const overlaid = loadPrior(o.values.prior, 'overlay-auth', 'applied', o.values['prior-sha256'], o.driver);
+  const { verified, cap, mode, clone } = verifiedChain(o, overlaid.receipt.prior?.dir, overlaid.receipt.prior?.receipt_sha256);
   assertSameLineage(o, overlaid.receipt);
   receipt.prior = { dir: overlaid.dir, subcommand: 'overlay-auth', receipt_sha256: overlaid.sha256 };
   receipt.capture = overlaid.receipt.capture; receipt.sequence_policy = verified.receipt.sequence_policy;
@@ -393,7 +425,7 @@ const reconcile: Run = async (o, receipt, out) => {
   const expected = (cap.receipt.capture as { expected: RecoveryIdentity }).expected;
   const overlayResult = overlaid.receipt.result as Record<string, any>;
   const baseline = readNativeRecoveryEvidence(boundFile(overlaid.dir, overlayResult.after_capture), privateDir(out, 'overlaid-evidence'));
-  const { engine, live } = await fencedTarget(o, cap.receipt, mode, verified.receipt);
+  const { engine, live } = await fencedTarget(o, cap, mode, verified.receipt, clone);
   try {
     receipt.target = { ...receipt.target, ...targetRecord(o, live) };
     const current = await captureEvidence(engine, expected, out, 'current');
@@ -409,18 +441,25 @@ const reconcile: Run = async (o, receipt, out) => {
       receipt.refusal = { code: 'journal_unreconciled', message: 'Surviving acknowledged evidence does not reconcile; pending work was not run.', details: initial.refusals };
       return;
     }
+    // The gate covers the consumer's ENTIRE claim domain (every non-terminal
+    // request), which must equal the reconciled pending set; the consumer is
+    // then confined to exactly these ids (claimOnly).
     const ids = initial.pending.map(p => p.id);
-    const pendingRows = ids.length ? await engine.executeRaw<{ id: string; operation: string; worktree: string | null; local_path: string | null }>(
+    const pendingRows = await engine.executeRaw<{ id: string; operation: string; worktree: string | null; local_path: string | null }>(
       `SELECT r.id::text AS id, r.operation, r.worktree_id::text AS worktree, s.local_path FROM public.persistence_requests r
-        LEFT JOIN public.sources s ON s.id=r.source_id WHERE r.id = ANY($1::uuid[])`, [ids]) : [];
+        LEFT JOIN public.sources s ON s.id=r.source_id WHERE r.state NOT IN ('committed','conflict','failed','cancelled')`);
+    const gated = new Set(pendingRows.map(r => r.id));
+    if (gated.size !== ids.length || ids.some(id => !gated.has(id))) {
+      refuse('pending_set_mismatch', 'The non-terminal requests differ from the reconciled pending set.', { reconciled: ids, claimable: [...gated] });
+    }
     const unsafe = pendingRows.filter(r => r.worktree !== null || r.local_path !== null || !TARGET_ONLY_OPERATIONS.includes(r.operation));
-    if (unsafe.length || pendingRows.length !== ids.length) {
+    if (unsafe.length) {
       receipt.result = { surviving: surv, reconciliation: initial, consumer: null, decision: decide(initial), current_capture: current.archive };
       receipt.refusal = { code: 'pending_not_target_only', message: 'A pending request could reach beyond the fenced target; nothing was run.',
         details: unsafe.map(r => ({ id: r.id, operation: r.operation, worktree: r.worktree !== null, local_path: r.local_path !== null })) };
       return;
     }
-    const consumer = await completePending(engine, o, maxWait);
+    const consumer = await completePending(engine, o, maxWait, ids);
     const final = await captureEvidence(engine, expected, out, 'final');
     const after = reconcileRecoveredJournal(final.evidence, surviving);
     const problems: string[] = [...after.refusals.map(r => 'refusal:' + r.code), ...after.pending.map(p => 'still_pending:' + p.id)];
@@ -450,7 +489,7 @@ const reconcile: Run = async (o, receipt, out) => {
  * identity that owns no worktree, inside a hermetic process environment
  * (empty private HOME/GBRAIN_HOME, no credentials, no routing variables): the
  * only reachable database is the injected fenced target. */
-async function completePending(engine: BrainEngine, o: RecoveryDriverOptions, maxWaitSeconds: number) {
+async function completePending(engine: BrainEngine, o: RecoveryDriverOptions, maxWaitSeconds: number, claimOnly: readonly string[]) {
   const hostId = randomUUID(), errors: string[] = [];
   const config = { engine: o.engine, ...(o.engine === 'pglite' ? { database_path: o.target.path } : { database_url: o.target.url }) } as GBrainConfig;
   const saved = { ...process.env }, home = mkdtempSync(join(tmpdir(), 'gbrain-recovery-hermetic-'));
@@ -461,7 +500,7 @@ async function completePending(engine: BrainEngine, o: RecoveryDriverOptions, ma
   try {
     if (loadConfigFileOnly() !== null || routingEnvironment().length) refuse('hermetic_context_failed', 'A brain configuration remained resolvable.');
     const consumer = new PersistenceConsumer(engine, config, preparePersistenceMutation, { hostId, concurrency: 1, pollMs: 100,
-      publicationOnly: true, onError: error => { errors.push(String((error as { code?: unknown })?.code ?? 'error')); } });
+      publicationOnly: true, claimOnly, onError: error => { errors.push(String((error as { code?: unknown })?.code ?? 'error')); } });
     consumer.start();
     try {
       while (Date.now() - started < maxWaitSeconds * 1000) {
@@ -476,7 +515,7 @@ async function completePending(engine: BrainEngine, o: RecoveryDriverOptions, ma
     Object.assign(process.env, saved);
     rmSync(home, { recursive: true, force: true });
   }
-  return { host_id: hostId, mode: 'publication-only', hermetic_environment: true, waited_ms: Date.now() - started, open_after: open, errors };
+  return { host_id: hostId, mode: 'publication-only', claim_only: [...claimOnly], hermetic_environment: true, waited_ms: Date.now() - started, open_after: open, errors };
 }
 
 const RUNS: Record<RecoverySubcommand, Run> = { identify, capture, 'restore-verify': restoreVerify, 'overlay-auth': overlayAuth, reconcile };
