@@ -18,6 +18,21 @@ interface Service { consumer: PersistenceConsumer; stopping: boolean; unregister
 const services = new WeakMap<BrainEngine, Service>();
 const preparers = new Map<string, PrepareMutation>();
 export function registerMutationPreparer(operation: string, prepare: PrepareMutation): void { preparers.set(operation, prepare); }
+/** The production mutation preparer dispatch, shared by the resident consumer
+ * and the fenced recovery driver (which must not start the resident service). */
+export const preparePersistenceMutation: PrepareMutation = async (e, row, cfg) => {
+  if (isRetrievalMaintenance(row.operation)) return prepareRetrievalMaintenance(e, row);
+  if (row.operation === 'extract_facts' && row.intent?.kind === 'prepared_fact_v1') {
+    return (await import('./extracted-fact-prepare.ts')).prepareExtractedFactMutation(e, row, cfg);
+  }
+  if (isDirectLinkMutation(row.operation)) return prepareDirectLinkMutation(e, row);
+  const registered = preparers.get(row.operation);
+  if (registered) return registered(e, row, cfg);
+  if (row.operation === 'submit_job' && String(row.intent?.kind).startsWith('managed_sync_')) return (await import('./sync-prepare.ts')).prepareManagedSyncMutation(e, row, cfg);
+  if (row.operation === 'remember') return (await import('./memory-mutations.ts')).prepareMemoryMutation(e, row, cfg);
+  if (['takes_add','takes_update','takes_supersede','takes_resolve'].includes(row.operation)) return (await import('./takes-prepare.ts')).prepareTakesMutation(e,row,cfg);
+  return (['add_tag','remove_tag','add_timeline_entry'].includes(row.operation) ? prepareSemanticPageMutation : preparePageMutation)(e, row, cfg);
+};
 export function startPersistenceConsumer(engine: BrainEngine, config: GBrainConfig): PersistenceConsumer {
   engine = persistenceEngine(engine);
   const prior = services.get(engine);
@@ -25,19 +40,7 @@ export function startPersistenceConsumer(engine: BrainEngine, config: GBrainConf
     if (prior.stopping) throw new OperationError('unavailable', 'The persistence owner is closing.');
     return prior.consumer;
   }
-  const consumer = new PersistenceConsumer(engine, config, async (e, row, cfg) => {
-    if (isRetrievalMaintenance(row.operation)) return prepareRetrievalMaintenance(e, row);
-    if (row.operation === 'extract_facts' && row.intent?.kind === 'prepared_fact_v1') {
-      return (await import('./extracted-fact-prepare.ts')).prepareExtractedFactMutation(e, row, cfg);
-    }
-    if (isDirectLinkMutation(row.operation)) return prepareDirectLinkMutation(e, row);
-    const registered = preparers.get(row.operation);
-    if (registered) return registered(e, row, cfg);
-    if (row.operation === 'submit_job' && String(row.intent?.kind).startsWith('managed_sync_')) return (await import('./sync-prepare.ts')).prepareManagedSyncMutation(e, row, cfg);
-    if (row.operation === 'remember') return (await import('./memory-mutations.ts')).prepareMemoryMutation(e, row, cfg);
-    if (['takes_add','takes_update','takes_supersede','takes_resolve'].includes(row.operation)) return (await import('./takes-prepare.ts')).prepareTakesMutation(e,row,cfg);
-    return (['add_tag','remove_tag','add_timeline_entry'].includes(row.operation) ? prepareSemanticPageMutation : preparePageMutation)(e, row, cfg);
-  });
+  const consumer = new PersistenceConsumer(engine, config, preparePersistenceMutation);
   const service: Service = { consumer, stopping: false };
   services.set(engine, service);
   const lifecycle = engine as BrainEngine & { registerBeforeDisconnect?: (run: () => Promise<void>) => unknown };
