@@ -286,6 +286,9 @@ test('the native backfill is refused by the writer guard; the protected adapter 
   expect(await outcomeOf(job.id)).toMatchObject({ disposition: 'complete', planned: 1, published: 1, segments: 2, recordedSegments: 2, facts: 2 });
   const b = await bindingOf(job.id);
   expect(await verify(b)).toBe(true);
+  // The window is re-measured under the CURRENT settings: a widened types key (email) is unfinished work.
+  expect(await inRollback(async tx => { await tx.executeRaw("INSERT INTO config(key,value) VALUES('cycle.conversation_facts_backfill.types','[\"meeting\",\"slack\",\"email\"]')");
+    return verifyProtectedPhase(PHASE, tx, b); })).toBe(false);
   // Mutations the verifier must catch.
   expect(await inRollback(tx => withCoordinatedWrite(tx, ['default'], async () => {
     await tx.executeRaw(`DELETE FROM facts WHERE source_id='default' AND source=$1`, [TERMINAL_AUDIT_SOURCE]); return verifyProtectedPhase(PHASE, tx, b);
@@ -510,3 +513,45 @@ test('fencing: a takeover inside the native publication commit refuses the page 
   expect(await readPhaseArtifact(engine, jobId, artifactFile(PHASE, 'page-0'))).toMatchObject({ state: 'published', facts: 2 });
   expect(await verify(await bindingOf(jobId))).toBe(true);
 }, 180_000);
+
+test('the switches are re-read before every segment call: disabling mid-page stops further calls and publishes nothing', async () => {
+  await seedPage('meetings/a', 'meeting', MEETING);
+  const f = await fixture();
+  onChat = async () => { await engine.setConfig(ENABLED, 'false'); };
+  const job = await f.claim('lease-a');
+  expect(await f.control.runPhases(job.id, 'lease-a')).toMatchObject({ state: 'completed' });
+  expect(chatCalls).toBe(1);
+  expect(await receiptsOf(f.client.clientId)).toEqual([]);
+  expect(await outcomeOf(job.id)).toMatchObject({ disposition: 'disabled', measured: { key: ENABLED, value: 'false' }, recordedSegments: 1 });
+  expect(await verify(await bindingOf(job.id))).toBe(true); // a measured disabled skip, while it still reads disabled
+  await engine.setConfig(ENABLED, 'true');
+  expect(await verify(await bindingOf(job.id))).toBe(false);
+}, 120_000);
+
+test('fencing: a takeover right after the pre-call heartbeat is refused by the fenced segment gate (no marker, no call, no spend)', async () => {
+  await seedPage('meetings/a', 'meeting', MEETING);
+  const f = await fixture();
+  await engine.executeRaw('CREATE TABLE IF NOT EXISTS d5_test_once(fired int)');
+  await engine.executeRaw('DELETE FROM d5_test_once');
+  await engine.executeRaw(`CREATE OR REPLACE FUNCTION d5_test_steal_after_refresh() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN
+    IF pg_trigger_depth() > 1 THEN RETURN NEW; END IF;
+    IF EXISTS (SELECT 1 FROM minion_attachments WHERE filename LIKE '%conversation_facts_backfill.plan.json') AND NOT EXISTS (SELECT 1 FROM d5_test_once) THEN
+      INSERT INTO d5_test_once VALUES (1);
+      UPDATE gbrain_cycle_locks SET acquisition_token=gen_random_uuid() WHERE id=NEW.id;
+    END IF;
+    RETURN NEW; END $fn$`);
+  await engine.executeRaw('CREATE TRIGGER d5_test_steal_after_refresh AFTER UPDATE ON gbrain_cycle_locks FOR EACH ROW EXECUTE FUNCTION d5_test_steal_after_refresh()');
+  try {
+    const job = await f.claim('steal-gate');
+    expect(await f.control.runPhases(job.id, 'steal-gate')).toMatchObject({ state: 'parked', reason: 'cycle_lock_lost' });
+    expect((await engine.executeRaw('SELECT 1 FROM d5_test_once')).length).toBe(1);
+    expect(chatCalls).toBe(0);
+    const files = (await engine.executeRaw<{ filename: string }>('SELECT filename FROM minion_attachments WHERE job_id=$1', [job.id])).map(r => r.filename);
+    expect(files.some(n => n.includes(`${PHASE}.attempt-`))).toBe(false);
+    expect(await engine.executeRaw('SELECT 1 FROM mcp_spend_log WHERE client_id=$1', [f.client.clientId])).toEqual([]);
+  } finally {
+    await engine.executeRaw('DROP TRIGGER IF EXISTS d5_test_steal_after_refresh ON gbrain_cycle_locks');
+    await engine.executeRaw('DROP FUNCTION IF EXISTS d5_test_steal_after_refresh()');
+    await engine.executeRaw('DROP TABLE IF EXISTS d5_test_once');
+  }
+}, 120_000);
