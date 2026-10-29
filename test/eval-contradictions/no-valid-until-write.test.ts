@@ -50,8 +50,16 @@ import { join } from 'node:path';
 //     and the contradiction probe still never mutates, so the
 //     auto-supersession.ts:4 invariant is preserved. Deliberate design
 //     change per the #2390 eng review (G1: ontology extends facts).
+//   - autopilot-service/worker-phase-consolidate.ts (Track D4, 2026-10-29) — the
+//     protected port of the consolidate phase. Same chronological fill as
+//     cycle/phases/consolidate.ts (`valid_until` = the next member's valid_from)
+//     but ONLY where NULL, inside one fenced coordinated-write transaction after
+//     the cluster's take is published natively; an existing bound is never
+//     cleared or moved (D1 bound rule). No contradiction-probe inference, so the
+//     auto-supersession.ts:4 invariant is preserved. Reviewed in D4 rounds 1–2.
 const VALID_UNTIL_WRITE_ALLOWLIST: ReadonlySet<string> = new Set([
   'src/core/cycle/phases/consolidate.ts',
+  'src/core/autopilot-service/worker-phase-consolidate.ts',
   'src/core/facts/forget.ts',
   'src/core/facts/withdrawal.ts',
   'src/core/facts/withdrawal-schema.ts',
