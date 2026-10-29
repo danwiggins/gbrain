@@ -20,6 +20,9 @@ export const PHASE_ENABLE_GATES = Object.freeze({
   drift: { key: 'dream.drift.enabled', enabled: (value: string | null) => value === 'true' },
 });
 export type EnableGatedPhase = keyof typeof PHASE_ENABLE_GATES;
+/** conversation_facts_backfill's on/off key (conversation-facts-backfill.ts loadCfg and the protected D5 adapter): any non-OFF spelling enables. */
+export const CONVERSATION_FACTS_BACKFILL_GATE = Object.freeze({ key: 'cycle.conversation_facts_backfill.enabled',
+  enabled: (value: string | null) => value != null && !OFF_SPELLINGS.includes(value.trim().toLowerCase()) });
 
 /** The active pack's identity, manifest digests and declared cycle phases (a versioned measurement). */
 export interface PackMeasurement { identity: string; manifestSha8: string; aliasClosureHash: string; declared: string[]; }

@@ -150,7 +150,7 @@ const DOC_HEADING_STOPLIST = new Set([
 /** #4136 — does a folded heading label LOOK like a speaker (1-2 title-cased
  *  words, not a stoplisted doc heading)? Only speaker-shaped folds can
  *  decline a page; everything else is warn-only. */
-function isSpeakerShapedHeadingLabel(label: string): boolean {
+export function isSpeakerShapedHeadingLabel(label: string): boolean {
   if (!/^[A-Z][A-Za-z0-9._-]*( [A-Z][A-Za-z0-9._-]*)?$/.test(label)) return false;
   return !DOC_HEADING_STOPLIST.has(label.toLowerCase());
 }
@@ -786,7 +786,7 @@ function hasRawTranscriptSidecar(page: Page): boolean {
   return typeof raw === 'string' && raw.trim().length > 0;
 }
 
-function regularPageVersionToken(page: Page): string {
+export function regularPageVersionToken(page: Page): string {
   // content_hash covers title, type, compiled_truth, timeline, and frontmatter.
   // Unlike JavaScript Date, it cannot collapse distinct PostgreSQL updates that
   // happen within the same millisecond. effective_date is parser input too.
@@ -805,7 +805,7 @@ function regularPageVersionToken(page: Page): string {
   return `page-${hash}-${effectiveDate}`;
 }
 
-function snapshotVersionToken(page: Page, body: string): string {
+export function snapshotVersionToken(page: Page, body: string): string {
   if (!hasRawTranscriptSidecar(page)) return regularPageVersionToken(page);
   // Sidecar contents can change without touching pages.updated_at. Hash the
   // exact parser input plus parser-relevant page metadata so those edits reopen
@@ -831,7 +831,7 @@ async function preparePageSnapshot(
   return { page, body, versionToken: snapshotVersionToken(page, body) };
 }
 
-function outcomeSession(source: string, slug: string, versionToken: string): string {
+export function outcomeSession(source: string, slug: string, versionToken: string): string {
   return `${source}:${slug}:${versionToken}`;
 }
 

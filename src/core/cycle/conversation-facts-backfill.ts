@@ -50,6 +50,7 @@ import {
 } from '../budget/budget-tracker.ts';
 import { withBudgetTracker } from '../ai/gateway.ts';
 import { listSources } from '../sources-ops.ts';
+import { CONVERSATION_FACTS_BACKFILL_GATE } from './phase-gates.ts';
 import {
   runExtractConversationFactsCore,
   isAbortError,
@@ -115,11 +116,7 @@ async function loadCfg(engine: BrainEngine): Promise<ResolvedConfig> {
     ]);
 
   // Truthy-string parse mirrors isFactsExtractionEnabled.
-  const enabledFlag = (() => {
-    if (enabled == null) return false;
-    const v = enabled.trim().toLowerCase();
-    return !['false', '0', 'no', 'off', ''].includes(v);
-  })();
+  const enabledFlag = CONVERSATION_FACTS_BACKFILL_GATE.enabled(enabled);
 
   const parseFloatOrDefault = (raw: string | null, fallback: number): number => {
     if (raw == null) return fallback;

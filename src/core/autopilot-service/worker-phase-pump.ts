@@ -36,6 +36,7 @@ import { runProtectedCalibrationProfile, verifyProtectedCalibrationProfile } fro
 import { runProtectedEmbed, verifyProtectedEmbed } from './worker-phase-embed.ts';
 import { runProtectedSchemaSuggest, verifyProtectedSchemaSuggest } from './worker-phase-schema-suggest.ts';
 import { plannedPurgeRefusal, runProtectedPurge, verifyProtectedPurge } from './worker-phase-purge.ts';
+import { runProtectedConversationFactsBackfill, verifyProtectedConversationFactsBackfill } from './worker-phase-conversation-facts.ts';
 
 const denied = (): never => { throw new OperationError('permission_denied', 'A current owner-bound native worker execution permit is required.'); };
 
@@ -58,6 +59,7 @@ const ADAPTERS: Readonly<Record<ProtectedPhase, { run: Run; verify: Verify }>> =
   propose_takes: { run: runProtectedProposeTakes, verify: verifyProtectedProposeTakes },
   grade_takes: { run: runProtectedGradeTakes, verify: verifyProtectedGradeTakes },
   calibration_profile: { run: runProtectedCalibrationProfile, verify: verifyProtectedCalibrationProfile },
+  conversation_facts_backfill: { run: runProtectedConversationFactsBackfill, verify: verifyProtectedConversationFactsBackfill },
   orphans: { run: (raw, permit, _deps, guard) => runProtectedOrphans(raw, permit, guard), verify: verifyProtectedOrphans },
   embed: { run: (raw, permit, _deps, guard) => runProtectedEmbed(raw, permit, guard), verify: verifyProtectedEmbed },
   'schema-suggest': { run: (raw, permit, _deps, guard) => runProtectedSchemaSuggest(raw, permit, guard), verify: verifyProtectedSchemaSuggest },

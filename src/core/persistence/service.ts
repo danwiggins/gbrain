@@ -25,6 +25,9 @@ export const preparePersistenceMutation: PrepareMutation = async (e, row, cfg) =
   if (row.operation === 'extract_facts' && row.intent?.kind === 'prepared_fact_v1') {
     return (await import('./extracted-fact-prepare.ts')).prepareExtractedFactMutation(e, row, cfg);
   }
+  if (row.operation === 'extract_facts' && row.intent?.kind === 'conversation_facts_v1') {
+    return (await import('./conversation-facts-publication.ts')).prepareConversationFactsMutation(e, row, cfg);
+  }
   if (isDirectLinkMutation(row.operation)) return prepareDirectLinkMutation(e, row);
   const registered = preparers.get(row.operation);
   if (registered) return registered(e, row, cfg);
