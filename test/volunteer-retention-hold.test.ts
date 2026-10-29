@@ -10,7 +10,9 @@ import { runCycle } from '../src/core/cycle.ts';
 import { runRetentionPurge } from '../src/core/retention-maintenance.ts';
 import { RETENTION_CLASSES, currentRetentionDecision, parseRetentionPolicy, retentionDecision,
   withAutomaticRetention } from '../src/core/retention-policy.ts';
-import { purgeStaleVolunteerEvents, purgeVolunteerEventsOlderThanHours } from '../src/core/context/volunteer-events.ts';
+import { VOLUNTEER_EVENTS_TTL_DAYS, VOLUNTEER_TELEMETRY_OWNER_APPROVED_HOURS, insertVolunteerEvents, purgeStaleVolunteerEvents,
+  purgeVolunteerEventsOlderThanHours } from '../src/core/context/volunteer-events.ts';
+import { readFileSync } from 'node:fs';
 import * as policyModule from '../src/core/retention-policy.ts';
 import * as eventsModule from '../src/core/context/volunteer-events.ts';
 import { checkVolunteerRetention } from '../src/commands/doctor.ts';
@@ -101,6 +103,8 @@ test('doctor volunteer_retention warns when held rows outlive the legacy 90-day 
     legacy_window_days: 90, rows: 3, rows_older_than_legacy_window: 2, rows_older_than_window: null } });
   expect(Number(check.details?.oldest_age_days)).toBeGreaterThanOrEqual(199);
   expect(check.message).toContain('2 row(s) are older than the legacy 90-day window');
+  expect(check.details?.owner_approved_window_hours).toBe(2160);
+  expect(check.message).toContain('owner-approved window 2160h (the legacy 90 days) is not yet in the operator policy /etc/gbrain/retention-policy.json');
   expect(await volunteerSlugs(engine)).toEqual(ALL);
 });
 
@@ -109,6 +113,7 @@ test('doctor volunteer_retention is ok when held rows are younger than 90 days o
   const young = await checkVolunteerRetention(engine);
   expect(young).toMatchObject({ status: 'ok', details: { rows: 1, rows_older_than_legacy_window: 0 } });
   expect(young.message).toContain('none older than the legacy 90-day window');
+  expect(young.message).toContain('owner-approved window 2160h');
   await engine.executeRaw('DELETE FROM context_volunteer_events');
   expect(await checkVolunteerRetention(engine)).toMatchObject({ status: 'ok', details: { rows: 0, oldest: null } });
   const absent = { executeRaw: async () => { throw new Error('relation "context_volunteer_events" does not exist'); } } as unknown as BrainEngine;
@@ -148,6 +153,34 @@ test('doctor volunteer_retention runs through the ordinary read-only runtime fac
     transaction: engine.transaction.bind(engine) } as unknown as BrainEngine;
   const check = await checkVolunteerRetention(deploymentRuntime(view));
   expect(check).toMatchObject({ status: 'warn', details: { rows: 3, rows_older_than_legacy_window: 2 } });
+  expect(isDeploymentRuntime(engine)).toBe(false);
+  expect(requiresDeploymentWriter(engine)).toBe(false);
+});
+
+test('E2: the owner-approved window (2160 h = legacy 90 d) is documentation only; the qualification fixture carries exactly it', () => {
+  expect(VOLUNTEER_TELEMETRY_OWNER_APPROVED_HOURS).toBe(2160);
+  expect(VOLUNTEER_TELEMETRY_OWNER_APPROVED_HOURS).toBe(VOLUNTEER_EVENTS_TTL_DAYS * 24);
+  // Naming the window confers no authority: the engine default is still hold.
+  expect(currentRetentionDecision('volunteer-telemetry')).toMatchObject({ status: 'retention-held', reason: 'operator hold' });
+  const fixture = parseRetentionPolicy(JSON.parse(readFileSync(new URL('./fixtures/volunteer-retention-approved.json', import.meta.url), 'utf8')));
+  expect(fixture.state).toBe('approved-window');
+  if (fixture.state !== 'approved-window') return;
+  expect(Object.keys(fixture.classes)).toEqual(['volunteer-telemetry']);
+  expect(retentionDecision(fixture, 'volunteer-telemetry')).toMatchObject({ status: 'approved-window', hours: VOLUNTEER_TELEMETRY_OWNER_APPROVED_HOURS });
+  expect(fixture.approval.record).toBe('synthetic-qualification-only-no-production-authorization');
+});
+
+test('E2: inserts land through the ordinary read-only runtime facade on this backend; raw facade writes stay denied', async () => {
+  // Disposable delegating view (see the doctor facade test above): never
+  // register the shared engine with the facade.
+  const view = { kind: engine.kind, executeRaw: engine.executeRaw.bind(engine),
+    transaction: engine.transaction.bind(engine) } as unknown as BrainEngine;
+  const facade = deploymentRuntime(view);
+  await expect(facade.executeRaw("DELETE FROM context_volunteer_events WHERE slug='e1-fresh'"))
+    .rejects.toMatchObject({ code: 'writer_coordinator_required' });
+  await insertVolunteerEvents(facade, [{ source_id: 'default', slug: 'e2-facade', confidence: 0.7,
+    match_arm: 'entity', rationale: 'synthetic e2 facade', channel: 'op' }]);
+  expect(await volunteerSlugs(engine)).toEqual([...ALL, 'e2-facade'].sort());
   expect(isDeploymentRuntime(engine)).toBe(false);
   expect(requiresDeploymentWriter(engine)).toBe(false);
 });

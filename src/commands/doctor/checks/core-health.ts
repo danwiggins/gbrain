@@ -11,8 +11,8 @@ import type { BrainEngine } from '../../../core/engine.ts';
 import { REPAIR_SOURCE_CONFIG_SQL } from '../../../core/source-config-sql.ts';
 import { checkLinkSourceCheck } from '../../../core/link-source-check-repair.ts';
 import { loadConfig } from '../../../core/config.ts';
-import { inspectRetentionPolicy, retentionDecision, type RetentionDecision, type RetentionPolicyProblem } from '../../../core/retention-policy.ts';
-import { VOLUNTEER_EVENTS_TTL_DAYS } from '../../../core/context/volunteer-events.ts';
+import { OPERATOR_RETENTION_POLICY_PATH, inspectRetentionPolicy, retentionDecision, type RetentionDecision, type RetentionPolicyProblem } from '../../../core/retention-policy.ts';
+import { VOLUNTEER_EVENTS_TTL_DAYS, VOLUNTEER_TELEMETRY_OWNER_APPROVED_HOURS } from '../../../core/context/volunteer-events.ts';
 import type { ProgressReporter } from '../../../core/progress.ts';
 import type { Check } from '../../doctor.ts';
 
@@ -417,8 +417,10 @@ export async function checkVolunteerChannels(
  * This check makes that growth visible instead of silent: row count, age
  * span, and how many rows are older than the legacy 90-day window that
  * older engines purged automatically. Warns only when the class is held AND
- * rows older than that legacy window exist. Read-only; never deletes.
- * Local doctor only: a brain-wide count must not reach source-scoped callers.
+ * rows older than that legacy window exist. While held, the message names the
+ * owner-approved window (VOLUNTEER_TELEMETRY_OWNER_APPROVED_HOURS) still to be
+ * written into the operator policy; naming it confers no authority. Read-only;
+ * never deletes. Local doctor only: a brain-wide count must not reach source-scoped callers.
  */
 export async function checkVolunteerRetention(engine: BrainEngine): Promise<Check> {
   const name = 'volunteer_retention';
@@ -438,8 +440,11 @@ export async function checkVolunteerRetention(engine: BrainEngine): Promise<Chec
   const policyNote = policyProblem
     ? `operator retention policy ${policyProblem}: every class is held until the owner repairs it; ` : '';
   const held = decision.status === 'retention-held';
+  const ownerHours = VOLUNTEER_TELEMETRY_OWNER_APPROVED_HOURS;
+  const pendingWindow = `owner-approved window ${ownerHours}h (the legacy ${legacyDays} days) is not yet in the operator policy ${OPERATOR_RETENTION_POLICY_PATH}; expiry stays held until the operator writes it there`;
   const base = { retention_class: 'volunteer-telemetry', retention_status: decision.status, retention_reason: decision.reason,
-    policy_problem: policyProblem ?? null, window_hours: decision.hours ?? null, legacy_window_days: legacyDays };
+    policy_problem: policyProblem ?? null, window_hours: decision.hours ?? null, legacy_window_days: legacyDays,
+    owner_approved_window_hours: ownerHours };
   try {
     const [row] = await engine.executeRaw<{ n: string | number; past_legacy: string | number; past_window: string | number;
       oldest: string | Date | null; newest: string | Date | null }>(
@@ -461,11 +466,11 @@ export async function checkVolunteerRetention(engine: BrainEngine): Promise<Chec
     const span = rows ? `${rows} row(s), oldest ${ageDays}d (${oldest}), newest ${newest}` : 'no rows';
     if (held && pastLegacy > 0) {
       return { name, status: 'warn', details,
-        message: `${policyNote}context_volunteer_events retention-held (${decision.reason}): ${span}; ${pastLegacy} row(s) are older than the legacy ${legacyDays}-day window and will not be deleted. Owner: approve a 'volunteer-telemetry' window in the operator retention policy, or accept the growth` };
+        message: `${policyNote}context_volunteer_events retention-held (${decision.reason}): ${span}; ${pastLegacy} row(s) are older than the legacy ${legacyDays}-day window and will not be deleted; ${pendingWindow}` };
     }
     return { name, status: policyProblem ? 'warn' : 'ok', details,
       message: policyNote + (held
-        ? `context_volunteer_events retention-held (${decision.reason}): ${span}; none older than the legacy ${legacyDays}-day window`
+        ? `context_volunteer_events retention-held (${decision.reason}): ${span}; none older than the legacy ${legacyDays}-day window; ${pendingWindow}`
         : `context_volunteer_events approved window ${decision.hours}h: ${span}${pastWindow > 0 ? `; ${pastWindow} row(s) past the window await the next purge phase` : ''}`) };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);

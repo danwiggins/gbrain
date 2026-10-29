@@ -435,7 +435,7 @@ describe('volunteer_context op (contract surface)', () => {
     })) as any;
     expect(result.count).toBe(1); // the volunteer result is unaffected
     const { unfinished } = await awaitPendingVolunteerEventWrites(5_000);
-    expect(unfinished).toBe(0); // failed write settled (swallowed), not stuck
+    expect(unfinished).toBe(0); // failed write settled (sanitized recording_failed warning), not stuck
   });
 
   test('federated grant scopes the volunteer (allowedSources)', async () => {

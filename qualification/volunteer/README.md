@@ -1,4 +1,4 @@
-# Volunteer telemetry approved-window lane (E1)
+# Volunteer telemetry approved-window lane (E1, E2)
 
 `approved-window.qualification.ts` needs a mounted operator policy, so its
 `.qualification.ts` suffix keeps it out of ordinary `bun test` discovery (where
@@ -16,5 +16,36 @@ PostgreSQL: add `/usr/bin/env GBRAIN_TEST_E1_BACKEND=postgres` in front of the
 `bun test` argv (fresh database next to `qualification-postgres` only).
 
 A missing policy is a failure, never a skip. The fixture approves only the
-`volunteer-telemetry` class (96 h) on disposable databases. It is not a
-production retention decision; the production window is the owner's.
+`volunteer-telemetry` class, at the owner-approved window (2160 h), on
+disposable databases. Its approval record is synthetic: the fixture is not a
+production authorization.
+
+## Owner-approved production window (2026-10-29)
+
+The owner approved a `volunteer-telemetry` window of **2160 h** (the legacy
+90-day TTL that older engines applied automatically;
+`VOLUNTEER_TELEMETRY_OWNER_APPROVED_HOURS`). The engine default is still
+**hold**: nothing in the engine, config, database or environment applies the
+window. Expiry starts only after the operator writes the window into the
+root-owned policy file `/etc/gbrain/retention-policy.json` (cutover step B8).
+Until then `gbrain doctor` (`volunteer_retention`) names the approved window as
+not yet written and reports the held rows.
+
+The policy file holds every class. A file that lists only this class keeps all
+other classes held. Merge this entry into the file the operator writes at B8
+(the approval fields are the operator's to fill; do not copy the synthetic
+fixture's record):
+
+```json
+{
+  "version": 1,
+  "state": "approved-window",
+  "approval": { "record": "<owner approval record>", "approvedBy": "<owner>", "approvedAt": "<ISO-8601 time>" },
+  "classes": {
+    "volunteer-telemetry": { "hours": 2160, "backupRecoveryDependency": "<named backup/recovery dependency>" }
+  }
+}
+```
+
+After writing it: `gbrain doctor` reports `context_volunteer_events approved
+window 2160h`; the next purge phase deletes rows strictly older than 2160 h.

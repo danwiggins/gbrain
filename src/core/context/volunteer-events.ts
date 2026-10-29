@@ -25,8 +25,18 @@ import type { BrainEngine } from './../engine.ts';
 import { registerBackgroundWorkDrainer } from '../background-work.ts';
 import { reflexPointerRationale } from './reflex-rationale.ts';
 import { assertAutomaticRetention } from '../retention-policy.ts';
+import { persistenceEngine } from '../persistence/deployment-runtime.ts';
+import { maintenanceFailureReason } from '../maintenance-diagnostics.ts';
 
 export const VOLUNTEER_EVENTS_TTL_DAYS = 90;
+
+/**
+ * The owner-approved 'volunteer-telemetry' window (2026-10-29: the legacy 90
+ * days, 2160 h). Documentation and doctor messaging ONLY: it confers no
+ * authority. The engine default stays hold until the operator writes this
+ * window into the root-owned retention policy (see qualification/volunteer).
+ */
+export const VOLUNTEER_TELEMETRY_OWNER_APPROVED_HOURS = VOLUNTEER_EVENTS_TTL_DAYS * 24;
 
 /** Single source of truth for channel values — type + guards derive from it.
  * 'openclaw' (2026-08 wave) is the IN-PROCESS OpenClaw reflex lane's volunteer
@@ -146,6 +156,12 @@ export interface VolunteerEventRow {
  * RTTs ≈ 355ms on a cross-region deployment; eng-review D4). Throws on
  * failure; callers run it through the volunteer-events background-work sink
  * with try/catch so logging can never fail the op.
+ *
+ * E2: the INSERT runs on the persistence engine behind the ordinary
+ * deployment facade (createEngine returns that facade on every path, and the
+ * facade denies every write with writer_coordinator_required). This one fixed,
+ * parameterized statement writes only derived telemetry; the caller keeps the
+ * read-only facade for everything else.
  */
 export async function insertVolunteerEvents(
   engine: BrainEngine,
@@ -168,7 +184,7 @@ export async function insertVolunteerEvents(
     const ph = Array.from({ length: 8 }, (_, i) => `$${base + i + 1}`);
     return `(${ph.join(', ')})`;
   });
-  await engine.executeRaw(
+  await persistenceEngine(engine).executeRaw(
     `INSERT INTO context_volunteer_events
        (source_id, slug, confidence, match_arm, rationale, channel, session_id, turn)
      VALUES ${tuples.join(', ')}`,
@@ -183,19 +199,33 @@ export async function insertVolunteerEvents(
 // drain hoist). Logging failure never fails the caller.
 
 const pendingVolunteerEventWrites = new Set<Promise<unknown>>();
+let lastFailureWarningAt: number | undefined;
+let suppressedFailureBatches = 0;
+/** At most one recording_failed warning per window; later failures are counted. */
+const FAILURE_WARNING_INTERVAL_MS = 60_000;
 
 /**
  * Log volunteered pages without blocking the hot path. The batched INSERT
- * runs as a tracked dangling promise; errors are swallowed (pre-v117 brains,
- * transient DB failures — the volunteer result is unaffected).
+ * runs as a tracked dangling promise. A failure never reaches the caller (the
+ * delivered volunteer result is unaffected) but is not silent either: it emits
+ * a sanitized `recording_failed` warning with a fixed reason label and the row
+ * count only — never the error text, SQL, slugs, rationale or session ids.
  */
 export function logVolunteerEventsFireAndForget(
   engine: BrainEngine,
   rows: VolunteerEventRow[],
 ): void {
   if (!rows.length) return;
-  const p = insertVolunteerEvents(engine, rows).catch(() => {
-    /* best-effort telemetry — never surfaces */
+  const p = insertVolunteerEvents(engine, rows).catch((error: unknown) => {
+    const now = Date.now();
+    if (lastFailureWarningAt !== undefined && now >= lastFailureWarningAt
+      && now - lastFailureWarningAt < FAILURE_WARNING_INTERVAL_MS) {
+      suppressedFailureBatches++;
+      return;
+    }
+    lastFailureWarningAt = now;
+    console.error(`[volunteer-events] recording_failed: reason=${maintenanceFailureReason(error)} rows=${rows.length} suppressed_batches=${suppressedFailureBatches}; delivery telemetry was not persisted`);
+    suppressedFailureBatches = 0;
   });
   pendingVolunteerEventWrites.add(p);
   void p.finally(() => pendingVolunteerEventWrites.delete(p));
@@ -236,6 +266,8 @@ registerBackgroundWorkDrainer({
 /** Test seam — clears the pending set so each test starts clean. */
 export function _resetPendingVolunteerEventWritesForTests(): void {
   pendingVolunteerEventWrites.clear();
+  lastFailureWarningAt = undefined;
+  suppressedFailureBatches = 0;
 }
 
 /** Test seam — peek the current pending count. */
