@@ -460,6 +460,7 @@ describe('E2: persistenceEngine call-site scope (structural)', () => {
       'src/core/context/session-state.ts': 2, 'src/core/context/volunteer-events.ts': 2,
       'src/core/last-retrieved.ts': 1, 'src/core/ops/persistence.ts': 1,
       'src/core/persistence/administration.ts': 1, 'src/core/persistence/deployment-runtime.ts': 1,
+      'src/core/persistence/conversation-facts-publication.ts': 1, // D5: reviewed native publication contract
       'src/core/persistence/identity.ts': 2, 'src/core/persistence/memory-mutations.ts': 2,
       'src/core/persistence/page-mutations.ts': 1, 'src/core/persistence/provider.ts': 1,
       'src/core/persistence/retrieval-maintenance.ts': 1, 'src/core/persistence/service.ts': 7,
