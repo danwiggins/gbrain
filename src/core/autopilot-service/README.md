@@ -156,7 +156,8 @@ the genuine-skip phases below (D2), the derived-metadata phases below
 (D3: `resolve_symbol_edges`, `recompute_emotional_weight`, `orphans`) and the
 takes phases below (D4: `consolidate`, `propose_takes`; D4b: `grade_takes`,
 `calibration_profile`) and the maintenance phases below (D6: `embed`,
-`schema-suggest`, `purge`); every
+`schema-suggest`, `purge`) and the conversation backfill below (D5:
+`conversation_facts_backfill`); every
 other census phase still has no verifier, so completion never stamps
 source-cycle or global freshness (doctor `autopilot_pause` lists verified vs
 unverified phases per protected task in `details.phase_verifiers`, and in its
@@ -854,3 +855,158 @@ NEW `last_source_cycle_at`, and one corrupted outcome means no stamp.
   lock exists between the operator and the engine).
 - `schema-suggest` proofs are content-level: any page change under the source
   makes the recorded artifact stale (`false`) until the next cycle.
+## Track D5: conversation_facts_backfill and realtime_absorb_recovery
+
+### Native behaviour measured before building
+
+- `conversation_facts_backfill` (cycle/conversation-facts-backfill.ts ->
+  commands/extract-conversation-facts.ts). Off switch
+  `cycle.conversation_facts_backfill.enabled` (absent = OFF; any non-OFF
+  spelling enables; production has it `true`). The wrapper loops over EVERY
+  source; per source it walks the pages of the configured types (aliases
+  expanded) that have no fresh durable outcome (a terminal or
+  non-extractable audit row whose `source_session` carries the page's version
+  token), parses the body (summary body, or a `raw_transcript` sidecar FILE
+  resolved against the source checkout or `sync.repo_path`), splits it into
+  segments (30-minute gap, 30 messages), and per segment makes one provider
+  call (plus a truncation retry at 2x the cap and a malformed-output retry)
+  and one embedding call per fact. The page is replaced, not appended: it
+  DELETEs this command's own prior rows for the page
+  (`cli:extract-conversation-facts%`), inserts the segment facts
+  (`source_markdown_slug` = the conversation page, page-global `row_num`,
+  `valid_from` = segment start, private by default) and the terminal row;
+  a matched page with fewer than two eligible messages gets a
+  non-extractable row instead. Checkpoint: `op_checkpoints`
+  (`extract-conversation-facts`, `<source>|<slug>|<endIso>`, REPLACE).
+  Budgets: per source min(`max_cost_usd` $1, brain-wide remainder of
+  `max_total_cost_usd` $5); time min(`max_walltime_min` 20, remainder of
+  `max_total_walltime_min` 30). The v0.51 engine's absent-`types` default is
+  all six allowed types; the deployed pin (d22ed454) defaults to
+  `[meeting, slack]`.
+- Under the writer guard the native route is broken in an expensive way: it
+  sends the WHOLE raw body to the provider (private pages and private fence
+  rows included), pays for every segment and embedding, then every raw
+  `insertFacts` is refused (`writer_coordinator_required`) and nothing is
+  written (pinned by the D5 suite).
+- Native defect: a conversation page that also carries an indexed facts fence
+  collides on `(source_id, source_markdown_slug, row_num)`; `insertFacts`'
+  `ON CONFLICT DO NOTHING` silently drops the colliding conversation facts.
+- Deployed-pin divergence (not ported): d22ed454 adds tail-only incremental
+  extraction from the checkpoint, long-form meeting-summary extraction,
+  normalized Slack parsing and budget-capped retry rules. This adapter follows
+  the v0.51 engine's page loop.
+
+### What this part implements
+
+`worker-phase-conversation-facts.ts` (adapter) and
+`persistence/conversation-facts-publication.ts` (native contract).
+
+- Scope: the job's bound source only (owner decision: bound-source scope).
+  Types: the key, else the deployed default `[meeting, slack]`. Budget per job
+  min(`max_cost_usd`, `max_total_cost_usd`); time per job
+  min(`max_walltime_min`, `max_total_walltime_min`) from the plan's frozen
+  start (DB clock), and the job deadline.
+- Gates measured in the permit-checked transaction: the enable key
+  (`CONVERSATION_FACTS_BACKFILL_GATE`, shared with the native wrapper) ->
+  `disabled` (verifies only while the key still reads disabled); the facts
+  kill switch -> `extraction_disabled` (never verifies). Then the window:
+  every page of the types, classified exactly as the native page loop decides
+  on the REBUILT world-only body (`providerSafeText`): fresh outcome, body cap,
+  no_match, speaker decline, segments, non-extractable. No work ->
+  `no_eligible` with the measurement recorded (verifies only while a fresh
+  re-measurement still finds none). Private pages and unrebuildable fences are
+  withheld (never sent, not work). A `raw_transcript` sidecar on a source with
+  a checkout or `sync.repo_path`, and the opt-in LLM parse fallback, are
+  unmigrated work: never planned, they keep the window unproven.
+- Plan (insert-once): pages needing work (`CFB_PAGE_LIMIT` 200 per claim) with
+  revision, version token and per-segment text digests; the settings and model
+  policy. Per segment, one fenced transaction immediately before the call
+  re-reads both switches, re-classifies the page at the planned revision
+  (privacy, text digest), re-reads the model policy, applies the cross-job
+  unresolved-attempt bound (ONE), writes the insert-once attempt marker,
+  bumps the counter and settles the estimate (UTF-8 bytes as tokens for the
+  call and both retries at their caps, plus `CFB_FACTS_PER_SEGMENT`
+  embeddings). The call runs under `cfbAttemptGuard` (SDK `maxRetries: 0`; at
+  most 3 chat and 10 embedding attempts, each priced, all within the settled
+  estimate; an unpriced embedding is refused and the fact keeps a NULL
+  embedding, as the native extractor does on an outage). Resolution only with
+  measured usage on every request; otherwise the estimate stays charged and
+  the attempt unresolved. The segment record freezes the facts (entity slugs
+  resolved, embeddings, segment `valid_from`, native session/context).
+- Publication: a page whose every segment extracted is ONE native request,
+  operation `extract_facts`, intent kind `conversation_facts_v1`, under the
+  worker's OAuth principal, after a fenced re-check (switches, revision,
+  privacy). It is admitted only inside the code-owned admission scope
+  (`assertConversationFactsAdmission` in journal.ts; deployment policy admits
+  only this kind and `prepared_fact_v1` for `extract_facts`). The preparer
+  re-binds it to its protected job (client, source, request, planned slug),
+  re-checks the kill switch, page identity, privacy and version token, and in
+  the coordinator's transaction (page CAS) replaces this command's own rows for
+  the page with the frozen facts and the terminal / non-extractable row,
+  numbered after any rows other writers own on the page (fix for the native
+  collision). The page record and the native checkpoint entry commit fenced
+  together; the extract rollup with the outcome.
+- Verifier: re-proves every planned page: its published record, the
+  committed receipt whose digest equals the intent REBUILT from the frozen plan
+  and segment records, the receipt outcome (version token, fact count) and the
+  checkpoint entry; then re-measures the window under the CURRENT settings (a
+  widened `types` key is unfinished work). A pending receipt parks; a
+  contradicted record is `phase_integrity`.
+- Not migrated: the `facts.conversation` receipt page (as D1/D4), sidecar
+  reads, the LLM parse fallback.
+
+### D5 owner decisions (new)
+
+- Types default: the deployed `[meeting, slack]`, not the v0.51 engine's
+  all-types default (the legacy wrapper is unchanged).
+- Brain-wide caps bound each job (one source per job); there is no cross-job
+  brain-wide spend window. Production has one checkoutless source.
+- Replace semantics kept from native: this command's own prior rows for a page
+  are DELETED at publication (they are derived from the page, the system of
+  record), never other writers' rows.
+
+### D5 follow-ups (known, not fixed)
+
+- More than `CFB_WINDOW_LIMIT` (5,000) candidate pages without a fresh outcome
+  never verifies (no cross-job cursor), like D1/D4.
+- A page failing deterministically (refusal, truncation, malformed output)
+  re-extracts every segment in each later job (native behaviour), bounded only
+  by the per-job cap.
+- Attempt counters reuse `extract_atoms_transcript_state` under
+  `gbrain-protected-cfb-attempt:` (no cleanup after an edit, as D1/D4).
+  Operator clear after checking provider billing: `DELETE FROM
+  extract_atoms_transcript_state WHERE source_id='<source>' AND
+  file_path='gbrain-protected-cfb-attempt:<slug>'`.
+- The pre-publication re-check and the coordinator CAS both sit after the
+  provider call; a page edited between the record and admission is refused at
+  publication and re-extracted next job.
+
+### realtime_absorb_recovery: design note (not built in this part)
+
+Census: default ON at the deployed pin (`cycle.realtime_absorb_recovery.*`;
+25 pages, $0.25, 240 s); it re-runs `runFactsBackstop` inline for the latest
+unresolved `facts:absorb` failure per slug and appends a TIMESTAMP tombstone
+(`facts:absorb-recovered`, `created_at >=` the failure). The phase is absent
+from this engine's `ALL_PHASES`, so it is not an `autopilot-cycle` adapter
+phase; the protected route is the separate task
+`realtime-absorb-recovery-v2` (already gated by `AUTOPILOT_PAUSE_CLAIM_PHASES`
+with phase `realtime_absorb_recovery`). What exists at this base:
+`createRealtimeRecoveryProducer` (indexed origin: captured native failure ID
+and cutoff, owner domain index, frozen v2 plan, private input through the
+protected reader), `prepared_fact_v1` publication with receipt digest binding,
+`drainOriginalExtractionPlan` and `completeProtectedExtraction` with
+`appendExactRecoveryAcknowledgments` (exact per-failure-ID ACKs, never a
+timestamp tombstone). What the next part must add, in order:
+1. Worker wiring: the protected worker claims `realtime-absorb-recovery-v2`
+   parents (today `issueWorkerExecutionPermit` admits only autopilot-cycle,
+   global-maintenance and embed-backfill, and the drain admits only the first
+   two); a scheduler that starts recovery only for indexed unresolved failures
+   of the bound source (never inventing an origin; no index row -> no job).
+2. A pump entry that runs discovery (the producer's frozen plan, provider
+   call under the D4 attempt discipline: marker + settled estimate + guard),
+   then the drain, parking on pending receipts.
+3. An outcome record and a verifier registered for the task that re-proves
+   every child receipt digest and every exact ACK row against the captured
+   failure IDs, and re-measures the bound source's unresolved indexed backlog.
+4. Qualification of the private-input positive path (POSIX owner-file
+   fixture), which the README above still lists as unqualified.
