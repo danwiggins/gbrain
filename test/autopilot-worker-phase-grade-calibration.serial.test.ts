@@ -257,6 +257,7 @@ async function seedGrading(claim = 'Synthetic widget demand will double') {
   // A page whose only match is its facts table: the provider sees the table re-rendered from its world rows.
   await publish('notes/fact-evidence', `${factsFence}\n`);
   await publish('notes/secret-evidence', '# Secret\n\nSECRET-PRIVATE-EVIDENCE widget demand doubled.', { visibility: 'private' });
+  await publish('notes/case-private', '# Case\n\nSECRET-CASE-PRIVATE widget demand doubled.', { visibility: ' Private ' });
   await publish('notes/unsafe', '# Unsafe\n\nwidget demand <!-- gbrain:facts mention --> SECRET-UNSAFE.');
   // A legacy direct INSERT: an index-only world take (never canonical) the next publication would delete.
   await coordinated('default', async tx => {
@@ -301,7 +302,8 @@ test('grade_takes: only canonical world takes of the bound source; provider sees
   const sent = chatInputs.join('\n');
   expect(sent).toContain('Synthetic widget demand will double');
   expect(sent).toContain('Synthetic widget demand doubled during the year'); expect(sent).toContain('Public widget demand fact');
-  for (const secret of ['SECRET-HOLDER', 'SECRET-PRIVATE-PAGE', 'SECRET-INDEX-ONLY', 'SECRET-PRIVATE-FACT', 'SECRET-PRIVATE-EVIDENCE', 'SECRET-UNSAFE']) {
+  for (const secret of ['SECRET-HOLDER', 'SECRET-PRIVATE-PAGE', 'SECRET-INDEX-ONLY', 'SECRET-PRIVATE-FACT', 'SECRET-PRIVATE-EVIDENCE', 'SECRET-UNSAFE',
+    'SECRET-CASE-PRIVATE']) {
     expect(sent).not.toContain(secret);
   }
   const [graded] = await takesOn('notes/forecasts');
@@ -491,6 +493,10 @@ test('calibration_profile: under 5 resolved is a measured skip; at 5 ONE row per
     return verifyProtectedPhase('calibration_profile', tx, b, engine); })).rejects.toMatchObject({ code: 'phase_integrity' });
   expect(await inRollback(async tx => { await tx.executeRaw("DELETE FROM extract_atoms_transcript_state WHERE file_path=$1", [profileIndexKey('self')]);
     return verifyProtectedPhase('calibration_profile', tx, b, engine); })).toBe(false);
+  await expect(inRollback(async tx => { await tx.executeRaw('UPDATE extract_atoms_transcript_state SET fail_count=fail_count+1000 WHERE file_path=$1', [profileIndexKey('self')]);
+    return verifyProtectedPhase('calibration_profile', tx, b, engine); })).rejects.toMatchObject({ code: 'phase_integrity' });
+  await expect(inRollback(async tx => { await tx.executeRaw('UPDATE calibration_profiles SET total_resolved=99 WHERE id=$1', [profile.id]);
+    return verifyProtectedPhase('calibration_profile', tx, b, engine); })).rejects.toMatchObject({ code: 'phase_integrity' });
   // User publication of the profile is not a contradiction.
   expect(await inRollback(async tx => { await tx.executeRaw('UPDATE calibration_profiles SET published=true WHERE id=$1', [profile.id]);
     return verifyProtectedPhase('calibration_profile', tx, b, engine); })).toBe(true);
@@ -548,6 +554,9 @@ test('slot guard: admits each frozen slot once at its model and cap, within the 
   await expect(g({ operation: 'gateway.chat', kind: 'chat', model: slots[1].model, maxOutputTokens: 200 })).rejects.toMatchObject({ code: 'budget_exhausted' });
   await expect(g({ operation: 'gateway.chat', kind: 'chat', model: 'anthropic:claude-sonnet-4-6', maxOutputTokens: 100 })).rejects.toMatchObject({ code: 'budget_exhausted' });
   await g({ operation: 'gateway.chat', kind: 'chat', model: slots[1].model, maxOutputTokens: 100 });
+  const roomy = slotAttemptGuard(slots, est * 10, undefined);
+  await roomy({ operation: 'x', kind: 'chat', model: MODEL, maxOutputTokens: 500 });
+  await expect(roomy({ operation: 'x', kind: 'chat', model: MODEL, maxOutputTokens: 500 })).rejects.toMatchObject({ code: 'budget_exhausted' });
   await expect(slotAttemptGuard(slots, est / 4, undefined)({ operation: 'x', kind: 'chat', model: MODEL, maxOutputTokens: 500 }))
     .rejects.toMatchObject({ code: 'budget_exhausted' });
   await expect(slotAttemptGuard(slots, est, undefined)({ operation: 'x', kind: 'embedding', model: MODEL, maxOutputTokens: 500 }))
@@ -660,6 +669,7 @@ test('fencing: a takeover before calibration\'s measurement or its gate refuses 
     expect((await filesOf(job.id)).some(n => n.includes('calibration_profile.'))).toBe(false);
   });
   await engine.executeRaw('DELETE FROM gbrain_cycle_locks WHERE id=$1', [cycleLockIdFor('default')]);
+  await engine.executeRaw('DELETE FROM minion_jobs'); // the refresh counter must start at THIS job's grade outcome
   await resolveOpenBet();
   await stealOnRefresh('%grade_takes.outcome%', 2, async () => {
     const job = await f.claim('steal-cal-gate');
@@ -684,5 +694,34 @@ test('grade_takes: the window prefers ungraded takes, so more than 50 eligible t
   expect(await verdicts()).toHaveLength(51);
   expect(chatCalls).toBe(51);
   expect(await verifyPhase('grade_takes', await bindingOf(second.id))).toBe(true);
+}, 180_000);
+
+test('calibration_profile: a takeover after the post-call heartbeat refuses the record; an index row claimed meanwhile is reused, never duplicated', async () => {
+  await seedResolved(5);
+  const f = await fixture();
+  // 1. Stolen inside the heartbeat right after generation: the fenced record transaction refuses (no row).
+  await stealOnRefresh('%calibration_profile.attempt.json', 1, async () => {
+    const job = await f.claim('steal-cal-record');
+    expect(await f.control.runPhases(job.id, 'steal-cal-record')).toMatchObject({ state: 'parked', reason: 'cycle_lock_lost' });
+  });
+  expect(chatCalls).toBe(3);
+  expect(await profiles()).toEqual([]);
+  await resetDefault(); await seedResolved(5);
+  // 2. Another writer claims this digest's index row while the calls run: the record reuses it (cached), no second row.
+  const job = await f.claim('index-race');
+  onChat = async content => {
+    if (!content.includes(BIAS_MARK)) return;
+    const marker = await readPhaseArtifact<Record<string, any>>(engine, job.id, artifactFile('calibration_profile', 'attempt'));
+    const [row] = await engine.executeRaw<{ id: number }>(`INSERT INTO calibration_profiles (source_id,holder,total_resolved,brier,accuracy,partial_rate,
+        domain_scorecards,pattern_statements,voice_gate_passed,voice_gate_attempts,active_bias_tags,model_id)
+      VALUES ('default','self',5,NULL,NULL,NULL,'{}'::jsonb,ARRAY['other writer'],true,1,ARRAY[]::text[],'x') RETURNING id`);
+    await engine.executeRaw(`INSERT INTO extract_atoms_transcript_state(source_id,file_path,content_hash,fail_count,tombstoned,updated_at)
+      VALUES('default',$1,$2,$3,false,now())`, [profileIndexKey('self'), marker!.digest, Number(row.id)]);
+  };
+  expect(await f.control.runPhases(job.id, 'index-race')).toMatchObject({ state: 'completed' });
+  const rows = await profiles();
+  expect(rows).toHaveLength(1);
+  expect(rows[0].pattern_statements).toEqual(['other writer']);
+  expect(await outcomeOf(job.id, 'calibration_profile')).toMatchObject({ disposition: 'cached', profileId: Number(rows[0].id) });
 }, 180_000);
 
