@@ -35,6 +35,8 @@ import { bindWorkerTaskCompletion, type WorkerCompletionDecision, type WorkerTas
 import { PROTECTED_PHASES } from './worker-phase-contract.ts';
 import { createWorkerPhasePump, verifyProtectedPhase } from './worker-phase-pump.ts';
 import { bindProtectedPackSource, ownerPackSource } from './worker-phase-skips.ts';
+import { bindProtectedRetentionPolicySource } from './worker-phase-purge.ts';
+import { inspectRetentionPolicy } from '../retention-policy.ts';
 import { assertWorkerExecutionPhase, bindWorkerEmbeddingMaintenancePump, bindWorkerExtractionPump, bindWorkerPhasePump, prepareWorkerExecutionPhase,
   readWorkerExecutionBinding, type WorkerEmbeddingMaintenanceResult, type WorkerExecutionBinding, type WorkerExecutionPermit,
   type WorkerExtractionResult } from './worker-extraction-permit.ts';
@@ -274,6 +276,7 @@ export function installProtectedWorkerRuntime(raw: BrainEngine, owner: Protected
   bindWorkerPhasePump(raw, createWorkerPhasePump(raw, { config, credential: {
     prepare: clientId => owner.credentials.prepare(clientId), current: clientId => owner.credentials.current(clientId) } }));
   bindProtectedPackSource(raw, ownerPackSource());
+  bindProtectedRetentionPolicySource(raw, inspectRetentionPolicy);
   bindWorkerTaskCompletion(raw, createWorkerCompletionVerifier(raw, owner.files.policy.brainId));
   installed.set(raw, owner);
 }

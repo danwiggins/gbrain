@@ -29,6 +29,7 @@ import { bindWorkerExtractionPump, bindWorkerPhasePump, type WorkerExecutionBind
 import { bindWorkerTaskCompletion } from '../src/core/autopilot-service/worker-completion.ts';
 import { createWorkerCompletionVerifier, createWorkerExtractionPump, protectedPhaseVerifierCoverage } from '../src/core/autopilot-service/worker-runtime-binding.ts';
 import { createWorkerPhasePump, verifyProtectedPhase } from '../src/core/autopilot-service/worker-phase-pump.ts';
+import { bindProtectedRetentionPolicySource } from '../src/core/autopilot-service/worker-phase-purge.ts';
 import { PHASE_ARTIFACT_PREFIX, PROTECTED_PHASES, outcomeFile, readPhaseArtifact, type ProtectedPhase } from '../src/core/autopilot-service/worker-phase-contract.ts';
 import { bindProtectedPackSource, ownerPackSource, SKIP_PHASES, skipRefusal, type SkipMeasurement, type SkipOutcome,
   type SkipPhase } from '../src/core/autopilot-service/worker-phase-skips.ts';
@@ -113,6 +114,8 @@ beforeAll(async () => {
     async prepare() {}, current: clientId => { const b = bearers.get(clientId); if (!b) throw new Error('unknown client'); return b; } } }));
   bindProtectedPackSource(engine, () => packHook ? packHook() : ownerBaseline ? ownerBaseline() : measureCyclePack());
   bindWorkerTaskCompletion(engine, createWorkerCompletionVerifier(engine, brainId));
+  // D6: the default source's plan also runs purge; a trusted operator hold policy (nothing is ever deleted).
+  bindProtectedRetentionPolicySource(engine, () => ({ policy: { version: 1, state: 'hold' } }));
 }, 120_000);
 afterAll(async () => {
   for (const [key, value] of Object.entries(priorEnv)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }

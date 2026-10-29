@@ -155,7 +155,8 @@ job's original whole-phase plan through the controlled job context
 the genuine-skip phases below (D2), the derived-metadata phases below
 (D3: `resolve_symbol_edges`, `recompute_emotional_weight`, `orphans`) and the
 takes phases below (D4: `consolidate`, `propose_takes`; D4b: `grade_takes`,
-`calibration_profile`); every
+`calibration_profile`) and the maintenance phases below (D6: `embed`,
+`schema-suggest`, `purge`); every
 other census phase still has no verifier, so completion never stamps
 source-cycle or global freshness (doctor `autopilot_pause` lists verified vs
 unverified phases per protected task in `details.phase_verifiers`, and in its
@@ -715,3 +716,103 @@ test; the domain aggregators take it as an optional page filter.
   transaction plus SQL inside it (D2 follow-up applies). The pack-change
   verifier path is not exercised by a test (the suite's owner pack source
   reads the live pack).
+
+## Track D6: maintenance-phase adapters (embed, schema-suggest, purge)
+
+`worker-phase-embed.ts`, `worker-phase-schema-suggest.ts`,
+`worker-phase-purge.ts`. They are planned only by the `default` source's plan
+(a non-default source's plan is the freshness set), run in cycle order
+(`embed` before `orphans`; `schema-suggest`, `purge` after it), behind the
+same pause check, and every write transaction runs the pump's `PhaseFence`.
+Each records one insert-once outcome per claim generation under the reserved
+prefix. None makes a provider call.
+
+### Native behaviour measured before building
+
+- `embed` (cycle.ts runPhaseEmbed): `runEmbedCore({ stale: true })`, a direct
+  gateway writer over every stale chunk of the brain. In the protected
+  deployment this work already has owners: every native publication queues an
+  `embedding` persistence effect, B6 enrolls `protocol_activation` pages, and
+  the protected `embed-backfill` job drains effects under its source-job
+  BudgetTracker (completion freshness `none`).
+- `schema-suggest` (cycle/schema-suggest.ts -> runSuggest -> runDetect):
+  deterministic SQL clustering of slug prefixes (threshold: >= 5 pages) and
+  types; the gateway branch is heuristic-only, so no provider call is made even
+  with a chat provider configured. Side effect: one verb/outcome line in the
+  local audit directory (`schema-events-<week>.jsonl`).
+- `purge` (cycle.ts runPhasePurge -> E1 runRetentionPurge): class decisions from
+  the root-owned policy file (missing/untrusted reads as hold), deletes only
+  inside `withAutomaticRetention`, recovery artifacts always held, every class
+  brain-wide.
+
+### What this part implements
+
+- `embed` is a verifier, not a writer. In the fenced transaction it measures the
+  bound source's open embedding effects, pending projection jobs, the page ids
+  whose embedding effect the native pump committed since the job started, and
+  B6's strict installed-vector proof (`readReadiness`: non-null vector in the
+  active column, profile dimensions, exact model, `embedded_text_hash =
+  md5(chunk_text)`, `embedded_at` set, page signature). `no_stale_work` (the
+  genuine skip) and `installed` verify: the verifier re-measures under the same
+  live profile and re-proves every committed page chunk by chunk.
+  `native_pending`, `stale_unenrolled` (unverified chunks with no enrolled
+  effect: B6 rebuild territory) and `embedding_unconfigured` are recorded and
+  never verify; none parks. Every paid embedding call stays in the native pump's
+  BudgetTracker (the suite counts calls made without one: zero).
+- `schema-suggest` runs the native library for the bound source with the
+  heuristic passed explicitly (it cannot reach a provider) and under the
+  remote principal's read projection (private pages excluded unless the brain
+  exposes them to remote reads; `excludePrivate` is a new optional
+  detect/suggest parameter, default unchanged). The candidate output (counts,
+  suggestions, candidate manifest; no environment notes) is embedded in the
+  outcome with its own sha256, bounded to 256 KiB (`oversized` never
+  verifies). The local audit line is not written: the artifact is the audit
+  record. The verifier re-proves the digest and re-measures the trigger.
+- `purge` reads the policy through an owner-bound source
+  (`bindProtectedRetentionPolicySource`; production binds
+  `inspectRetentionPolicy` in `installProtectedWorkerRuntime`). A missing,
+  unreadable, malformed, untrusted or unverifiable policy, or an unbound source,
+  parks the job before ANY adapter runs (`purge_policy_<problem>`); the record
+  is never a hold proof. Every class decision is recorded. Scope (OWNER
+  DECISION, bound source): `pages` (the source's tombstones) and
+  `volunteer-telemetry` (the source's rows) are in scope; `sources`,
+  `source-content`, `checkpoints`, `receipt-history`, `recovery-artifacts` and
+  `audit-history` are `out_of_scope` and never deleted here. Hold: nothing is
+  deleted; the source's tombstone ids (at most 20,000) and its volunteer row
+  count at a high-water id are recorded, and the verifier requires every
+  recorded tombstone to still exist (a restore is fine) and the count to be
+  unchanged. Approved window: the delete runs through `withAutomaticRetention`
+  and the delete-site assertion under the coordinated write capability, with a
+  database-clock cutoff, at most 500 pages / 5,000 volunteer rows per claim
+  (`backlog` otherwise); the deletes and the record commit together. If the
+  root file enforced at the delete disagrees with the owner source's decision,
+  the transaction rolls back and the job parks (`purge_policy_changed`). The
+  verifier requires the decisions still in force to equal the record, the
+  purged rows to be gone and nothing older than the recorded cutoff to remain.
+
+### Freshness stamping (deliberate change)
+
+With D6, every census phase except `grade_takes`, `calibration_profile` (D4b)
+and `conversation_facts_backfill` (D5) has a verifier. Once those land, a
+protected `autopilot-cycle` job whose every planned phase verifies (excluded
+phases are genuine exclusions) stamps `last_source_cycle_at` /
+`last_full_cycle_at` for its source. This is the design (owner approved; the
+autopilot is paused, all phases disallowed, at cutover). A non-default
+source's plan is the freshness set, so its fully verified cycles stamp first.
+`test/autopilot-worker-phase-maintenance.serial.test.ts` pins the result to the
+verifier coverage: on the D6 branch alone nothing is stamped; on the composed
+head (empty `unverified`) the stamp is asserted.
+
+### D6 follow-ups (known, not fixed)
+
+- `embed` never verifies while any embedding effect, projection job or
+  unverified chunk of the source is open, so a source with steady writes
+  stamps freshness only after the embed-backfill job drains. Stale chunks
+  with no enrolled effect wait for a B6 rebuild window.
+- `purge`: brain-wide classes (expired archived sources, checkpoints,
+  receipt history) have no protected lane; a global retention lane needs the
+  same brain-wide authority decision as D3's global maintenance. The policy
+  file is read inside the write transaction (as D2's pack read).
+- A source with more than 20,000 tombstones never proves `purge` under hold.
+- `schema-suggest` proofs are content-level: any page change under the source
+  makes the recorded artifact stale (`false`) until the next cycle.

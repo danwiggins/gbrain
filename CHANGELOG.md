@@ -16,6 +16,15 @@ scheduled maintenance and recovery artifacts; retained clone capacity is account
 without blocking subsequent qualified publication. Deployment must still pass the
 writer, identity, database and recovery gates recorded by the wrapper project.
 
+Protected autopilot-cycle jobs now cover the last three maintenance phases.
+`embed` proves installed vectors instead of embedding (the native embedding
+backfill job remains the only paid installer), `schema-suggest` records its
+candidate output as a protected job artifact instead of a local audit file,
+and `purge` runs the retention policy for the job's own source only: under the
+operator hold nothing is deleted, and a missing or untrusted policy file parks
+the job. Once every cycle phase has a verifier, a protected cycle whose
+planned phases all verify stamps source freshness; this is deliberate.
+
 Protected autopilot-cycle jobs now record proven skips for lint, backlinks,
 sync, synthesize, extract, patterns, synthesize_concepts, enrich_thin, skillopt
 and drift. These phases join the pause allow list a cycle job's adapters need.

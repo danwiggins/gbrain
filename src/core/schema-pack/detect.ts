@@ -13,6 +13,7 @@
 
 import type { BrainEngine } from '../engine.ts';
 import type { SchemaPackManifest } from './manifest-v1.ts';
+import { privatePagesFilterFragment } from '../search/private-visibility.ts';
 
 export interface DetectOpts {
   /** Source to detect against. Defaults to 'default'. */
@@ -21,6 +22,8 @@ export interface DetectOpts {
   minPagesPerPrefix?: number;
   /** Max candidate types in the output. Default 50. */
   maxTypes?: number;
+  /** Exclude `visibility: private` pages (a remote principal's read projection). Default false. */
+  excludePrivate?: boolean;
 }
 
 export interface DetectResult {
@@ -103,6 +106,7 @@ export async function runDetect(
   const sourceId = opts.sourceId ?? 'default';
   const minPagesPerPrefix = opts.minPagesPerPrefix ?? 5;
   const maxTypes = opts.maxTypes ?? 50;
+  const visible = opts.excludePrivate ? ` AND ${privatePagesFilterFragment('pages')}` : '';
 
   // Total + null-type counts (the schema-mismatch signal Persona A needs).
   const totals = await engine.executeRaw<{ total: string | number; untyped: string | number; typed: string | number }>(
@@ -111,7 +115,7 @@ export async function runDetect(
        COUNT(*) FILTER (WHERE type IS NULL OR type = '')::text AS untyped,
        COUNT(*) FILTER (WHERE type IS NOT NULL AND type != '')::text AS typed
      FROM pages
-     WHERE source_id = $1 AND deleted_at IS NULL`,
+     WHERE source_id = $1 AND deleted_at IS NULL${visible}`,
     [sourceId],
   );
   const total_pages = Number(totals[0]?.total ?? 0);
@@ -128,7 +132,7 @@ export async function runDetect(
        array_agg(DISTINCT type) FILTER (WHERE type IS NOT NULL AND type != '') AS sample_types
      FROM pages
      WHERE source_id = $1
-       AND deleted_at IS NULL
+       AND deleted_at IS NULL${visible}
        AND slug LIKE '%/%'
      GROUP BY substring(slug from '^[^/]+/')
      HAVING COUNT(*) >= $2
@@ -147,7 +151,7 @@ export async function runDetect(
   const typeRows = await engine.executeRaw<{ type: string; cnt: string | number }>(
     `SELECT type, COUNT(*)::text AS cnt
      FROM pages
-     WHERE source_id = $1 AND deleted_at IS NULL AND type IS NOT NULL AND type != ''
+     WHERE source_id = $1 AND deleted_at IS NULL${visible} AND type IS NOT NULL AND type != ''
      GROUP BY type
      ORDER BY COUNT(*) DESC
      LIMIT 100`,

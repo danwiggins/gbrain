@@ -17,6 +17,8 @@ export interface SuggestOpts {
   sourceId?: string;
   /** Cap on sampled-page count for LLM context. Default 200. */
   maxSampleSize?: number;
+  /** Exclude `visibility: private` pages from detection (remote read projection). Default false. */
+  excludePrivate?: boolean;
   /** Test seam: replace the LLM call with a deterministic stub. */
   suggestFn?: (input: SuggestPromptInput) => Promise<RawSuggestion[]>;
 }
@@ -58,7 +60,7 @@ export interface SuggestResult {
  * "manual review required, not auto-apply" — so the heuristic
  * fallback is safe-by-construction (never triggers auto-apply).
  */
-function heuristicSuggestions(detected: DetectResult): RawSuggestion[] {
+export function heuristicSuggestions(detected: DetectResult): RawSuggestion[] {
   return detected.prefixes.map((p) => ({
     kind: 'add_type' as const,
     summary: `Add type \`${p.suggested_type}\` for ${p.page_count} pages under \`${p.prefix}\``,
@@ -74,7 +76,7 @@ export async function runSuggest(
   const sourceId = opts.sourceId ?? 'default';
   const maxSampleSize = opts.maxSampleSize ?? 200;
 
-  const detected = await runDetect(engine, { sourceId, maxTypes: 50 });
+  const detected = await runDetect(engine, { sourceId, maxTypes: 50, excludePrivate: opts.excludePrivate });
   const notes: string[] = [];
 
   const promptInput: SuggestPromptInput = {

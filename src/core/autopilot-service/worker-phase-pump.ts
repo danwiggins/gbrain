@@ -33,6 +33,9 @@ import { runProtectedConsolidate, verifyProtectedConsolidate } from './worker-ph
 import { runProtectedProposeTakes, verifyProtectedProposeTakes } from './worker-phase-propose.ts';
 import { runProtectedGradeTakes, verifyProtectedGradeTakes } from './worker-phase-grade.ts';
 import { runProtectedCalibrationProfile, verifyProtectedCalibrationProfile } from './worker-phase-calibration.ts';
+import { runProtectedEmbed, verifyProtectedEmbed } from './worker-phase-embed.ts';
+import { runProtectedSchemaSuggest, verifyProtectedSchemaSuggest } from './worker-phase-schema-suggest.ts';
+import { plannedPurgeRefusal, runProtectedPurge, verifyProtectedPurge } from './worker-phase-purge.ts';
 
 const denied = (): never => { throw new OperationError('permission_denied', 'A current owner-bound native worker execution permit is required.'); };
 
@@ -56,6 +59,9 @@ const ADAPTERS: Readonly<Record<ProtectedPhase, { run: Run; verify: Verify }>> =
   grade_takes: { run: runProtectedGradeTakes, verify: verifyProtectedGradeTakes },
   calibration_profile: { run: runProtectedCalibrationProfile, verify: verifyProtectedCalibrationProfile },
   orphans: { run: (raw, permit, _deps, guard) => runProtectedOrphans(raw, permit, guard), verify: verifyProtectedOrphans },
+  embed: { run: (raw, permit, _deps, guard) => runProtectedEmbed(raw, permit, guard), verify: verifyProtectedEmbed },
+  'schema-suggest': { run: (raw, permit, _deps, guard) => runProtectedSchemaSuggest(raw, permit, guard), verify: verifyProtectedSchemaSuggest },
+  purge: { run: (raw, permit, _deps, guard) => runProtectedPurge(raw, permit, guard), verify: verifyProtectedPurge },
 });
 
 async function plan(db: BrainEngine, b: Readonly<WorkerExecutionBinding>): Promise<readonly string[]> {
@@ -80,8 +86,9 @@ export function createWorkerPhasePump(raw: BrainEngine, deps: AtomsDeps): Worker
     const phases: PhaseReport[] = PROTECTED_PHASES.filter(p => !planned.includes(p)).map(phase => ({ phase, state: 'excluded' as const }));
     if (!selected.length) return { state: 'completed', phases };
     // A planned genuine-skip phase whose condition does not hold is unmigrated
-    // real work: park before any adapter (and before any paid call) runs.
-    const refusal = await plannedSkipRefusal(raw, b, selected);
+    // real work, and a planned purge needs a trusted operator policy: park
+    // before any adapter (and before any paid call) runs.
+    const refusal = await plannedSkipRefusal(raw, b, selected) ?? plannedPurgeRefusal(raw, selected);
     if (refusal) return { state: 'parked', phases, reason: refusal };
     // The same per-source cycle lock runCycle takes: one cycle's phases at a time per source.
     const { cycleLockIdFor, LOCK_TTL_MINUTES } = await import('../cycle.ts');

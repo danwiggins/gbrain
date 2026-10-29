@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "state": "approved-window",
+  "approval": { "record": "synthetic-qualification-only-no-production-authorization", "approvedBy": "isolated-fixture", "approvedAt": "2026-10-29T00:00:00Z" },
+  "classes": {
+    "pages": { "hours": 96, "backupRecoveryDependency": "synthetic fixture backup only" },
+    "volunteer-telemetry": { "hours": 2160, "backupRecoveryDependency": "synthetic telemetry, no recovery dependency" }
+  }
+}

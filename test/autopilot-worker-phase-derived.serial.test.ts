@@ -24,6 +24,7 @@ import { bindWorkerExtractionPump, bindWorkerPhasePump, type WorkerExecutionBind
 import { bindWorkerTaskCompletion } from '../src/core/autopilot-service/worker-completion.ts';
 import { createWorkerCompletionVerifier, createWorkerExtractionPump } from '../src/core/autopilot-service/worker-runtime-binding.ts';
 import { createWorkerPhasePump, verifyProtectedPhase } from '../src/core/autopilot-service/worker-phase-pump.ts';
+import { bindProtectedRetentionPolicySource } from '../src/core/autopilot-service/worker-phase-purge.ts';
 import { outcomeFile, PHASE_ARTIFACT_PREFIX, PROTECTED_PHASES, readPhaseArtifact, type ProtectedPhase } from '../src/core/autopilot-service/worker-phase-contract.ts';
 import { EMOTION_PAGE_LIMIT, SYMBOL_CHUNK_LIMIT, weighWindow } from '../src/core/autopilot-service/worker-phase-derived.ts';
 import { parseEmotionalWeightSettings, readEmotionalWeightSettingsSnapshot } from '../src/core/cycle/recompute-emotional-weight.ts';
@@ -84,6 +85,8 @@ beforeAll(async () => {
   bindWorkerTaskCompletion(engine, createWorkerCompletionVerifier(engine, brainId));
   // The owner's pack measurement (D2): the default source's whole plan proves the synthesize_concepts pack skip with it.
   bindProtectedPackSource(engine, measureCyclePack);
+  // D6: the default source's plan also runs purge; a trusted operator hold policy (nothing is ever deleted).
+  bindProtectedRetentionPolicySource(engine, () => ({ policy: { version: 1, state: 'hold' } }));
 }, 120_000);
 afterAll(async () => {
   for (const [key, value] of Object.entries(priorEnv)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
