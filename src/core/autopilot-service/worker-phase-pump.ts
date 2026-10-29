@@ -31,6 +31,8 @@ import { runProtectedRecomputeEmotionalWeight, runProtectedResolveSymbolEdges, v
 import { runProtectedOrphans, verifyProtectedOrphans } from './worker-phase-orphans.ts';
 import { runProtectedConsolidate, verifyProtectedConsolidate } from './worker-phase-consolidate.ts';
 import { runProtectedProposeTakes, verifyProtectedProposeTakes } from './worker-phase-propose.ts';
+import { runProtectedGradeTakes, verifyProtectedGradeTakes } from './worker-phase-grade.ts';
+import { runProtectedCalibrationProfile, verifyProtectedCalibrationProfile } from './worker-phase-calibration.ts';
 
 const denied = (): never => { throw new OperationError('permission_denied', 'A current owner-bound native worker execution permit is required.'); };
 
@@ -51,6 +53,8 @@ const ADAPTERS: Readonly<Record<ProtectedPhase, { run: Run; verify: Verify }>> =
     verify: verifyProtectedRecomputeEmotionalWeight },
   consolidate: { run: runProtectedConsolidate, verify: verifyProtectedConsolidate },
   propose_takes: { run: runProtectedProposeTakes, verify: verifyProtectedProposeTakes },
+  grade_takes: { run: runProtectedGradeTakes, verify: verifyProtectedGradeTakes },
+  calibration_profile: { run: runProtectedCalibrationProfile, verify: verifyProtectedCalibrationProfile },
   orphans: { run: (raw, permit, _deps, guard) => runProtectedOrphans(raw, permit, guard), verify: verifyProtectedOrphans },
 });
 

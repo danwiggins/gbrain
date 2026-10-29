@@ -154,7 +154,8 @@ job's original whole-phase plan through the controlled job context
 (`runProtectedPhases`). Adapters exist for `extract_facts`, `extract_atoms`,
 the genuine-skip phases below (D2), the derived-metadata phases below
 (D3: `resolve_symbol_edges`, `recompute_emotional_weight`, `orphans`) and the
-takes phases below (D4: `consolidate`, `propose_takes`); every
+takes phases below (D4: `consolidate`, `propose_takes`; D4b: `grade_takes`,
+`calibration_profile`); every
 other census phase still has no verifier, so completion never stamps
 source-cycle or global freshness (doctor `autopilot_pause` lists verified vs
 unverified phases per protected task in `details.phase_verifiers`, and in its
@@ -468,9 +469,8 @@ These four phases appear in a protected `autopilot-cycle` plan only for the
 
 `consolidate` and `propose_takes` (worker-phase-consolidate.ts,
 worker-phase-propose.ts; native publication helpers in
-worker-phase-native.ts). `grade_takes` and `calibration_profile` have no
-adapter yet (next part): their plans keep the job unverified, so no freshness
-stamps.
+worker-phase-native.ts). `grade_takes` and `calibration_profile`: Track D4b
+below.
 
 - `consolidate` (source-scoped to the bound source; `world`-visibility facts
   only, audit rows excluded; thresholds unchanged). A plan (eligibility
@@ -585,3 +585,101 @@ stamps.
   unit-tested), and no test captures the SDK options to prove `maxRetries: 0`.
 - A checkout-backed `default` source is not exercised for consolidate
   (publication goes through the native coordinator's write-through).
+
+## Track D4b: grade_takes and calibration_profile adapters
+
+`worker-phase-grade.ts`, `worker-phase-calibration.ts`, with the shared
+attempt discipline in `worker-phase-attempts.ts` (D4's propose rules
+generalized to frozen request slots). Both phases are in the `default`
+source's plan only, run behind the pause switch like every adapter (the pump
+parks before any write unless both are allowed), and every mutation
+transaction runs the pump's `PhaseFence`.
+
+Native behaviour re-measured before building (adds to the D4 write-up):
+legacy `grade_takes` runs under the writer guard (take_grade_cache is not a
+guarded table) and judges takes of every holder, private pages and index-only
+rows; `listTakes(sortBy: 'since_date')` sorts DESCENDING, so the legacy
+"oldest first" window is really the 50 newest unresolved takes (the young ones
+are then skipped). Legacy evidence is a hybrid search, which embeds the claim
+(a paid embedding request).
+
+- `grade_takes` (OWNER POLICY: verdicts only). The adapter never resolves a
+  take: every cache row is `applied=false`, the dead key
+  `cycle.grade_takes.auto_resolve.enabled` is never read and the outcome
+  records it `{consulted: false, applied: false}`; the ensemble path is never
+  used. Scope: the bound source; only `holder='world'` takes (the take holder
+  remote principals see by default) on live non-private pages whose index row
+  is canonical (a row of the page's takes fence agrees on row_num, claim, kind,
+  holder). Eligibility is legacy `takeIsOldEnough` (6 months) at the
+  transaction clock. The window (insert-once plan, measured in a fenced
+  transaction) is the first 50 eligible takes ordered by "no verdict for this
+  prompt version and judge yet", then since_date oldest first, then id; at most
+  2,000 candidates are scanned (beyond: `backlog`, never verifies). Evidence is
+  REBUILT world text: candidate pages from the bound source's chunk full-text
+  index (no embedding call), each rebuilt by D1's `providerSafeText` (private
+  pages and unrebuildable pages dropped), re-scored on the rebuilt text (best
+  paragraph by distinct claim terms), top 8 rendered by the legacy
+  `formatEvidenceBlock`; the evidence signature is legacy. Per take, one
+  fenced transaction immediately before the call re-proves eligibility,
+  checks the cache at the current signature, the cross-job unresolved bound
+  (ONE, `gbrain-protected-grade-attempt:<take id>` keyed by the prompt digest),
+  writes the attempt marker and settles the estimate (prompt UTF-8 bytes +
+  the judge's 600-token cap). The call is `defaultJudge` with a chat function
+  that refuses any text but the settled prompt, under a one-slot guard
+  (`maxRetries: 0`). Malformed answers are not cached (legacy) and retry next
+  job. The verifier re-proves every planned take settled, every recorded cache
+  tuple present with its recorded verdict/confidence and `applied=false`
+  (anything else is `phase_integrity`), and re-measures the window: every take
+  in it must already have a verdict at its CURRENT evidence signature.
+- `calibration_profile` (OWNER POLICY: at most one row per scorecard digest).
+  Holder is the legacy owner holder (`emotional_weight.user_holder`, else
+  `self`); the scorecard is legacy `getScorecard` scoped to the bound source
+  with private pages excluded. Under 5 resolved takes it is the legacy skip,
+  recorded with the measured holder and count (verifies while still true).
+  The pack is a strict read bound to the owner baseline (D2): changed parks
+  `calibration_profile_pack_changed_restart_required`, unreadable is
+  `pack_unavailable` (legacy wrote `{}`), and the live manifest's
+  `calibration_domains` feed the legacy domain aggregators, each in its own
+  savepoint. The digest binds source, holder, prompt version, scorecard,
+  every contributing resolved take (id, kind, weight, quality) and the domain
+  scorecards. Its index is a reserved row in extract_atoms_transcript_state
+  (`gbrain-protected-calibration-profile:<holder>`, content_hash = digest,
+  fail_count = profile id, never tombstoned): while it points at a live row,
+  the phase records `cached` and makes NO call. Otherwise one fenced
+  transaction writes the marker, the cross-job bound (ONE per digest) and the
+  settled estimate over the five legacy request slots (two generations at the
+  chat model / 500 tokens, two voice-gate judgements at the utility model /
+  100, one bias-tags call / 200), each with a frozen byte bound; prompts are
+  rendered with function replacers so no `$` pattern can grow them. The
+  provider sees only the holder label and the numeric scorecard. The record
+  transaction claims the index row first (primary key), then inserts ONE
+  profile row with the legacy columns (published=false, cost_usd NULL). A
+  voice-judge failure writes no row (legacy aborts too). The verifier
+  re-measures the digest now and requires the index to map it to the recorded
+  row, whose scorecard, domain scorecards and (when generated here) generation
+  match; `published` may change (user action).
+- Settlement (both): an attempt resolves only with measured usage on every
+  request it made; otherwise the estimate stays charged and the counter
+  blocks identical content in every later job. A written calibration row
+  resolves its attempt regardless (the digest is cached). Operator clear after
+  checking provider billing: delete the `gbrain-protected-grade-attempt:<id>`
+  or `gbrain-protected-calibration-attempt:<holder>` row for the source.
+
+### D4b follow-ups (known, not fixed)
+
+- Evidence candidate pages are chosen by the chunk index, which also indexes
+  withheld text (private fence rows); a page matched only by withheld text
+  scores 0 after the rebuild and is dropped, but it can displace another
+  candidate from the 40-page pool.
+- Only compiled_truth feeds evidence (no timeline); only ASCII claim terms
+  query the index (other claims get the legacy no-evidence note).
+- Only the 50 window takes are re-graded when evidence changes; others keep
+  their last verdict until they re-enter the window.
+- Attempt counters and the profile index reuse extract_atoms_transcript_state
+  (no cleanup after an edit, as D1/D4). A deleted profile row is detected and
+  its stale index row removed at the next gate.
+- Calibration's domain aggregation is a filesystem pack read outside the
+  transaction plus SQL inside it (D2 follow-up applies).
+- OWNER DECISION (open): the provider sees aggregate statistics over the owner
+  holder's takes (a non-world holder); confirm, or calibration must be
+  template-only.

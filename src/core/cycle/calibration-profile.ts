@@ -41,7 +41,7 @@ import type { PhaseStatus, CyclePhase } from '../cycle.ts';
 
 export const CALIBRATION_PROFILE_PROMPT_VERSION = 'v0.36.1.0-stub';
 
-const PATTERN_STATEMENTS_PROMPT = `[v0.36.1.0-stub] You are summarizing a forecaster's track record so they
+export const PATTERN_STATEMENTS_PROMPT = `[v0.36.1.0-stub] You are summarizing a forecaster's track record so they
 can see their patterns. Below is a JSON snapshot of how they performed —
 per-domain scorecards over the resolved subset.
 
@@ -68,7 +68,7 @@ SCORECARD:
 {SCORECARD_JSON}
 `;
 
-const BIAS_TAGS_PROMPT = `Based on the pattern statements below, emit 1-4
+export const BIAS_TAGS_PROMPT = `Based on the pattern statements below, emit 1-4
 kebab-case bias tags. Each tag combines an axis (over-confident,
 under-confident, early, late, hedged-correctly) with a domain
 (tactics, macro, geography, hiring, market-timing, founder-behavior,
@@ -197,7 +197,7 @@ export function parseBiasTagsOutput(raw: string): string[] {
 }
 
 /** Pick the "loudest" pattern slot for the template fallback. */
-function pickFallbackSlots(scorecard: TakesScorecard): PatternStatementSlots {
+export function pickFallbackSlots(scorecard: TakesScorecard): PatternStatementSlots {
   if (!scorecard || scorecard.resolved === 0) {
     return { domain: 'overall', nRight: 0, nWrong: 0 };
   }
