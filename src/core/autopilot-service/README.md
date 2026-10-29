@@ -321,8 +321,8 @@ checkout never suppresses them.
   (`applyChunkBatchPlan(..., { exclusive: true })`): every edge of a walked
   chunk ends with exactly its current outcome's keys, and an unmatched edge has
   its stale resolution keys removed (other metadata is kept). The legacy
-  resolver still merges with `||` (see follow-ups; OWNER DECISION whether to
-  switch it). Chunks of the source whose watermark is NULL or older than
+  resolver uses the same exclusive writer (OWNER DECISION 2026-10-29: adopted,
+  E2). Chunks of the source whose watermark is NULL or older than
   `EDGE_EXTRACTOR_VERSION_TS`, with id at or below the high-water chunk id
   measured at walk start, keyset by id, `BATCH_SIZE` (200) per transaction and
   at most `SYMBOL_CHUNK_LIMIT` (2,000, the legacy per-invocation bound) per
@@ -388,11 +388,16 @@ checkout never suppresses them.
   first; rename or stub it so it covers the adapters' in-transaction check.
 - `worker-phase-orphans.ts` reaches `findOrphans` by dynamic import from
   `commands/`; use a static import or move the measurement into `core/`.
-- Existing native quirk (legacy resolver only): it merges metadata with `||`
-  and never touches unmatched edges, so an edge whose resolution changed keeps
-  both `resolved_chunk_id` and `ambiguous`, or a resolution to a deleted
-  target; `readEdgeResolution` then prefers `resolved_chunk_id`. The protected
-  writer is exclusive; switching the legacy writer is an owner decision.
+- Legacy resolver writer exclusivity — OWNER DECISION 2026-10-29: adopted (E2).
+  The legacy resolver used to merge metadata with `||` and never touched
+  unmatched edges, so an edge whose resolution changed kept both
+  `resolved_chunk_id` and `ambiguous`, or a resolution to a deleted target
+  (`readEdgeResolution` then preferred `resolved_chunk_id`). It now calls
+  `applyChunkBatchPlan(..., { exclusive: true })` like the protected writer.
+  An edge whose stored keys already match its outcome gets the same jsonb
+  value. Edges torn by earlier merge writes are cleaned only when their chunk
+  is walked again (watermark NULL or older than `EDGE_EXTRACTOR_VERSION_TS`);
+  there is no backfill sweep.
 ## Track D4: takes-phase adapters
 
 ### Native behaviour measured before building (legacy cycle routes)

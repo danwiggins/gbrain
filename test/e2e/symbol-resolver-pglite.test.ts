@@ -4,7 +4,9 @@
  * Pins:
  *   - Unambiguous within-file match → edge_metadata.resolved_chunk_id set
  *   - Multi-match within file → edge_metadata.ambiguous=true + candidates
- *   - No match → edge stays untouched
+ *   - No match → edge stays unresolved (E2: stale resolution keys removed)
+ *   - E2 exclusive writer: unchanged outcomes keep byte-identical metadata;
+ *     changed outcomes keep exactly the current outcome's keys
  *   - chunks_walked watermark advances (edges_backfilled_at = NOW())
  *   - Idempotency: re-run on processed chunks is a no-op
  *   - Resume: bumping EDGE_EXTRACTOR_VERSION_TS forces re-walk
@@ -19,6 +21,8 @@ import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import {
   resolveSymbolEdgesIncremental,
   readEdgeResolution,
+  planChunkBatch,
+  applyChunkBatchPlan,
   EDGE_EXTRACTOR_VERSION_TS,
 } from '../../src/core/chunkers/symbol-resolver.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
@@ -165,6 +169,105 @@ describe('v0.34 W0c symbol-resolver — source isolation', () => {
   });
 });
 
+describe('E2: the legacy resolver writes exclusively (owner decision 2026-10-29)', () => {
+  // Reference: the pre-E2 legacy writer (merge with ||, unmatched untouched),
+  // still reachable as applyChunkBatchPlan's non-exclusive mode.
+  async function mergeReference(sourceId: string): Promise<void> {
+    const chunks = await engine.executeRaw<{ id: number; page_id: number }>(
+      `SELECT cc.id, cc.page_id FROM content_chunks cc JOIN pages p ON p.id = cc.page_id
+        WHERE p.source_id = $1 ORDER BY cc.id`, [sourceId]);
+    await applyChunkBatchPlan(engine, await planChunkBatch(engine, sourceId, chunks));
+  }
+  const metaText = async () => engine.executeRaw<{ id: number; t: string }>(
+    'SELECT id, edge_metadata::text AS t FROM code_edges_symbol ORDER BY id', []);
+  const metaById = async (id: number) => (await engine.executeRaw<{ m: Record<string, unknown> }>(
+    'SELECT edge_metadata AS m FROM code_edges_symbol WHERE id = $1', [id]))[0]!.m;
+  const restore = async (snapshot: Array<{ id: number; t: string }>) => {
+    for (const r of snapshot) await engine.executeRaw('UPDATE code_edges_symbol SET edge_metadata = $2::text::jsonb WHERE id = $1', [r.id, r.t]);
+    await engine.executeRaw('UPDATE content_chunks SET edges_backfilled_at = NULL', []);
+  };
+
+  test('unchanged outcomes: a re-walk leaves byte-identical metadata, identical to the pre-E2 merge writer', async () => {
+    await registerSource(engine, 'source-a');
+    const page = await insertCodePage(engine, 'source-a', 'src/same.ts');
+    const caller = await insertChunk(engine, page, 0, 'caller', 'function');
+    await insertChunk(engine, page, 1, 'parseThing', 'function');
+    await insertChunk(engine, page, 2, 'render', 'function');
+    await insertChunk(engine, page, 3, 'render', 'function');
+    const ids = [
+      await insertEdge(engine, caller, 'parseThing', 'source-a', { note: 'kept', weight: 2 }),
+      await insertEdge(engine, caller, 'render', 'source-a', { note: 'kept' }),
+      await insertEdge(engine, caller, 'elsewhere', 'source-a', { note: 'kept' }),
+      await insertEdge(engine, caller, 'elsewhereToo', 'source-a', {}),
+    ];
+    const first = await resolveSymbolEdgesIncremental(engine, { sourceId: 'source-a' });
+    expect(first).toMatchObject({ edges_resolved: 1, edges_ambiguous: 1, edges_unmatched: 2 });
+    const settled = await metaText();
+    expect(settled.map(r => r.id)).toEqual(ids);
+    // Re-walk every chunk: same outcomes, same bytes, same stats.
+    await engine.executeRaw('UPDATE content_chunks SET edges_backfilled_at = NULL', []);
+    const second = await resolveSymbolEdgesIncremental(engine, { sourceId: 'source-a' });
+    expect({ ...second, ms: 0 }).toEqual({ ...first, ms: 0 });
+    expect(await metaText()).toEqual(settled);
+    // The pre-E2 merge writer produces the same bytes for these edges.
+    await restore(settled);
+    await mergeReference('source-a');
+    expect(await metaText()).toEqual(settled);
+    expect(await metaById(ids[2]!)).toEqual({ note: 'kept' });
+    expect(await metaById(ids[3]!)).toEqual({});
+  });
+
+  test('changed outcomes keep exactly the current outcome; the merge writer kept stale keys', async () => {
+    await registerSource(engine, 'source-a');
+    const page = await insertCodePage(engine, 'source-a', 'src/changed.ts');
+    const caller = await insertChunk(engine, page, 0, 'caller', 'function');
+    const r1 = await insertChunk(engine, page, 1, 'render', 'function');
+    const r2 = await insertChunk(engine, page, 2, 'render', 'function');
+    const parse = await insertChunk(engine, page, 3, 'parse', 'function');
+    const nowAmbiguous = await insertEdge(engine, caller, 'render', 'source-a', { resolved_chunk_id: r1 });
+    const nowResolved = await insertEdge(engine, caller, 'parse', 'source-a', { ambiguous: true, candidates: [r1, r2], note: 'kept' });
+    const nowUnmatched = await insertEdge(engine, caller, 'gone', 'source-a', { resolved_chunk_id: 999_999, note: 'kept' });
+    const caller2 = await insertChunk(engine, page, 4, 'caller2', 'function');
+    const torn = await insertEdge(engine, caller2, 'parse', 'source-a', { resolved_chunk_id: parse, ambiguous: true, candidates: [r1, r2] });
+    const seed = await metaText();
+
+    // Pre-E2 reference: every one of these edges keeps conflicting or stale keys.
+    await mergeReference('source-a');
+    expect(Object.keys(await metaById(nowAmbiguous)).sort()).toEqual(['ambiguous', 'candidates', 'resolved_chunk_id']);
+    expect(readEdgeResolution(await metaById(nowAmbiguous)).kind).toBe('resolved'); // the stale answer won
+    expect(Object.keys(await metaById(nowResolved)).sort()).toEqual(['ambiguous', 'candidates', 'note', 'resolved_chunk_id']);
+    expect(await metaById(nowUnmatched)).toEqual({ resolved_chunk_id: 999_999, note: 'kept' });
+    expect(Object.keys(await metaById(torn)).sort()).toEqual(['ambiguous', 'candidates', 'resolved_chunk_id']);
+
+    // E2 legacy resolver.
+    await restore(seed);
+    const stats = await resolveSymbolEdgesIncremental(engine, { sourceId: 'source-a' });
+    expect(stats).toMatchObject({ edges_resolved: 2, edges_ambiguous: 1, edges_unmatched: 1 });
+    const amb = await metaById(nowAmbiguous);
+    expect(Object.keys(amb).sort()).toEqual(['ambiguous', 'candidates']);
+    expect([...(amb.candidates as number[])].sort((a, b) => a - b)).toEqual([r1, r2].sort((a, b) => a - b));
+    expect(readEdgeResolution(amb).kind).toBe('ambiguous');
+    expect(await metaById(nowResolved)).toEqual({ resolved_chunk_id: parse, note: 'kept' });
+    expect(await metaById(nowUnmatched)).toEqual({ note: 'kept' });
+    expect(readEdgeResolution(await metaById(nowUnmatched)).kind).toBe('unresolved');
+    expect(await metaById(torn)).toEqual({ resolved_chunk_id: parse });
+  });
+
+  test('a torn edge is cleaned only when its chunk is walked again (no backfill sweep)', async () => {
+    await registerSource(engine, 'source-a');
+    const page = await insertCodePage(engine, 'source-a', 'src/fresh.ts');
+    const caller = await insertChunk(engine, page, 0, 'caller', 'function');
+    const parse = await insertChunk(engine, page, 1, 'parse', 'function');
+    await engine.executeRaw('UPDATE content_chunks SET edges_backfilled_at = NOW()', []);
+    const torn = await insertEdge(engine, caller, 'parse', 'source-a', { resolved_chunk_id: parse, ambiguous: true, candidates: [parse] });
+    expect((await resolveSymbolEdgesIncremental(engine, { sourceId: 'source-a' })).chunks_walked).toBe(0);
+    expect(Object.keys(await metaById(torn)).sort()).toEqual(['ambiguous', 'candidates', 'resolved_chunk_id']);
+    await engine.executeRaw('UPDATE content_chunks SET edges_backfilled_at = NULL WHERE id = $1', [caller]);
+    await resolveSymbolEdgesIncremental(engine, { sourceId: 'source-a' });
+    expect(await metaById(torn)).toEqual({ resolved_chunk_id: parse });
+  });
+});
+
 // ─────────────────────────────────────────────────────────────────
 // Seeding helpers
 // ─────────────────────────────────────────────────────────────────
@@ -216,4 +319,19 @@ async function insertUnresolvedEdge(
      VALUES ($1, $2, $3, 'calls', $4, '{}'::jsonb)`,
     [fromChunkId, fromSymbol, toSymbol, sourceId],
   );
+}
+
+async function insertEdge(
+  engine: PGLiteEngine,
+  fromChunkId: number,
+  toSymbol: string,
+  sourceId: string,
+  meta: Record<string, unknown>,
+): Promise<number> {
+  const rows = await engine.executeRaw<{ id: number }>(
+    `INSERT INTO code_edges_symbol (from_chunk_id, from_symbol_qualified, to_symbol_qualified, edge_type, source_id, edge_metadata)
+     VALUES ($1, 'caller', $2, 'calls', $3, $4::text::jsonb) RETURNING id`,
+    [fromChunkId, toSymbol, sourceId, JSON.stringify(meta)],
+  );
+  return rows[0]!.id;
 }

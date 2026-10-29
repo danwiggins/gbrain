@@ -16,8 +16,14 @@
  *     when 2+ chunks match — the caller still got information they didn't
  *     have before (we know it could be any of {X, Y, Z}, not "this is
  *     definitely `render`").
- *   - Leave it untouched if zero chunks match (call is to something
+ *   - Leave it unresolved if zero chunks match (call is to something
  *     defined in another file — caller's resolver expands via two-pass).
+ *
+ * Every write is exclusive (E2, owner decision 2026-10-29): an edge ends with
+ * exactly its current outcome's resolution keys. A changed outcome drops the
+ * other keys, and an unmatched edge loses any stale resolution keys; other
+ * metadata is kept. An edge whose outcome did not change is rewritten to the
+ * same jsonb value.
  *
  * Idempotency: every chunk we walk gets `content_chunks.edges_backfilled_at
  * = NOW()` after its edges are processed. Resume picks up rows where the
@@ -246,12 +252,12 @@ export const RESOLUTION_KEYS = ['resolved_chunk_id', 'ambiguous', 'candidates'] 
 /**
  * Writes one batch plan: edge metadata, then the watermark for every chunk in it.
  *
- * Default (legacy resolver): MERGE the new outcome into the existing metadata
- * with `||` and leave unmatched edges untouched, so an edge whose outcome
- * changed can keep a stale key next to the new one (readEdgeResolution then
- * prefers `resolved_chunk_id`). `exclusive` (the protected worker adapter):
- * every edge of the batch ends with exactly its current outcome's keys —
- * the other resolution keys are removed, and an unmatched edge carries none.
+ * `exclusive` (both production writers: the legacy resolver below and the
+ * protected worker adapter): every edge of the batch ends with exactly its
+ * current outcome's keys — the other resolution keys are removed, and an
+ * unmatched edge carries none. Without it (no production caller since E2) the
+ * new outcome is MERGED with `||` and unmatched edges are left untouched, so an
+ * edge whose outcome changed keeps a stale key next to the new one.
  */
 export async function applyChunkBatchPlan(engine: Pick<BrainEngine, 'executeRaw'>, plan: ChunkBatchPlan,
   opts: { exclusive?: boolean } = {}): Promise<void> {
@@ -301,7 +307,7 @@ async function processChunkBatch(
   stats: ResolverStats,
 ): Promise<void> {
   const plan = await planChunkBatch(engine, sourceId, chunks);
-  await applyChunkBatchPlan(engine, plan);
+  await applyChunkBatchPlan(engine, plan, { exclusive: true });
   stats.edges_examined += plan.edgesExamined;
   stats.edges_resolved += plan.toResolve.length;
   stats.edges_ambiguous += plan.toAmbiguous.length;

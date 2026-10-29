@@ -29,7 +29,7 @@ import { EMOTION_PAGE_LIMIT, SYMBOL_CHUNK_LIMIT, weighWindow } from '../src/core
 import { parseEmotionalWeightSettings, readEmotionalWeightSettingsSnapshot } from '../src/core/cycle/recompute-emotional-weight.ts';
 import { resolveAutopilotPause, type AutopilotPauseState } from '../src/core/autopilot-service/autopilot-pause.ts';
 import { computeEmotionalWeight } from '../src/core/cycle/emotional-weight.ts';
-import { EDGE_EXTRACTOR_VERSION_TS, readEdgeResolution } from '../src/core/chunkers/symbol-resolver.ts';
+import { EDGE_EXTRACTOR_VERSION_TS, readEdgeResolution, resolveSymbolEdgesIncremental } from '../src/core/chunkers/symbol-resolver.ts';
 import { findOrphans } from '../src/commands/orphans.ts';
 import { digest } from '../src/core/persistence/digest.ts';
 import { ALL_PHASES, cycleLockIdFor } from '../src/core/cycle.ts';
@@ -615,3 +615,33 @@ test('resolve_symbol_edges: the protected writer leaves exactly one outcome per 
   await engine.executeRaw("UPDATE code_edges_symbol SET edge_metadata=edge_metadata - 'resolved_chunk_id' WHERE id=$1", [nowUnmatched]);
   expect(await verifyPhase('resolve_symbol_edges', b)).toBe(true);
 }, 180_000);
+
+test('E2: the legacy resolver uses the same exclusive writer on this backend; unchanged edges keep byte-identical metadata', async () => {
+  const sourceId = pool[poolNext++];
+  const page = await codePage(sourceId, 'src/derived-legacy-exclusive.ts');
+  const caller = await chunk(page, 0, 'caller'); const caller2 = await chunk(page, 1, 'caller2');
+  const r1 = await chunk(page, 2, 'render'); const r2 = await chunk(page, 3, 'render');
+  const parse = await chunk(page, 4, 'parse');
+  const nowAmbiguous = await edge(caller, 'render', sourceId, { resolved_chunk_id: r1 });
+  const nowResolved = await edge(caller, 'parse', sourceId, { ambiguous: true, candidates: [r1, r2], note: 'kept' });
+  const nowUnmatched = await edge(caller, 'gone', sourceId, { resolved_chunk_id: 999_999, note: 'kept' });
+  const torn = await edge(caller2, 'parse', sourceId, { resolved_chunk_id: parse, ambiguous: true, candidates: [r1, r2] });
+  const plain = await edge(caller2, 'elsewhere', sourceId, { note: 'kept' });
+  const stats = await resolveSymbolEdgesIncremental(engine, { sourceId });
+  expect(stats).toMatchObject({ edges_resolved: 2, edges_ambiguous: 1, edges_unmatched: 2 });
+  const amb = await metaOf(nowAmbiguous);
+  expect(Object.keys(amb).sort()).toEqual(['ambiguous', 'candidates']);
+  expect(readEdgeResolution(amb).kind).toBe('ambiguous');
+  expect(await metaOf(nowResolved)).toEqual({ resolved_chunk_id: parse, note: 'kept' });
+  expect(await metaOf(nowUnmatched)).toEqual({ note: 'kept' });
+  expect(await metaOf(torn)).toEqual({ resolved_chunk_id: parse });
+  expect(await metaOf(plain)).toEqual({ note: 'kept' });
+  const text = async () => engine.executeRaw<{ id: number; t: string }>(
+    'SELECT id, edge_metadata::text AS t FROM code_edges_symbol WHERE source_id=$1 ORDER BY id', [sourceId]);
+  const settled = await text();
+  await engine.executeRaw(`UPDATE content_chunks SET edges_backfilled_at=NULL WHERE page_id=$1`, [page]);
+  const again = await resolveSymbolEdgesIncremental(engine, { sourceId });
+  expect({ ...again, ms: 0, batches: 0 }).toEqual({ ...stats, ms: 0, batches: 0 });
+  expect(await text()).toEqual(settled);
+  expect(await staleChunks(sourceId)).toBe(0);
+}, 60_000);

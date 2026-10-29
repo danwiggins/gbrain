@@ -40,6 +40,17 @@ a paused brain: allow_phases must now also include consolidate and
 propose_takes before a default-source cycle job is claimed; `gbrain doctor`
 names them among the missing phases while paused.
 
+Volunteer telemetry is recorded again: `context_volunteer_events` inserts were
+denied by the ordinary runtime and silently dropped, so `volunteer_channels` and
+`volunteer-context --stats` showed nothing. A failed insert now logs a
+`recording_failed` warning with a fixed reason and row count only. Expiry of these
+rows stays held until the operator policy approves the class; the owner-approved
+window is 2160 h (the legacy 90 days), and `gbrain doctor` names it while held.
+
+The legacy symbol-edge resolver now writes exclusively, like the protected writer:
+an edge whose resolution changed keeps only its current outcome's keys, and an
+unmatched edge loses stale resolution keys. Unchanged edges keep identical metadata.
+
 To qualify this candidate, use the isolated downstream build and test procedures.
 Do not use an upstream install/update command to promote it or treat these source
 changes as approval to issue production credentials.
