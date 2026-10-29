@@ -55,11 +55,14 @@ export async function aggregateDomainScorecards(
   holder: string,
   domains: CalibrationDomain[],
   sourceId: string,
+  /** Extra page predicate on alias `p` (the protected worker excludes private pages; legacy callers pass none). */
+  opts: { pageFilterSql?: string } = {},
 ): Promise<DomainScorecards> {
   const out: DomainScorecards = {};
+  const filter = opts.pageFilterSql ? `AND ${opts.pageFilterSql}` : '';
   for (const domain of domains) {
     try {
-      const scorecard = await aggregateOneDomain(engine, holder, domain, sourceId);
+      const scorecard = await aggregateOneDomain(engine, holder, domain, sourceId, filter);
       out[domain.name] = scorecard;
     } catch (err) {
       out[domain.name] = {
@@ -80,16 +83,17 @@ async function aggregateOneDomain(
   holder: string,
   domain: CalibrationDomain,
   sourceId: string,
+  filter = '',
 ): Promise<DomainScorecard> {
   switch (domain.aggregator) {
     case 'scalar_brier':
-      return aggregateScalarBrier(engine, holder, domain, sourceId);
+      return aggregateScalarBrier(engine, holder, domain, sourceId, filter);
     case 'weighted_brier':
-      return aggregateWeightedBrier(engine, holder, domain, sourceId);
+      return aggregateWeightedBrier(engine, holder, domain, sourceId, filter);
     case 'count_based':
-      return aggregateCountBased(engine, holder, domain, sourceId);
+      return aggregateCountBased(engine, holder, domain, sourceId, filter);
     case 'cluster_summary':
-      return aggregateClusterSummary(engine, holder, domain, sourceId);
+      return aggregateClusterSummary(engine, holder, domain, sourceId, filter);
   }
 }
 
@@ -103,6 +107,7 @@ async function aggregateScalarBrier(
   holder: string,
   domain: CalibrationDomain,
   sourceId: string,
+  filter = '',
 ): Promise<DomainScorecard> {
   const rows = await engine.executeRaw<{
     n: number;
@@ -122,7 +127,7 @@ async function aggregateScalarBrier(
        AND t.active = TRUE
        AND t.resolved_outcome IS NOT NULL
        AND p.type = ANY($3::text[])
-       AND p.source_id = $4`,
+       AND p.source_id = $4 ${filter}`,
     [domain.name, holder, domain.page_types, sourceId],
   );
   const row = rows[0] ?? { n: 0, brier: null, accuracy: null };
@@ -146,6 +151,7 @@ async function aggregateWeightedBrier(
   holder: string,
   domain: CalibrationDomain,
   sourceId: string,
+  filter = '',
 ): Promise<DomainScorecard> {
   const rows = await engine.executeRaw<{
     n: number;
@@ -165,7 +171,7 @@ async function aggregateWeightedBrier(
          AND t.active = TRUE
          AND t.resolved_outcome IS NOT NULL
          AND p.type = ANY($3::text[])
-         AND p.source_id = $4
+         AND p.source_id = $4 ${filter}
      )
      SELECT
        COUNT(*)::int AS n,
@@ -194,6 +200,7 @@ async function aggregateCountBased(
   holder: string,
   domain: CalibrationDomain,
   sourceId: string,
+  filter = '',
 ): Promise<DomainScorecard> {
   const rows = await engine.executeRaw<{ n: number; accuracy: number | null }>(
     `SELECT
@@ -208,7 +215,7 @@ async function aggregateCountBased(
        AND t.active = TRUE
        AND t.resolved_outcome IS NOT NULL
        AND p.type = ANY($3::text[])
-       AND p.source_id = $4`,
+       AND p.source_id = $4 ${filter}`,
     [domain.name, holder, domain.page_types, sourceId],
   );
   const row = rows[0] ?? { n: 0, accuracy: null };
@@ -236,6 +243,7 @@ async function aggregateClusterSummary(
   holder: string,
   domain: CalibrationDomain,
   sourceId: string,
+  filter = '',
 ): Promise<DomainScorecard> {
   // For cluster_summary, "holder" is informational only — concepts aren't
   // owned by a holder the way takes are. We still scope by source.
@@ -252,10 +260,10 @@ async function aggregateClusterSummary(
        SUM(CASE WHEN frontmatter->>'tier' = 'T2' OR frontmatter->>'tier' = '2' THEN 1 ELSE 0 END)::int AS t2,
        SUM(CASE WHEN frontmatter->>'tier' = 'T3' OR frontmatter->>'tier' = '3' THEN 1 ELSE 0 END)::int AS t3,
        SUM(CASE WHEN frontmatter->>'tier' = 'T4' OR frontmatter->>'tier' = '4' THEN 1 ELSE 0 END)::int AS t4
-     FROM pages
+     FROM pages p
      WHERE type = ANY($1::text[])
        AND source_id = $2
-       AND deleted_at IS NULL`,
+       AND deleted_at IS NULL ${filter}`,
     [domain.page_types, sourceId],
   );
   const row = rows[0] ?? { n: 0, t1: 0, t2: 0, t3: 0, t4: 0 };

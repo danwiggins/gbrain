@@ -56,8 +56,9 @@ import { artifactFile, assertHeader, jobHeader, outcomeFile, phaseHeader, PhaseI
   writePhaseArtifact, type PhaseFence, type PhaseHeader } from './worker-phase-contract.ts';
 import { ownerPackMeasurement, PackChangedError } from './worker-phase-skips.ts';
 import type { AtomsDeps } from './worker-phase-atoms.ts';
-import { adjustAttempts, assertSlotBytes, filePlaneBudget, liveSource, newLedger, refreshGateway, settledEstimate, settleSpend,
-  slotAttemptGuard, unresolvedAttempts, type AttemptSlot } from './worker-phase-attempts.ts';
+import { adjustAttempts, assertSlotBytes, filePlaneBudget, liveSource, newLedger, normalizedPrivateFilter, refreshGateway, settledEstimate,
+  settleSpend, slotAttemptGuard, unresolvedAttempts, type AttemptSlot } from './worker-phase-attempts.ts';
+import { finalizeScorecard } from '../takes-resolution.ts';
 import type { PhaseRunResult } from './worker-phase-facts.ts';
 
 /** Legacy cold-brain threshold. */
@@ -87,6 +88,10 @@ interface ProfileRecord extends Omit<PhaseHeader, 'generation'> {
   digest: string; holder: string; state: 'generated' | 'cached' | 'ambiguous_attempt' | 'provider_failed';
   profileId: number | null; voiceGatePassed: boolean | null; voiceGateAttempts: number | null; patternStatements: string[];
   activeBiasTags: string[]; modelId: string | null; spendUsd: number;
+  /** Digest of the profile row's stored content as read back in the recording transaction (generated and cached). */
+  rowDigest: string | null;
+  /** True when an admitted request settled without measured usage: the attempt counter stays unresolved. */
+  unknownUsage: boolean;
 }
 export interface CalibrationOutcome extends PhaseHeader {
   disposition: 'generated' | 'cached' | 'insufficient_data' | 'backlog' | 'pack_unavailable' | 'provider_unavailable' | 'provider_unpriced';
@@ -101,10 +106,22 @@ const fn = (value: string) => () => value; // replacement without `$` pattern ex
 async function measureScorecard(db: BrainEngine, sourceId: string): Promise<ScorecardMeasurement> {
   const holderValue = (await db.getConfig(HOLDER_KEY)) ?? null;
   const holder = resolveOwnerHolder({ configValue: holderValue });
-  const scorecard = await db.getScorecard({ holder, sourceId, excludePrivate: true }, undefined);
+  // getScorecard's exact aggregate, scoped to the source, with the NORMALIZED private exclusion (its own excludePrivate
+  // compares the raw value, so ` Private ` would pass it).
+  const [raw] = await db.executeRaw<Parameters<typeof finalizeScorecard>[0]>(`SELECT
+      COUNT(*) FILTER (WHERE t.kind = 'bet')::int AS total_bets,
+      COUNT(*) FILTER (WHERE t.resolved_quality IN ('correct','incorrect','partial'))::int AS resolved,
+      COUNT(*) FILTER (WHERE t.resolved_quality = 'correct')::int AS correct,
+      COUNT(*) FILTER (WHERE t.resolved_quality = 'incorrect')::int AS incorrect,
+      COUNT(*) FILTER (WHERE t.resolved_quality = 'partial')::int AS partial,
+      COUNT(*) FILTER (WHERE t.resolved_quality = 'unresolvable')::int AS unresolvable_count,
+      AVG(CASE WHEN t.resolved_quality IN ('correct','incorrect')
+        THEN POWER(t.weight - (CASE t.resolved_quality WHEN 'correct' THEN 1 ELSE 0 END), 2) END)::float AS brier
+    FROM takes t JOIN pages p ON p.id=t.page_id WHERE t.holder=$1 AND p.source_id=$2 AND ${normalizedPrivateFilter('p')}`, [holder, sourceId]);
+  const scorecard = finalizeScorecard(raw);
   const rows = await db.executeRaw<{ id: number | string; kind: string; weight: number; quality: string }>(`SELECT t.id,t.kind,t.weight,t.resolved_quality AS quality
     FROM takes t JOIN pages p ON p.id=t.page_id
-    WHERE t.holder=$1 AND p.source_id=$2 AND COALESCE(p.frontmatter->>'visibility','world') <> 'private' AND t.resolved_quality IS NOT NULL
+    WHERE t.holder=$1 AND p.source_id=$2 AND ${normalizedPrivateFilter('p')} AND t.resolved_quality IS NOT NULL
     ORDER BY t.id`, [holder, sourceId]);
   return { holder, holderValue, scorecard, resolvedTakes: rows.map(r => ({ id: Number(r.id), kind: r.kind, weight: Number(r.weight), quality: r.quality })) };
 }
@@ -117,19 +134,25 @@ async function calibrationPack(owner: BrainEngine | undefined): Promise<Calibrat
   return { measurement, domains: [...(resolved.manifest.calibration_domains ?? [])] as CalibrationDomain[] };
 }
 class DomainRollback extends Error {}
-/** The legacy per-domain fail-soft aggregation, each domain in its own savepoint (an SQL error must not abort the fence). */
+/** Stable failure marker: an error message (backend-specific text) must never enter the digest. */
+export const DOMAIN_AGGREGATION_FAILED = 'domain_aggregation_failed';
+/**
+ * The legacy per-domain fail-soft aggregation, private pages excluded (normalized), each domain in its own
+ * savepoint (an SQL error must not abort the fence). A failed domain records a stable code, not its message.
+ */
 async function domainScorecardsOf(tx: BrainEngine, holder: string, domains: CalibrationDomain[], sourceId: string): Promise<DomainScorecards> {
   const out: DomainScorecards = {};
   for (const domain of domains) {
     let entry: DomainScorecard | undefined;
     try {
       await tx.transaction(async inner => {
-        entry = (await aggregateDomainScorecards(inner, holder, [domain], sourceId))[domain.name];
+        entry = (await aggregateDomainScorecards(inner, holder, [domain], sourceId, { pageFilterSql: normalizedPrivateFilter('p') }))[domain.name];
         if (entry?.extras && 'error' in entry.extras) throw new DomainRollback();
       });
     } catch (error) {
-      if (!(error instanceof DomainRollback) || !entry) entry = { n: 0, brier: null, accuracy: null, aggregator: domain.aggregator,
-        page_types: [...domain.page_types], extras: { error: error instanceof Error ? error.message : String(error) } };
+      void error;
+      entry = { n: 0, brier: null, accuracy: null, aggregator: domain.aggregator, page_types: [...domain.page_types],
+        extras: { error: DOMAIN_AGGREGATION_FAILED } };
     }
     out[domain.name] = entry!;
   }
@@ -185,14 +208,25 @@ async function generateProfile(holder: string, scorecard: TakesScorecard, slots:
   return { passed: gated.passed, attempts: gated.attempts, patternStatements, activeBiasTags, warnings };
 }
 
+/** The stored content of a profile row, normalized (REAL columns rounded to float4). */
+export function profileRowDigest(row: ProfileRow): string {
+  const real = (v: number | null) => v === null ? null : Math.fround(Number(v));
+  return digest({ id: Number(row.id), source: row.source_id, holder: row.holder, totalResolved: Number(row.total_resolved), brier: real(row.brier),
+    accuracy: real(row.accuracy), partialRate: real(row.partial_rate), gradeCompletion: real(row.grade_completion), domains: row.domain_scorecards,
+    patterns: row.pattern_statements, gatePassed: row.voice_gate_passed, gateAttempts: Number(row.voice_gate_attempts), tags: row.active_bias_tags,
+    model: row.model_id });
+}
+async function profileById(db: Pick<BrainEngine, 'executeRaw'>, id: number, sourceId: string, holder: string): Promise<ProfileRow | null> {
+  const [row] = await db.executeRaw<ProfileRow>(`SELECT id,source_id,holder,total_resolved,brier,accuracy,partial_rate,grade_completion,
+      domain_scorecards,pattern_statements,voice_gate_passed,voice_gate_attempts,active_bias_tags,model_id
+    FROM calibration_profiles WHERE id=$1 AND source_id=$2 AND holder=$3`, [id, sourceId, holder]);
+  return row ?? null;
+}
 async function indexedProfile(db: Pick<BrainEngine, 'executeRaw'>, sourceId: string, holder: string, d: string) {
   const [idx] = await db.executeRaw<{ fail_count: number | string }>(`SELECT fail_count FROM extract_atoms_transcript_state
     WHERE source_id=$1 AND file_path=$2 AND content_hash=$3`, [sourceId, profileIndexKey(holder), d]);
   if (!idx) return { indexed: null, row: null };
-  const [row] = await db.executeRaw<ProfileRow>(`SELECT id,source_id,holder,total_resolved,brier,accuracy,partial_rate,grade_completion,
-      domain_scorecards,pattern_statements,voice_gate_passed,voice_gate_attempts,active_bias_tags,model_id
-    FROM calibration_profiles WHERE id=$1 AND source_id=$2 AND holder=$3`, [Number(idx.fail_count), sourceId, holder]);
-  return { indexed: Number(idx.fail_count), row: row ?? null };
+  return { indexed: Number(idx.fail_count), row: await profileById(db, Number(idx.fail_count), sourceId, holder) };
 }
 interface ProfileRow { id: number | string; source_id: string; holder: string; total_resolved: number; brier: number | null; accuracy: number | null;
   partial_rate: number | null; grade_completion: number; domain_scorecards: unknown; pattern_statements: string[]; voice_gate_passed: boolean;
@@ -236,7 +270,8 @@ export async function runProtectedCalibrationProfile(raw: BrainEngine, permit: W
     assertHeader(marker, header);
     phase = await prepareWorkerExecutionPhase(raw, permit);
     const value: ProfileRecord = { ...header, digest: marker.digest, holder: marker.holder, state: 'ambiguous_attempt', profileId: null,
-      voiceGatePassed: null, voiceGateAttempts: null, patternStatements: [], activeBiasTags: [], modelId: null, spendUsd: marker.estimateUsd };
+      voiceGatePassed: null, voiceGateAttempts: null, patternStatements: [], activeBiasTags: [], modelId: null, spendUsd: marker.estimateUsd,
+      rowDigest: null, unknownUsage: true };
     await raw.transaction(async tx => {
       await guard.fence(tx, phase);
       await writePhaseArtifact(tx, b.jobId, artifactFile('calibration_profile', RECORD), value);
@@ -275,7 +310,7 @@ export async function runProtectedCalibrationProfile(raw: BrainEngine, permit: W
     if (row) {
       await writePhaseArtifact(tx, b.jobId, artifactFile('calibration_profile', RECORD), { ...header, digest: d, holder: m.holder, state: 'cached',
         profileId: Number(row.id), voiceGatePassed: null, voiceGateAttempts: null, patternStatements: [], activeBiasTags: [], modelId: null,
-        spendUsd: 0 } satisfies ProfileRecord);
+        spendUsd: 0, rowDigest: profileRowDigest(row), unknownUsage: false } satisfies ProfileRecord);
       await writeOutcome(tx, outcomeOf('cached', m, { digest: d, profileId: Number(row.id) }));
       return { kind: 'done' as const, m };
     }
@@ -315,7 +350,7 @@ export async function runProtectedCalibrationProfile(raw: BrainEngine, permit: W
   const result = await raw.transaction(async tx => {
     await guard.fence(tx, phase);
     const base: ProfileRecord = { ...header, digest: gate.d, holder: gate.m.holder, state: 'provider_failed', profileId: null, voiceGatePassed: null,
-      voiceGateAttempts: null, patternStatements: [], activeBiasTags: [], modelId: null, spendUsd: actual };
+      voiceGateAttempts: null, patternStatements: [], activeBiasTags: [], modelId: null, spendUsd: actual, rowDigest: null, unknownUsage: unknown };
     let value = base;
     if (generated) {
       const claimed = await tx.executeRaw(`INSERT INTO extract_atoms_transcript_state(source_id,file_path,content_hash,fail_count,tombstoned,updated_at)
@@ -324,7 +359,7 @@ export async function runProtectedCalibrationProfile(raw: BrainEngine, permit: W
       if (!claimed.length) {
         const { row } = await indexedProfile(tx, b.sourceId, gate.m.holder, gate.d);
         if (!row) throw new OperationError('conflict', 'A concurrent calibration profile index row has no profile.');
-        value = { ...base, state: 'cached', profileId: Number(row.id) };
+        value = { ...base, state: 'cached', profileId: Number(row.id), rowDigest: profileRowDigest(row) };
       } else {
         const sc = gate.m.scorecard;
         const [row] = await tx.executeRaw<{ id: number | string }>(`INSERT INTO calibration_profiles (source_id,holder,generated_at,published,
@@ -335,14 +370,19 @@ export async function runProtectedCalibrationProfile(raw: BrainEngine, permit: W
           generated.patternStatements, generated.passed, generated.attempts, generated.activeBiasTags, settings.model]);
         await tx.executeRaw('UPDATE extract_atoms_transcript_state SET fail_count=$4 WHERE source_id=$1 AND file_path=$2 AND content_hash=$3',
           [b.sourceId, profileIndexKey(gate.m.holder), gate.d, Number(row.id)]);
+        const stored = await profileById(tx, Number(row.id), b.sourceId, gate.m.holder);
+        if (!stored) throw new PhaseIntegrityError();
         value = { ...base, state: 'generated', profileId: Number(row.id), voiceGatePassed: generated.passed, voiceGateAttempts: generated.attempts,
-          patternStatements: generated.patternStatements, activeBiasTags: generated.activeBiasTags, modelId: settings.model };
+          patternStatements: generated.patternStatements, activeBiasTags: generated.activeBiasTags, modelId: settings.model,
+          rowDigest: profileRowDigest(stored) };
       }
     }
     await writePhaseArtifact(tx, b.jobId, artifactFile('calibration_profile', RECORD), value);
     await settleSpend(tx, b, actual - gate.estimateUsd, settings.model, 'calibration_profile');
-    // A written (or found) row caches the digest; otherwise only measured usage resolves the attempt.
-    if (value.profileId !== null || !unknown) await adjustAttempts(tx, b.sourceId, attemptKey(gate.m.holder), gate.d.slice(0, 16), -1);
+    // Only measured usage on EVERY admitted request resolves the attempt, independent of the profile cache: a row
+    // written under unknown billing (e.g. a bias-tags timeout) keeps the counter, so deleting that row (the
+    // documented recovery) cannot launder a repeat paid attempt on the same digest.
+    if (!unknown) await adjustAttempts(tx, b.sourceId, attemptKey(gate.m.holder), gate.d.slice(0, 16), -1);
     const disposition = value.state === 'generated' || value.state === 'cached' ? value.state : 'backlog';
     await writeOutcome(tx, outcomeOf(disposition, gate.m, { reason: disposition === 'backlog' ? value.state : null, digest: gate.d,
       profileId: value.profileId, spendUsd: actual }));
@@ -382,13 +422,19 @@ export async function verifyProtectedCalibrationProfile(tx: BrainEngine, b: Read
   if (scorecardDigest(b.sourceId, m, domainScorecards, CALIBRATION_PROFILE_PROMPT_VERSION) !== rec.digest) return false;
   const { indexed, row } = await indexedProfile(tx, b.sourceId, m.holder, rec.digest);
   if (indexed === null) return false;
-  if (indexed !== rec.profileId) throw new PhaseIntegrityError();
+  if (indexed !== rec.profileId) {
+    // A re-index after the documented delete is legitimate (not proven); an index pointing away from a LIVE recorded row is not.
+    if (await profileById(tx, rec.profileId, b.sourceId, m.holder)) throw new PhaseIntegrityError();
+    return false;
+  }
   if (!row) return false;
+  if (!rec.rowDigest || profileRowDigest(row) !== rec.rowDigest) throw new PhaseIntegrityError();
   const sc = m.scorecard;
   if (Number(row.total_resolved) !== sc.resolved || !sameReal(row.brier, sc.brier) || !sameReal(row.accuracy, sc.accuracy)
     || !sameReal(row.partial_rate, sc.partial_rate) || stableJson(row.domain_scorecards) !== stableJson(domainScorecards)) throw new PhaseIntegrityError();
   if (rec.state === 'generated' && (stableJson(row.pattern_statements) !== stableJson(rec.patternStatements)
     || stableJson(row.active_bias_tags) !== stableJson(rec.activeBiasTags) || row.voice_gate_passed !== rec.voiceGatePassed
     || Number(row.voice_gate_attempts) !== rec.voiceGateAttempts || row.model_id !== rec.modelId)) throw new PhaseIntegrityError();
+  // Recorded content digests exclude `published` (user action may change it).
   return true;
 }

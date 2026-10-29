@@ -601,7 +601,12 @@ guarded table) and judges takes of every holder, private pages and index-only
 rows; `listTakes(sortBy: 'since_date')` sorts DESCENDING, so the legacy
 "oldest first" window is really the 50 newest unresolved takes (the young ones
 are then skipped). Legacy evidence is a hybrid search, which embeds the claim
-(a paid embedding request).
+(a paid embedding request). Legacy getScorecard's `excludePrivate` (and the
+shared search fragment) compares `visibility` exactly, so ` Private ` passes.
+
+Private pages: both adapters use `normalizedPrivateFilter`, the SQL twin of
+`isPrivatePage` (trimmed as JavaScript trims, lower-cased), pinned by a parity
+test; the domain aggregators take it as an optional page filter.
 
 - `grade_takes` (OWNER POLICY: verdicts only). The adapter never resolves a
   take: every cache row is `applied=false`, the dead key
@@ -610,60 +615,76 @@ are then skipped). Legacy evidence is a hybrid search, which embeds the claim
   used. Scope: the bound source; only `holder='world'` takes (the take holder
   remote principals see by default) on live non-private pages whose index row
   is canonical (a row of the page's takes fence agrees on row_num, claim, kind,
-  holder). Eligibility is legacy `takeIsOldEnough` (6 months) at the
-  transaction clock. The window (insert-once plan, measured in a fenced
-  transaction) is the first 50 eligible takes ordered by "no verdict for this
-  prompt version and judge yet", then since_date oldest first, then id; at most
-  2,000 candidates are scanned (beyond: `backlog`, never verifies). Evidence is
-  REBUILT world text: candidate pages from the bound source's chunk full-text
-  index (no embedding call), each rebuilt by D1's `providerSafeText` (private
-  pages and unrebuildable pages dropped), re-scored on the rebuilt text (best
-  paragraph by distinct claim terms), top 8 rendered by the legacy
-  `formatEvidenceBlock`; the evidence signature is legacy. Per take, one
-  fenced transaction immediately before the call re-proves eligibility,
-  checks the cache at the current signature, the cross-job unresolved bound
-  (ONE, `gbrain-protected-grade-attempt:<take id>` keyed by the prompt digest),
-  writes the attempt marker and settles the estimate (prompt UTF-8 bytes +
-  the judge's 600-token cap). The call is `defaultJudge` with a chat function
-  that refuses any text but the settled prompt, under a one-slot guard
-  (`maxRetries: 0`). Malformed answers are not cached (legacy) and retry next
-  job. The verifier re-proves every planned take settled, every recorded cache
-  tuple present with its recorded verdict/confidence and `applied=false`
-  (anything else is `phase_integrity`), and re-measures the window: every take
-  in it must already have a verdict at its CURRENT evidence signature.
+  holder); eligible at 6 months (legacy `takeIsOldEnough`, transaction clock).
+  Window (insert-once plan, fenced): ONLY takes needing a call, at most 50:
+  first takes whose verdict is missing at their CURRENT evidence signature
+  (oldest first; every graded eligible take's evidence is measured until 50
+  misses are found), then never-graded takes (oldest first). Blocked takes are
+  excluded and counted (`blocked`), which keeps the phase in backlog: a take is
+  blocked by ONE unresolved attempt or by 2 malformed answers (strikes), both
+  keyed by the take's CONTENT (claim, kind, since, weight, row, prompt version,
+  judge), so a change to the take unblocks it. At most 2,000 candidates are
+  scanned; beyond, the phase never verifies and doctor `autopilot_pause` names
+  the source (`grade_takes_scan_exceeded`). Evidence is REBUILT world text:
+  candidate pages from the bound source's chunk full-text index (no embedding
+  call), each rebuilt by D1's `providerSafeText` (private and unrebuildable
+  pages dropped), re-scored on the rebuilt text (best paragraph by distinct
+  claim terms), top 8 rendered by the legacy `formatEvidenceBlock`; the
+  evidence signature is legacy. Per take, one fenced transaction immediately
+  before the call re-proves eligibility and the content bounds, checks the
+  cache at the current signature, writes the attempt marker and settles the
+  estimate (prompt UTF-8 bytes + 32 framing tokens + the judge's 600-token
+  cap). The call is `defaultJudge` with a chat function that refuses anything
+  but exactly one user message equal to the settled prompt (no system prompt,
+  no tools), under a one-slot guard (`maxRetries: 0`). Malformed answers are
+  not cached (legacy) and count a strike. The verifier re-proves every planned
+  take settled, every recorded cache tuple present with its recorded
+  verdict/confidence and `applied=false` (anything else is `phase_integrity`),
+  and re-measures: no truncation, nothing blocked, no take needing a call.
 - `calibration_profile` (OWNER POLICY: at most one row per scorecard digest).
   Holder is the legacy owner holder (`emotional_weight.user_holder`, else
-  `self`); the scorecard is legacy `getScorecard` scoped to the bound source
-  with private pages excluded. Under 5 resolved takes it is the legacy skip,
-  recorded with the measured holder and count (verifies while still true).
-  The pack is a strict read bound to the owner baseline (D2): changed parks
-  `calibration_profile_pack_changed_restart_required`, unreadable is
+  `self`); the scorecard is getScorecard's aggregate over the bound source with
+  private pages excluded (normalized). Under 5 resolved takes it is the legacy
+  skip, recorded with the measured holder and count (verifies while still
+  true). The pack is a strict read bound to the owner baseline (D2): changed
+  parks `calibration_profile_pack_changed_restart_required`, unreadable is
   `pack_unavailable` (legacy wrote `{}`), and the live manifest's
-  `calibration_domains` feed the legacy domain aggregators, each in its own
-  savepoint. The digest binds source, holder, prompt version, scorecard,
-  every contributing resolved take (id, kind, weight, quality) and the domain
-  scorecards. Its index is a reserved row in extract_atoms_transcript_state
+  `calibration_domains` feed the legacy domain aggregators (private pages
+  excluded), each in its own savepoint; a failed domain records the stable
+  code `domain_aggregation_failed`, never a backend error message. The digest
+  binds source, holder, prompt version, scorecard, every contributing resolved
+  take (id, kind, weight, quality) and the domain scorecards. Its index is a
+  reserved row in extract_atoms_transcript_state
   (`gbrain-protected-calibration-profile:<holder>`, content_hash = digest,
   fail_count = profile id, never tombstoned): while it points at a live row,
-  the phase records `cached` and makes NO call. Otherwise one fenced
-  transaction writes the marker, the cross-job bound (ONE per digest) and the
-  settled estimate over the five legacy request slots (two generations at the
-  chat model / 500 tokens, two voice-gate judgements at the utility model /
-  100, one bias-tags call / 200), each with a frozen byte bound; prompts are
-  rendered with function replacers so no `$` pattern can grow them. The
-  provider sees only the holder label and the numeric scorecard. The record
-  transaction claims the index row first (primary key), then inserts ONE
-  profile row with the legacy columns (published=false, cost_usd NULL). A
-  voice-judge failure writes no row (legacy aborts too). The verifier
-  re-measures the digest now and requires the index to map it to the recorded
-  row, whose scorecard, domain scorecards and (when generated here) generation
-  match; `published` may change (user action).
-- Settlement (both): an attempt resolves only with measured usage on every
-  request it made; otherwise the estimate stays charged and the counter
-  blocks identical content in every later job. A written calibration row
-  resolves its attempt regardless (the digest is cached). Operator clear after
-  checking provider billing: delete the `gbrain-protected-grade-attempt:<id>`
-  or `gbrain-protected-calibration-attempt:<holder>` row for the source.
+  the phase records `cached` (with the row's content digest) and makes NO
+  call. Otherwise one fenced transaction writes the marker, the cross-job
+  bound (ONE per digest) and the settled estimate over the five legacy request
+  slots (two generations at the chat model / 500 tokens, two voice-gate
+  judgements at the utility model / 100, one bias-tags call / 200), each with
+  a frozen byte bound plus 32 framing tokens; prompts are rendered with
+  function replacers so no `$` pattern can grow them. The record transaction
+  claims the index row first (primary key), then inserts ONE profile row with
+  the legacy columns (published=false, cost_usd NULL) and freezes its content
+  digest. A voice-judge failure writes no row (legacy aborts too). The
+  verifier re-measures the digest now and requires the index to map it to the
+  recorded row with the recorded content digest (`published` excluded: a user
+  action); an index pointing away from a LIVE recorded row is
+  `phase_integrity`, a re-index after the row was deleted is just not proven.
+- OWNER-APPROVED EXCEPTION to "the provider sees only world-visibility
+  content": calibration_profile sends the owner holder's label and numeric
+  aggregates (counts, Brier, accuracy, rates) of the owner holder's resolved
+  takes on non-private pages, a non-world holder. No take text, slug or claim
+  is sent.
+- Settlement (both): an attempt resolves only with measured usage on EVERY
+  request it made; otherwise the estimate stays charged and the counter blocks
+  the same content in every later job. A calibration row written while a
+  request had unknown billing (e.g. a bias-tags timeout the legacy flow
+  swallows) does NOT resolve its attempt (the record says `unknownUsage`), so
+  deleting that row cannot launder a repeat paid attempt. Operator clear after
+  checking provider billing: delete the `gbrain-protected-grade-attempt:<id>` /
+  `gbrain-protected-grade-malformed:<id>` or
+  `gbrain-protected-calibration-attempt:<holder>` row for the source.
 
 ### D4b follow-ups (known, not fixed)
 
@@ -673,13 +694,13 @@ are then skipped). Legacy evidence is a hybrid search, which embeds the claim
   candidate from the 40-page pool.
 - Only compiled_truth feeds evidence (no timeline); only ASCII claim terms
   query the index (other claims get the legacy no-evidence note).
-- Only the 50 window takes are re-graded when evidence changes; others keep
-  their last verdict until they re-enter the window.
-- Attempt counters and the profile index reuse extract_atoms_transcript_state
-  (no cleanup after an edit, as D1/D4). A deleted profile row is detected and
-  its stale index row removed at the next gate.
+- Measuring the window computes evidence for every graded eligible take (up
+  to the 2,000-candidate cap) in the plan and again in the completion
+  transaction.
+- Counter rows reuse extract_atoms_transcript_state (no cleanup after an
+  edit, as D1/D4). A deleted profile row is detected and its stale index row
+  removed at the next gate.
 - Calibration's domain aggregation is a filesystem pack read outside the
-  transaction plus SQL inside it (D2 follow-up applies).
-- OWNER DECISION (open): the provider sees aggregate statistics over the owner
-  holder's takes (a non-world holder); confirm, or calibration must be
-  template-only.
+  transaction plus SQL inside it (D2 follow-up applies). The pack-change
+  verifier path is not exercised by a test (the suite's owner pack source
+  reads the live pack).

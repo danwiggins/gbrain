@@ -40,6 +40,19 @@ export class SlotRefusedError extends OperationError {
   constructor() { super('budget_exhausted', 'This provider request exceeds the attempt budget settled before the call.'); }
 }
 
+/** Exactly what String.prototype.trim removes (ECMAScript WhiteSpace + LineTerminator). */
+const JS_TRIM_CHARS = '\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff';
+/**
+ * SQL twin of isPrivatePage (worker-phase-atoms.ts): a page is private when its
+ * frontmatter `visibility`, trimmed as JavaScript trims and lower-cased, is
+ * `private`. The shared search fragment compares the raw value exactly, so
+ * ` Private ` passes it; the protected takes adapters use this one.
+ * `pageAlias` is a code-provided literal.
+ */
+export function normalizedPrivateFilter(pageAlias: string): string {
+  return `lower(btrim(COALESCE(${pageAlias}.frontmatter->>'visibility','world'),'${JS_TRIM_CHARS}')) <> 'private'`;
+}
+
 export async function liveSource(db: Pick<BrainEngine, 'executeRaw'>, b: Readonly<WorkerExecutionBinding>): Promise<void> {
   const [source] = await db.executeRaw<{ incarnation: string; archived: boolean }>('SELECT incarnation,archived FROM sources WHERE id=$1', [b.sourceId]);
   if (!source || source.archived || source.incarnation !== b.sourceIncarnation) {
@@ -58,8 +71,10 @@ export function filePlaneBudget(config: unknown, key: string, fallback: number):
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
+/** Per-request framing (role markers, message envelope) on top of the prompt's own bytes, in tokens. */
+export const FRAMING_MARGIN_TOKENS = 32;
 export const slotCost = (slot: AttemptSlot, overrides: PricingOverrides) =>
-  costForUsage(slot.model, slot.maxInputBytes, slot.maxOutputTokens, 'chat', overrides);
+  costForUsage(slot.model, slot.maxInputBytes + FRAMING_MARGIN_TOKENS, slot.maxOutputTokens, 'chat', overrides);
 /** Sum of every slot's upper-bound cost, or null when any slot's model is unpriced. */
 export function settledEstimate(slots: readonly AttemptSlot[], overrides: PricingOverrides): number | null {
   let total = 0;
