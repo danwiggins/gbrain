@@ -229,8 +229,8 @@ async function publish(slug: string, body: string, frontmatter: Record<string, u
     await tx.upsertChunks(slug, [{ chunk_index: 0, chunk_text: body, chunk_source: 'compiled_truth' }], { sourceId: 'default' });
   });
 }
-const takesOn = (slug: string) => engine.executeRaw<{ id: number; row_num: number; claim: string; holder: string; resolved_at: unknown }>(
-  `SELECT t.id,t.row_num,t.claim,t.holder,t.resolved_at FROM takes t JOIN pages p ON p.id=t.page_id
+const takesOn = (slug: string) => engine.executeRaw<{ id: number; page_id: number; row_num: number; claim: string; holder: string; resolved_at: unknown }>(
+  `SELECT t.id,t.page_id,t.row_num,t.claim,t.holder,t.resolved_at FROM takes t JOIN pages p ON p.id=t.page_id
     WHERE p.source_id='default' AND p.slug=$1 ORDER BY t.row_num`, [slug]);
 const verdicts = () => engine.executeRaw<{ take_id: number; verdict: string; confidence: number; applied: boolean; evidence_signature: string }>(
   "SELECT take_id,verdict,confidence,applied,evidence_signature FROM take_grade_cache WHERE take_id IN (SELECT t.id FROM takes t JOIN pages p ON p.id=t.page_id WHERE p.source_id='default') ORDER BY take_id");
@@ -280,8 +280,11 @@ test('native grade_takes: brain-wide over every holder and visibility, newest-fi
   expect(await engine.executeRaw('SELECT id FROM takes WHERE resolved_at IS NOT NULL')).toEqual(resolvedBefore);
   console.error(`[d4b] native grade_takes under the writer guard: status=${result.status} summary=${result.summary}`);
   // listTakes sortBy since_date is DESC (newest first): the young take is scanned first, the comment says oldest-first.
-  const listed = await engine.listTakes({ resolved: false, active: true, sortBy: 'since_date', limit: 50 });
-  expect(listed[0].since_date! >= listed[listed.length - 1].since_date!).toBe(true);
+  // (Scoped to this suite's source: a shared database holds other suites' takes.)
+  const listed = (await engine.listTakes({ resolved: false, active: true, sortBy: 'since_date', limit: 50, sourceId: 'default' }))
+    .map(t => t.since_date).filter((d): d is string => d !== null);
+  expect(listed).toEqual([...listed].sort().reverse());
+  expect(listed[0]).toBe(YOUNG);
 }, 120_000);
 
 test('grade_takes: only canonical world takes of the bound source; provider sees rebuilt world text; verdict cache only, never resolved', async () => {
@@ -322,6 +325,12 @@ test('grade_takes: only canonical world takes of the bound source; provider sees
     .rejects.toMatchObject({ code: 'phase_integrity' });
   await expect(inRollback(async tx => { await tx.executeRaw("UPDATE take_grade_cache SET verdict='incorrect' WHERE take_id=$1", [graded.id]); return verifyProtectedPhase('grade_takes', tx, b); }))
     .rejects.toMatchObject({ code: 'phase_integrity' });
+  // A recorded verdict that vanished is not proven even when its take has left the window (resolved by the user).
+  expect(await inRollback(async tx => withCoordinatedWrite(tx, ['default'], async () => {
+    await tx.resolveTake(Number(graded.page_id), Number(graded.row_num), { quality: 'correct', resolvedBy: 'synthetic-user', source: 'synthetic' } as never);
+    await tx.executeRaw('DELETE FROM take_grade_cache WHERE take_id=$1', [graded.id]);
+    return verifyProtectedPhase('grade_takes', tx, b);
+  }))).toBe(false);
   // Second cycle: the window is a cache hit at the same evidence signature: no call, still proven.
   const second = await f.schedule();
   const again = await runWorker(f.control, second.id);
