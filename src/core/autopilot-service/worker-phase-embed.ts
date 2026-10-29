@@ -60,7 +60,10 @@ export interface EmbedMeasurement {
   profile: { signature: string; column: string; dimensions: number } | null;
   openEffects: number; pendingProjections: number;
   sealedChunks: number | null; verifiedChunks: number | null; unsealedPages: number; signatureMismatch: number | null;
-  /** Unverified chunks of live NON-markdown pages (readReadiness covers markdown pages only); null without a profile. */
+  /**
+   * Unproven live NON-markdown pages' evidence (readReadiness covers markdown pages only): unverified chunks plus
+   * chunk-bearing pages that are unsealed or whose signature is not the profile's; null without a profile.
+   */
   otherKindUnverified: number | null;
   /** Page ids whose embedding effect the native pump committed since this job started (sorted, bounded). */
   committedPages: number[]; committedTruncated: boolean;
@@ -96,10 +99,19 @@ async function measureEmbed(db: BrainEngine, b: Readonly<WorkerExecutionBinding>
   const pages = committed.map(r => Number(r.page_id)).filter(Number.isSafeInteger);
   let otherKindUnverified: number | null = null;
   if (profile) {
+    // page_kind is NOT NULL (CHECK markdown|code|image); IS DISTINCT FROM still counts a NULL as non-markdown (fail-closed).
     const [other] = await db.executeRaw<{ n: number }>(`SELECT count(*)::int AS n FROM content_chunks c JOIN pages p ON p.id=c.page_id
-      JOIN sources s ON s.id=p.source_id WHERE p.source_id=$1 AND p.deleted_at IS NULL AND NOT s.archived AND p.page_kind<>'markdown'
-        AND NOT ${verifiedSql(quoteIdentifier(profile.column.name))}`, [b.sourceId, profile.dimensions, profile.model]);
-    otherKindUnverified = Number(other?.n ?? 0);
+      JOIN sources s ON s.id=p.source_id WHERE p.source_id=$1 AND p.deleted_at IS NULL AND NOT s.archived
+        AND p.page_kind IS DISTINCT FROM 'markdown' AND NOT ${verifiedSql(quoteIdentifier(profile.column.name))}`,
+    [b.sourceId, profile.dimensions, profile.model]);
+    // Not covered by pending_jobs_by_reason: an unsealed page need not hold a projection job, and a stale
+    // signature with hash-matching chunks holds none.
+    const [stale] = await db.executeRaw<{ n: number }>(`SELECT count(*)::int AS n FROM pages p JOIN sources s ON s.id=p.source_id
+      WHERE p.source_id=$1 AND p.deleted_at IS NULL AND NOT s.archived AND p.page_kind IS DISTINCT FROM 'markdown'
+        AND EXISTS (SELECT 1 FROM content_chunks c WHERE c.page_id=p.id)
+        AND (p.text_projection_revision IS DISTINCT FROM p.knowledge_revision OR p.embedding_signature IS DISTINCT FROM $2)`,
+    [b.sourceId, profile.signature]);
+    otherKindUnverified = Number(other?.n ?? 0) + Number(stale?.n ?? 0);
   }
   return { profile, m: {
     sourceId: b.sourceId,

@@ -795,15 +795,23 @@ prefix. None makes a provider call.
   size, sha256, taken before and after the validating read) and the owner
   source, reads the database-clock cutoff, then re-reads both immediately
   before the DELETE and requires the same fingerprint and the same window, then
-  re-asserts the delete site. Any difference rolls the transaction back and
-  parks (`purge_policy_changed`); nothing is deleted. The statement is the
+  re-asserts the delete site. The decision comes from the policy parsed on the
+  same fd as the fingerprint, and the trusted loader's ownership checks must
+  yield the same policy. After every DELETE and the record, as the last
+  statement before commit, every window used is re-proven the same way (a
+  DELETE that waited on another transaction's row lock can outlive a HOLD
+  install). Any difference rolls the transaction back and parks
+  (`purge_policy_changed`); nothing is deleted. The statement is the
   engine's own purge statement (`engine.purgeDeletedPages` is a single
   `DELETE FROM pages WHERE deleted_at IS NOT NULL AND deleted_at < cutoff`; FK
   cascades remove the dependents, nothing else is cleaned) narrowed to the
   bound source and a bounded batch (500 pages / 5,000 volunteer rows per claim,
   `backlog` otherwise). The suite pins equivalence: a twin tombstone with a
   version, tag, chunk and inbound cross-source link leaves the same residue
-  under both paths. Victims are locked `FOR UPDATE` and the full predicate is
+  under both paths. Like the legacy path, the cascade also removes OTHER
+  sources' rows that reference a purged page (inbound link rows); neither
+  `runRetentionPurge` nor `runPhasePurge` does post-delete work with the
+  returned slugs (they read counts only). Victims are locked `FOR UPDATE` and the full predicate is
   repeated on the outer DELETE, so a restore that commits while the batch waits
   on its row lock is not deleted (PostgreSQL race test). The deletes and the
   record commit together. The
@@ -821,9 +829,14 @@ phases are genuine exclusions) stamps `last_source_cycle_at` /
 `last_full_cycle_at` for its source. This is the design (owner approved; the
 autopilot is paused, all phases disallowed, at cutover). A non-default
 source's plan is the freshness set, so its fully verified cycles stamp first.
-`test/autopilot-worker-phase-maintenance.serial.test.ts` pins the result to the
-verifier coverage: until D5 lands nothing is stamped; on the composed head
-(empty `unverified`) a new stamp is asserted.
+On this head (D4b and D6 composed) only `conversation_facts_backfill` is
+unverified, so with the production verifiers nothing is stamped until D5
+composes. `test/autopilot-worker-phase-maintenance.serial.test.ts` pins that,
+and exercises both branches now through a test seam
+(`createWorkerCompletionVerifier(..., missingPhaseVerifiers)`, which supplies a
+verifier only for a phase with no production verifier and is never passed by
+`installProtectedWorkerRuntime`): a fully verified non-default source stamps a
+NEW `last_source_cycle_at`, and one corrupted outcome means no stamp.
 
 ### D6 follow-ups (known, not fixed)
 

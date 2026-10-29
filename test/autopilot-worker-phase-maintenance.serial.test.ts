@@ -17,9 +17,9 @@
  * Backend: PGLite by default; GBRAIN_TEST_PHASE_BACKEND=postgres with
  * DATABASE_URL runs the same file against PostgreSQL (harness only).
  */
-import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createOperatorEngine } from '../src/core/engine-factory.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
@@ -38,7 +38,7 @@ import { createWorkerCompletionVerifier, createWorkerEmbeddingPump, createWorker
 import { createWorkerPhasePump, verifyProtectedPhase } from '../src/core/autopilot-service/worker-phase-pump.ts';
 import { outcomeFile, PHASE_ARTIFACT_PREFIX, phaseHeader, PROTECTED_PHASES, readPhaseArtifact, type ProtectedPhase } from '../src/core/autopilot-service/worker-phase-contract.ts';
 import { embedDisposition, type EmbedMeasurement } from '../src/core/autopilot-service/worker-phase-embed.ts';
-import { bindProtectedRetentionPolicySource, fitPurgeOutcome, plannedPurgeRefusal, policyFileFingerprint, PURGE_PROOF_LIMIT,
+import { __setD6PolicyFileForTests, bindProtectedRetentionPolicySource, fitPurgeOutcome, plannedPurgeRefusal, policyFileFingerprint, PURGE_PROOF_LIMIT,
   PURGE_SCOPED_CLASSES, purgeDecisions, readProtectedRetentionPolicy, type PurgeOutcome,
   type RetentionPolicySource } from '../src/core/autopilot-service/worker-phase-purge.ts';
 import { SCHEMA_SUGGEST_ARTIFACT_BYTES, schemaSuggestOutcome, type SchemaSuggestCandidates } from '../src/core/autopilot-service/worker-phase-schema-suggest.ts';
@@ -88,6 +88,11 @@ let chatCalls = 0; let embedCalls = 0; let embedOutsideTracker = 0;
 let model: string; let dimensions: number;
 /** Test seam over the owner policy source; null = the real root-owned loader. */
 let policyHook: RetentionPolicySource | null = null;
+/** Test seam (createWorkerCompletionVerifier's missingPhaseVerifiers): proves the phases no lane has built yet. */
+let fillMissing = false;
+/** Hang triage: the last top-level SQL and the running test ordinal, dumped to stderr by a per-test watchdog. */
+let lastSql = ''; let testOrdinal = 0; let watchdog: ReturnType<typeof setTimeout> | undefined;
+const WATCHDOG_MS = 90_000;
 const priorEnv = { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY, OPENAI_API_KEY: process.env.OPENAI_API_KEY,
   GBRAIN_SCHEMA_PACK: process.env.GBRAIN_SCHEMA_PACK };
 const pool = Array.from({ length: 4 }, () => `maint-${randomUUID().replaceAll('-', '').slice(0, 16)}`);
@@ -134,7 +139,14 @@ beforeAll(async () => {
   bindWorkerPhasePump(engine, createWorkerPhasePump(engine, { config, credential: {
     async prepare() {}, current: clientId => { const b = bearers.get(clientId); if (!b) throw new Error('unknown client'); return b; } } }));
   bindWorkerEmbeddingMaintenancePump(engine, createWorkerEmbeddingPump(engine, config));
-  bindWorkerTaskCompletion(engine, createWorkerCompletionVerifier(engine, brainId));
+  const [coverage] = await protectedPhaseVerifierCoverage();
+  bindWorkerTaskCompletion(engine, createWorkerCompletionVerifier(engine, brainId,
+    new Map(coverage.unverified.map(phase => [phase, async () => fillMissing] as const))));
+  // Unbound wrapper: a transaction engine derived from this instance must keep its OWN receiver (this).
+  const executeRaw = engine.executeRaw;
+  engine.executeRaw = (function (this: BrainEngine, sql: string, params?: unknown[]) {
+    lastSql = sql.replace(/\s+/g, ' ').slice(0, 200); return executeRaw.call(this, sql, params as never);
+  }) as never;
   bindProtectedPackSource(engine, measureCyclePack);
   bindProtectedRetentionPolicySource(engine, () => policyHook ? policyHook() : inspectRetentionPolicy());
 }, 120_000);
@@ -154,11 +166,19 @@ afterAll(async () => {
   await engine.executeRaw('DELETE FROM oauth_clients WHERE client_id=ANY($1::text[])', [clients]);
   await engine.disconnect();
 }, 60_000);
+beforeEach(() => {
+  testOrdinal++;
+  const ordinal = testOrdinal; const started = Date.now();
+  process.stderr.write(`D6_TEST_START #${ordinal} ${new Date(started).toISOString()}\n`);
+  watchdog = setTimeout(() => process.stderr.write(`D6_HANG #${ordinal} after ${Date.now() - started} ms; last top-level SQL: ${lastSql}; `
+    + `rss=${process.memoryUsage().rss}\n${new Error('D6 watchdog stack (test runner side)').stack}\n`), WATCHDOG_MS);
+});
+afterEach(() => { if (watchdog) clearTimeout(watchdog); process.stderr.write(`D6_TEST_END #${testOrdinal} ${new Date().toISOString()}\n`); });
 beforeEach(async () => {
   await engine.executeRaw('DELETE FROM minion_jobs');
   await engine.setConfig('cycle.propose_takes.enabled', 'false'); // D4 provider phase on the default plan: off here
   await engine.setConfig('pricing.overrides', JSON.stringify({ [model]: 1 }));
-  chatCalls = 0; embedCalls = 0; embedOutsideTracker = 0; policyHook = () => ({ policy: HOLD });
+  chatCalls = 0; embedCalls = 0; embedOutsideTracker = 0; policyHook = () => ({ policy: HOLD }); fillMissing = false; __setD6PolicyFileForTests(null);
   await guardOff(async () => {
     await engine.executeRaw("DELETE FROM pages WHERE source_id='default' AND slug LIKE 'd6-%'");
     await engine.executeRaw("DELETE FROM persistence_effects WHERE source_id='default'");
@@ -431,6 +451,32 @@ test('embed: pages the pump commits AFTER the record are re-proven too (a fresh 
   await guardOff(() => engine.executeRaw('UPDATE pages SET embedding_signature=$2 WHERE id=$1', [pageId, `${model}:${dimensions}`]));
   expect(await verifyPhase('embed', b)).toBe(true);
 }, 180_000);
+
+test('embed: a live non-markdown page that is unsealed or carries a stale signature refuses the proof (not covered by projection jobs)', async () => {
+  const id = await seedPage('default', 'd6-code-page', {}, 'code');
+  await guardOff(() => engine.executeRaw("UPDATE pages SET page_kind='code' WHERE id=$1", [id]));
+  await settleDefaultProjections();
+  await guardOff(() => engine.executeRaw("INSERT INTO content_chunks(page_id,chunk_index,chunk_text,chunk_source) VALUES($1,0,'d6 code chunk','compiled_truth') ON CONFLICT DO NOTHING", [id]));
+  await settleDefaultProjections();
+  await guardOff(() => engine.executeRaw('UPDATE pages SET text_projection_revision=knowledge_revision WHERE id=$1', [id]));
+  const f = await fixture('default');
+  const job = await f.claim('embed-kind');
+  expect(d6(await f.control.runPhases(job.id, 'embed-kind'))[0]).toEqual({ phase: 'embed', state: 'ran', disposition: 'no_stale_work' });
+  const b = await bindingOf(job.id);
+  expect(await verifyPhase('embed', b)).toBe(true);
+  // Stale signature, chunks still verify, no projection job: refused.
+  await guardOff(() => engine.executeRaw('UPDATE pages SET embedding_signature=NULL WHERE id=$1', [id]));
+  expect(await verifyPhase('embed', b)).toBe(false);
+  await guardOff(() => engine.executeRaw('UPDATE pages SET embedding_signature=$2 WHERE id=$1', [id, `${model}:${dimensions}`]));
+  expect(await verifyPhase('embed', b)).toBe(true);
+  // Unsealed (projection revision behind) with hash-matching chunks and NO pending projection job: refused.
+  await guardOff(async () => {
+    await engine.executeRaw('UPDATE pages SET text_projection_revision=NULL WHERE id=$1', [id]);
+    await engine.executeRaw("DELETE FROM page_projection_jobs WHERE slug='d6-code-page'");
+  });
+  expect((await engine.executeRaw("SELECT 1 FROM page_projection_jobs WHERE slug='d6-code-page'")).length).toBe(0);
+  expect(await verifyPhase('embed', b)).toBe(false);
+}, 120_000);
 
 test('embed: the pure disposition rule (unconfigured, pending, unenrolled, truncated)', () => {
   const base: EmbedMeasurement = { sourceId: 'default', profile: { signature: 'm:3', column: 'embedding', dimensions: 3 }, openEffects: 0,
@@ -748,6 +794,74 @@ test.skipIf(!realWindow)('purge: HOLD taking effect between authorization and th
   expect(await artifacts(job.id)).not.toContain(outcomeFile('purge', (await bindingOf(job.id)).generation));
 }, 120_000);
 
+/** The real fixture with ONLY its pages window, so the pages checks are the only places a later change is seen. */
+const pagesOnly = (): RetentionPolicy => ({ ...(realPolicy.policy as any), classes: { pages: (realPolicy.policy as any).classes.pages } });
+
+test.skipIf(BACKEND !== 'postgres' || !realWindow)('purge: a DELETE blocked on another transaction\'s row lock that outlives a HOLD install commits nothing (PostgreSQL)', async () => {
+  const f = await fixture('default');
+  let hold = false;
+  policyHook = () => ({ policy: hold ? HOLD : pagesOnly() });
+  const job = await f.claim('blocked');
+  expect((await f.control.runPhases(job.id, 'blocked')).state).toBe('completed'); // every other phase recorded; nothing to purge yet
+  const id = await tombstone('default', 'd6-blocked', (realPolicy.policy as any).classes.pages.hours + 1);
+  await engine.executeRaw('DELETE FROM minion_attachments WHERE job_id=$1 AND filename=$2', [job.id, outcomeFile('purge', (await bindingOf(job.id)).generation)]);
+  let release!: () => void; const gate = new Promise<void>(r => { release = r; });
+  let holding!: () => void; const held = new Promise<void>(r => { holding = r; });
+  // Another transaction locks the (still eligible) tombstone and does NOT change it.
+  const locker = engine.transaction(async tx => { await tx.executeRaw('SELECT id FROM pages WHERE id=$1 FOR UPDATE', [id]); holding(); await gate; });
+  await held;
+  const run = f.control.runPhases(job.id, 'blocked');
+  let waited = false;
+  for (let i = 0; i < 400 && !waited; i++) {
+    const [w] = await engine.executeRaw<{ n: number }>(`SELECT count(*)::int AS n FROM pg_stat_activity
+      WHERE datname=current_database() AND wait_event_type='Lock' AND query ILIKE 'DELETE FROM pages%'`);
+    waited = Number(w.n) > 0; if (!waited) await Bun.sleep(25);
+  }
+  hold = true; // the operator installs HOLD while the DELETE waits
+  release(); await locker;
+  expect(waited).toBe(true);
+  expect(await run).toMatchObject({ state: 'parked', reason: 'purge_policy_changed' });
+  expect(await pageExists(id)).toBe(true);
+  expect(await artifacts(job.id)).not.toContain(outcomeFile('purge', (await bindingOf(job.id)).generation));
+}, 120_000);
+
+test.skipIf(!realWindow)('purge: the root policy file replaced mid-transaction (same policy, new identity) refuses the DELETE (fingerprint)', async () => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? '/tmp', 'd6-root-'));
+  try {
+    const file = join(dir, 'policy.json');
+    writeFileSync(file, readFileSync('/etc/gbrain/retention-policy.json')); // same bytes as the trusted root file
+    __setD6PolicyFileForTests(file);
+    const old = await tombstone('default', 'd6-replaced', (realPolicy.policy as any).classes.pages.hours + 1);
+    const f = await fixture('default');
+    let reads = 0; // preflight, adapter decision, then the pages authorization: the file is replaced right after it
+    policyHook = () => {
+      if (++reads === 3) { const next = join(dir, 'next.json'); writeFileSync(next, readFileSync(file)); renameSync(next, file); }
+      return { policy: pagesOnly() };
+    };
+    const job = await f.claim('replaced');
+    expect(await f.control.runPhases(job.id, 'replaced')).toMatchObject({ state: 'parked', reason: 'purge_policy_changed' });
+    expect(reads).toBeGreaterThanOrEqual(4);
+    expect(await pageExists(old)).toBe(true);
+  } finally { __setD6PolicyFileForTests(null); rmSync(dir, { recursive: true, force: true }); }
+}, 120_000);
+
+test.skipIf(!realWindow)('purge: the decision is the policy parsed on the fingerprinted fd; bytes that differ from the trusted loader\'s policy refuse', async () => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? '/tmp', 'd6-root-'));
+  try {
+    const file = join(dir, 'policy.json');
+    const diverged = structuredClone(realPolicy.policy) as any; // same pages window, a different OTHER class
+    diverged.classes.checkpoints = { hours: 999, backupRecoveryDependency: 'diverged copy' };
+    writeFileSync(file, JSON.stringify(diverged));
+    __setD6PolicyFileForTests(file);
+    const old = await tombstone('default', 'd6-diverged', (realPolicy.policy as any).classes.pages.hours + 1);
+    const f = await fixture('default');
+    policyHook = () => ({ policy: pagesOnly() });
+    const job = await f.claim('diverged');
+    expect(await f.control.runPhases(job.id, 'diverged')).toMatchObject({ state: 'parked', reason: 'purge_policy_changed' });
+    expect(await pageExists(old)).toBe(true);
+  } finally { __setD6PolicyFileForTests(null); rmSync(dir, { recursive: true, force: true }); }
+}, 120_000);
+
 test.skipIf(BACKEND !== 'postgres' || !realWindow)('purge: a restore that commits while the batch waits on its row lock is not deleted (PostgreSQL)', async () => {
   policyHook = null;
   const f = await fixture('default');
@@ -812,33 +926,39 @@ test('fencing: a cycle-lock takeover before each D6 phase refuses its transactio
 
 // ── freshness ───────────────────────────────────────────────────────────────
 
-test('freshness: whether a fully-verified non-default source stamps is pinned to verifier coverage (deliberate change once every phase verifies)', async () => {
+test('freshness: with the production verifiers a non-default source stamps only once no phase is unverified (until D5 lands: none)', async () => {
   const [cycle] = await protectedPhaseVerifierCoverage();
+  expect(cycle.unverified.every(p => OTHER_LANES.includes(p))).toBe(true);
   const f = await fixture(pool[2]);
   const before = await sourceConfig(f.sourceId); // captured BEFORE any phase runs
   const job = await f.claim('fresh');
-  const run = await f.control.runPhases(job.id, 'fresh');
-  expect(run.state).toBe('completed');
+  expect((await f.control.runPhases(job.id, 'fresh')).state).toBe('completed');
+  expect(await f.control.completeJob(job.id, 'fresh', { status: 'native_phase_completed' })).toMatchObject({ status: 'completed' });
+  const after = await sourceConfig(f.sourceId);
+  if (cycle.unverified.length) expect(after).toEqual(before);
+  else expect(after.last_source_cycle_at).not.toBe(before.last_source_cycle_at);
+  console.log('D6_FRESHNESS_STAMP', JSON.stringify({ unverified: cycle.unverified, stamped: after.last_source_cycle_at !== before.last_source_cycle_at }));
+}, 120_000);
+
+test('freshness positive (seam fills the unbuilt lanes): a fully verified non-default source stamps a NEW source-cycle freshness', async () => {
+  fillMissing = true;
+  const f = await fixture(pool[2]);
+  const before = await sourceConfig(f.sourceId); // captured BEFORE any phase runs
+  const job = await f.claim('fresh-pos');
+  expect((await f.control.runPhases(job.id, 'fresh-pos')).state).toBe('completed');
   const b = await bindingOf(job.id);
   for (const phase of SOURCE_FRESHNESS_PHASES) expect(await verifyPhase(phase as ProtectedPhase, b)).toBe(true);
   for (const phase of D6) expect(await verifyPhase(phase, b)).toBe(true); // excluded by the source plan: genuine exclusion
-  expect(await f.control.completeJob(job.id, 'fresh', { status: 'native_phase_completed' })).toMatchObject({ status: 'completed' });
+  expect(await f.control.completeJob(job.id, 'fresh-pos', { status: 'native_phase_completed' })).toMatchObject({ status: 'completed' });
   const after = await sourceConfig(f.sourceId);
-  if (cycle.unverified.length === 0) {
-    // Composed Track D head (D4b + D5 + D6): every phase verifies, so completion stamps a NEW source-cycle freshness.
-    expect(typeof after.last_source_cycle_at).toBe('string');
-    expect(after.last_source_cycle_at).not.toBe(before.last_source_cycle_at);
-    expect(after.last_full_cycle_at).toBe(after.last_source_cycle_at);
-  } else {
-    // This branch alone: the other lanes' phases are still unverified, so nothing is stamped.
-    expect(cycle.unverified.every(p => OTHER_LANES.includes(p))).toBe(true);
-    expect(after).toEqual(before);
-  }
-  console.log('D6_FRESHNESS_STAMP', JSON.stringify({ unverified: cycle.unverified, stamped: after.last_source_cycle_at !== before.last_source_cycle_at }));
+  expect(typeof after.last_source_cycle_at).toBe('string');
+  expect(after.last_source_cycle_at).not.toBe(before.last_source_cycle_at);
+  expect(after.last_full_cycle_at).toBe(after.last_source_cycle_at);
   expect(chatCalls).toBe(0); expect(embedCalls).toBe(0);
 }, 120_000);
 
-test('freshness negative: one corrupted outcome of a fully planned non-default source means no stamp, whatever the coverage', async () => {
+test('freshness negative (same seam): one corrupted outcome of a fully planned non-default source means no stamp', async () => {
+  fillMissing = true;
   const f = await fixture(pool[2]);
   const before = await sourceConfig(f.sourceId);
   const job = await f.claim('fresh-neg');

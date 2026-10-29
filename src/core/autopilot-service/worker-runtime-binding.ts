@@ -217,7 +217,14 @@ export async function protectedPhaseVerifierCoverage(): Promise<PhaseVerifierCov
 }
 
 /** Native completion proof. Runs inside the completion TX under a READ ONLY savepoint. */
-export function createWorkerCompletionVerifier(raw: BrainEngine, brainId: string): WorkerTaskCompletionVerifier {
+/**
+ * `missingPhaseVerifiers` is a TEST SEAM for suites that construct their own verifier (production's
+ * installProtectedWorkerRuntime never passes it): it supplies a verifier ONLY for a required phase that has no
+ * production verifier yet, so a suite can exercise the freshness stamp before the last lane lands. It can never
+ * replace an installed verifier.
+ */
+export function createWorkerCompletionVerifier(raw: BrainEngine, brainId: string,
+  missingPhaseVerifiers?: ReadonlyMap<string, WorkerPhaseOutcomeVerifier>): WorkerTaskCompletionVerifier {
   if (isDeploymentRuntime(raw)) return denied();
   return async (tx, permit): Promise<WorkerCompletionDecision> => {
     const b = readWorkerExecutionBinding(raw, permit);
@@ -252,7 +259,7 @@ export function createWorkerCompletionVerifier(raw: BrainEngine, brainId: string
     const phases = await requiredPhases(b.task);
     let complete = phases.length > 0;
     for (const phase of phases) {
-      const verify = PHASE_OUTCOME_VERIFIERS.get(phase);
+      const verify = PHASE_OUTCOME_VERIFIERS.get(phase) ?? missingPhaseVerifiers?.get(phase);
       if (!verify) { complete = false; continue; }
       if (!await verify(tx, b, raw)) complete = false;
     }
