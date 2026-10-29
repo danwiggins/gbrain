@@ -621,9 +621,13 @@ test; the domain aggregators take it as an optional page filter.
   (oldest first; every graded eligible take's evidence is measured until 50
   misses are found), then never-graded takes (oldest first). Blocked takes are
   excluded and counted (`blocked`), which keeps the phase in backlog: a take is
-  blocked by ONE unresolved attempt or by 2 malformed answers (strikes), both
-  keyed by the take's CONTENT (claim, kind, since, weight, row, prompt version,
-  judge), so a change to the take unblocks it. At most 2,000 candidates are
+  blocked only when it needs a call (no verdict at its current signature) and
+  has ONE unresolved attempt or 2 malformed answers (strikes), both keyed by the
+  take's CONTENT (claim, kind, since, weight, row, prompt version, judge;
+  whitespace runs collapsed and trimmed), so a real edit unblocks it and a
+  cosmetic one does not. The verdict signature also binds that content key, so
+  an edited claim never inherits an old verdict. Doctor `autopilot_pause` lists
+  blocked takes per source (`grade_takes_blocked`). At most 2,000 candidates are
   scanned; beyond, the phase never verifies and doctor `autopilot_pause` names
   the source (`grade_takes_scan_exceeded`). Evidence is REBUILT world text:
   candidate pages from the bound source's chunk full-text index (no embedding
@@ -653,12 +657,19 @@ test; the domain aggregators take it as an optional page filter.
   excluded), each in its own savepoint; a failed domain records the stable
   code `domain_aggregation_failed`, never a backend error message. The digest
   binds source, holder, prompt version, scorecard, every contributing resolved
-  take (id, kind, weight, quality) and the domain scorecards. Its index is a
+  take (id, kind, weight, quality) and the domain scorecards. Intentionally NOT
+  bound: generated_at, wave_version, cost_usd, judge_model_agreement, published
+  and the model ids (a model change alone does not regenerate). The scorecard
+  matches legacy getScorecard (no active or deleted-page filter; pinned by a
+  parity test) except the normalized private exclusion. Its index is a
   reserved row in extract_atoms_transcript_state
   (`gbrain-protected-calibration-profile:<holder>`, content_hash = digest,
   fail_count = profile id, never tombstoned): while it points at a live row,
-  the phase records `cached` (with the row's content digest) and makes NO
-  call. Otherwise one fenced transaction writes the marker, the cross-job
+  the phase records `cached` (with the row's content digest), refreshes the
+  index row so the reused row is the CURRENT profile (one shared selection in
+  `calibration/current-profile.ts`, also used by getLatestProfile), and makes
+  NO call. Two measured failures that wrote no row on the same digest
+  (`gbrain-protected-calibration-strike:<holder>`) bound it (`strike_bound`). Otherwise one fenced transaction writes the marker, the cross-job
   bound (ONE per digest) and the settled estimate over the five legacy request
   slots (two generations at the chat model / 500 tokens, two voice-gate
   judgements at the utility model / 100, one bias-tags call / 200), each with

@@ -59,8 +59,11 @@ to the verdict cache only and never resolves a take; it grades world-held takes
 of the job's own source and sends the judge only world-visible page text.
 calibration_profile keeps at most one profile per unchanged scorecard and makes
 no provider call while that profile exists (it previously wrote a new profile on
-every run). Upgrade note for a paused brain: allow_phases must now also include
-grade_takes and calibration_profile before a default-source cycle job is claimed.
+every run). By owner approval, calibration_profile is the one exception to the
+world-only rule: its provider sees the owner's holder label and numeric record
+aggregates (no take text). Upgrade note for a paused brain: allow_phases must now
+also include grade_takes and calibration_profile before a default-source cycle
+job is claimed.
 
 To qualify this candidate, use the isolated downstream build and test procedures.
 Do not use an upstream install/update command to promote it or treat these source

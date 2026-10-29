@@ -115,9 +115,18 @@ const ATTEMPT_PREFIX = 'gbrain-protected-grade-attempt:';
 const STRIKE_PREFIX = 'gbrain-protected-grade-malformed:';
 const attemptKey = (takeId: number) => `${ATTEMPT_PREFIX}${takeId}`;
 const strikeKey = (takeId: number) => `${STRIKE_PREFIX}${takeId}`;
-/** The take's content as the judge sees it (plus prompt version and judge): the counters' content key. */
-export const takeContentKey = (t: WindowTake, s: GradeSettings) => digest({ v: 1, takeId: t.takeId, pageId: t.pageId, rowNum: t.rowNum,
-  claim: t.claim, kind: t.kind, holder: GRADE_HOLDER, since: t.sinceDate, weight: t.weight, promptVersion: s.promptVersion, judge: s.judgeModelId }).slice(0, 16);
+/** Insignificant whitespace (runs collapsed, ends trimmed): a cosmetic edit keeps the key, a real edit changes it. */
+const normalizeText = (value: string | null) => value === null ? null : value.replace(/\s+/g, ' ').trim();
+/**
+ * The take's content as the judge sees it (plus prompt version and judge), whitespace-normalized: the key of the
+ * attempt counter, the malformed strikes AND the verdict signature (an edited claim never inherits a verdict).
+ */
+export const takeContentKey = (t: WindowTake, s: GradeSettings) => digest({ v: 2, takeId: t.takeId, pageId: t.pageId, rowNum: t.rowNum,
+  claim: normalizeText(t.claim), kind: normalizeText(t.kind), holder: GRADE_HOLDER, since: normalizeText(t.sinceDate), weight: t.weight,
+  promptVersion: s.promptVersion, judge: s.judgeModelId }).slice(0, 16);
+/** The verdict-cache signature: legacy evidenceSignature over the take's content key and its evidence. */
+export const gradeSignature = (t: WindowTake, s: GradeSettings, evidence: string) =>
+  evidenceSignature(`take:${takeContentKey(t, s)}\n${evidence}`, s.judgeModelId);
 /** Unresolved attempts and malformed strikes per take, keyed `<file_path>|<content_hash>`. */
 async function counterMap(db: Pick<BrainEngine, 'executeRaw'>, sourceId: string): Promise<Map<string, number>> {
   const rows = await db.executeRaw<{ file_path: string; content_hash: string; fail_count: number | string }>(`SELECT file_path,content_hash,fail_count
@@ -181,10 +190,12 @@ export async function measureGradeWindow(db: Pick<BrainEngine, 'executeRaw'>, so
     if (state === 'non_canonical') { out.nonCanonical++; continue; }
     out.eligible++;
     const t = windowTake(r);
-    if (isBlocked(counters, t, takeContentKey(t, s))) { out.blocked++; continue; }
-    if (!r.graded) { fresh.push(t); continue; }
+    // A take counts as blocked only when it NEEDS a call: a verdict at its current signature settles it whatever its counters say.
+    const blocked = isBlocked(counters, t, takeContentKey(t, s));
+    if (!r.graded) { if (blocked) out.blocked++; else fresh.push(t); continue; }
     if (misses.length >= s.takeLimit) { out.evaluated = false; continue; }
-    if (await cacheRow(db, t.takeId, s, evidenceSignature(await gradeEvidence(db, sourceId, t), s.judgeModelId))) out.settled++;
+    if (await cacheRow(db, t.takeId, s, gradeSignature(t, s, await gradeEvidence(db, sourceId, t)))) out.settled++;
+    else if (blocked) out.blocked++;
     else misses.push(t);
   }
   out.takes = [...misses, ...fresh].slice(0, s.takeLimit);
@@ -346,10 +357,10 @@ export async function runProtectedGradeTakes(raw: BrainEngine, permit: WorkerExe
           await guard.fence(tx, phase);
           if (!await stillEligible(tx, b.sourceId, s, item)) return { kind: 'superseded' as const };
           const contentKey = takeContentKey(item, s);
-          if (isBlocked(await counterMap(tx, b.sourceId), item, contentKey)) return { kind: 'attempt_bound' as const };
           const evidence = await gradeEvidence(tx, b.sourceId, item);
-          const sig = evidenceSignature(evidence, s.judgeModelId);
+          const sig = gradeSignature(item, s, evidence);
           if (await cacheRow(tx, item.takeId, s, sig)) return { kind: 'cached' as const, sig };
+          if (isBlocked(await counterMap(tx, b.sourceId), item, contentKey)) return { kind: 'attempt_bound' as const, sig };
           if (counts.budgetExhausted || !tracker) return { kind: 'budget' as const };
           const prompt = renderGradePrompt(item, evidence);
           const promptDigest = digest(prompt);
@@ -446,3 +457,17 @@ export async function verifyProtectedGradeTakes(tx: BrainEngine, b: Readonly<Wor
   const now = await measureGradeWindow(tx, b.sourceId, s);
   return !now.truncated && now.blocked === 0 && now.takes.length === 0;
 }
+
+/** The default source's candidate takes (CANDIDATE_SQL's predicate) beyond the scan cap, or null (doctor). */
+export async function gradeScanOverflow(db: Pick<BrainEngine, 'executeRaw'>, limit = GRADE_SCAN_LIMIT): Promise<{ sourceId: string; candidates: number } | null> {
+  const [row] = await db.executeRaw<{ n: number | string }>(`SELECT count(*) AS n FROM (${CANDIDATE_SQL('')}) c`, ['default', GRADE_TAKES_PROMPT_VERSION, '']);
+  return Number(row?.n ?? 0) > limit ? { sourceId: 'default', candidates: Number(row.n) } : null;
+}
+/** Takes held by an unresolved attempt or by malformed strikes, per source (from the counter rows; doctor). */
+export async function gradeBlockedBySource(db: Pick<BrainEngine, 'executeRaw'>): Promise<Record<string, number>> {
+  const rows = await db.executeRaw<{ source_id: string; n: number | string }>(`SELECT source_id,count(DISTINCT split_part(file_path,':',2)) AS n FROM extract_atoms_transcript_state
+    WHERE (starts_with(file_path,$1) AND fail_count>=$3) OR (starts_with(file_path,$2) AND fail_count>=$4) GROUP BY 1 ORDER BY 1`,
+  [ATTEMPT_PREFIX, STRIKE_PREFIX, MAX_GRADE_UNRESOLVED_ATTEMPTS, MAX_GRADE_MALFORMED_STRIKES]);
+  return Object.fromEntries(rows.map(r => [r.source_id, Number(r.n)]));
+}
+

@@ -18,6 +18,7 @@
  * brains source-isolated per the v0.34.1 discipline.
  */
 
+import { currentProfileJoinSql, currentProfileOrderSql } from '../core/calibration/current-profile.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { runPhaseCalibrationProfile } from '../core/cycle/calibration-profile.ts';
 import { sourceScopeOpts, type OperationContext } from '../core/operations.ts';
@@ -55,7 +56,7 @@ export async function getLatestProfile(
             total_resolved, brier, accuracy, partial_rate, grade_completion,
             pattern_statements, active_bias_tags,
             voice_gate_passed, voice_gate_attempts, model_id
-       FROM calibration_profiles
+       FROM calibration_profiles cp ${currentProfileJoinSql('cp')}
        WHERE holder = $1`;
   const params: unknown[] = [opts.holder];
 
@@ -67,7 +68,8 @@ export async function getLatestProfile(
     params.push(opts.sourceId);
   }
 
-  sql += ` ORDER BY generated_at DESC LIMIT 1`;
+  // The shared current-profile rule: a protected `cached` run's reused row wins over an older-digest row.
+  sql += ` ORDER BY ${currentProfileOrderSql('cp')} LIMIT 1`;
 
   const rows = await engine.executeRaw<CalibrationProfileRow>(sql, params);
   if (!rows[0]) return null;

@@ -44,17 +44,17 @@ async function parkedByReason(engine: BrainEngine): Promise<Record<string, numbe
 }
 
 /**
- * Sources whose unresolved world-held takes exceed the protected grade_takes scan cap: that phase never verifies
- * there (documented D4b limit), so their protected cycles never stamp freshness until the backlog shrinks.
+ * Protected grade_takes signals (D4b): the default source above the scan cap never verifies (documented limit),
+ * and takes held by an unresolved attempt or malformed strikes keep the phase in backlog until an operator clears
+ * them after checking provider billing.
  */
-async function gradeScanExceeded(engine: BrainEngine): Promise<Record<string, number> | null> {
+async function gradeSignals(engine: BrainEngine): Promise<{ scan: Record<string, number> | null; blocked: Record<string, number> | null }> {
   try {
-    const { GRADE_SCAN_LIMIT, GRADE_HOLDER } = await import('../../../core/autopilot-service/worker-phase-grade.ts');
-    const rows = await engine.executeRaw<{ source_id: string; n: number | string }>(`SELECT p.source_id,count(*) AS n FROM takes t
-      JOIN pages p ON p.id=t.page_id WHERE t.active AND t.resolved_at IS NULL AND t.holder=$1 AND p.deleted_at IS NULL
-      GROUP BY 1 HAVING count(*) > $2 ORDER BY 1`, [GRADE_HOLDER, GRADE_SCAN_LIMIT]);
-    return rows.length ? Object.fromEntries(rows.map(r => [r.source_id, Number(r.n)])) : null;
-  } catch { return null; }
+    const { gradeBlockedBySource, gradeScanOverflow } = await import('../../../core/autopilot-service/worker-phase-grade.ts');
+    const over = await gradeScanOverflow(engine);
+    const blocked = await gradeBlockedBySource(engine);
+    return { scan: over ? { [over.sourceId]: over.candidates } : null, blocked: Object.keys(blocked).length ? blocked : null };
+  } catch { return { scan: null, blocked: null }; }
 }
 
 export async function computeAutopilotPauseCheck(
@@ -78,11 +78,14 @@ export async function computeAutopilotPauseCheck(
   const readiness = await phaseReadiness();
   // Parked protected work stays visible in every state (never a silent loop).
   const byReason = engine ? await parkedByReason(engine) : null;
-  const scanExceeded = engine ? await gradeScanExceeded(engine) : null;
+  const grade = engine ? await gradeSignals(engine) : { scan: null, blocked: null };
+  const scanExceeded = grade.scan; const gradeBlocked = grade.blocked;
   const parkedReasons = (byReason && Object.keys(byReason).length
     ? ` Parked protected jobs by reason: ${Object.entries(byReason).map(([k, n]) => `${k}=${n}`).join(', ')}.` : '')
     + (scanExceeded ? ` Protected grade_takes cannot verify on source(s) above its unresolved world-take scan cap: ${
-      Object.entries(scanExceeded).map(([k, n]) => `${k}=${n}`).join(', ')} (resolve or archive takes to bring them under it).` : '');
+      Object.entries(scanExceeded).map(([k, n]) => `${k}=${n}`).join(', ')} (resolve or archive takes to bring them under it).` : '')
+    + (gradeBlocked ? ` Protected grade_takes blocked takes (unresolved attempt or malformed strikes) by source: ${
+      Object.entries(gradeBlocked).map(([k, n]) => `${k}=${n}`).join(', ')}; clear their counter rows after checking provider billing.` : '');
   const ignored = ignoredDbKeys.length
     ? ` DB-plane key(s) ${ignoredDbKeys.join(', ')} are IGNORED: the pause control is file-plane only (config.json autopilot.pause).`
     : '';
@@ -92,7 +95,7 @@ export async function computeAutopilotPauseCheck(
         details: { state: 'running', ignored_db_keys: ignoredDbKeys, phase_verifiers: readiness.details, parked_by_reason: byReason } }
       : parkedReasons
         ? { name: 'autopilot_pause', status: 'warn', message: `${formatAutopilotPause(state)}.${parkedReasons}`,
-          details: { state: 'running', phase_verifiers: readiness.details, parked_by_reason: byReason, grade_takes_scan_exceeded: scanExceeded } }
+          details: { state: 'running', phase_verifiers: readiness.details, parked_by_reason: byReason, grade_takes_scan_exceeded: scanExceeded, grade_takes_blocked: gradeBlocked } }
         : { name: 'autopilot_pause', status: 'ok', message: formatAutopilotPause(state), details: { state: 'running', phase_verifiers: readiness.details, parked_by_reason: byReason } };
   }
   const count = parked
@@ -114,6 +117,7 @@ export async function computeAutopilotPauseCheck(
     phase_verifiers: readiness.details,
     parked_by_reason: byReason,
     ...(scanExceeded ? { grade_takes_scan_exceeded: scanExceeded } : {}),
+    ...(gradeBlocked ? { grade_takes_blocked: gradeBlocked } : {}),
   };
   return {
     name: 'autopilot_pause',

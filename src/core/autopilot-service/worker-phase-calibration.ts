@@ -59,6 +59,7 @@ import type { AtomsDeps } from './worker-phase-atoms.ts';
 import { adjustAttempts, assertSlotBytes, filePlaneBudget, liveSource, newLedger, normalizedPrivateFilter, refreshGateway, settledEstimate,
   settleSpend, slotAttemptGuard, unresolvedAttempts, type AttemptSlot } from './worker-phase-attempts.ts';
 import { finalizeScorecard } from '../takes-resolution.ts';
+import { profileIndexKey } from '../calibration/current-profile.ts';
 import type { PhaseRunResult } from './worker-phase-facts.ts';
 
 /** Legacy cold-brain threshold. */
@@ -73,8 +74,11 @@ const GATE_ATTEMPTS = 2;
 const FEEDBACK_UNITS = 80; // the judge's reason cap; generator feedback is clamped to it
 const LINE_UNITS = 200; const MAX_LINES = 4; // parsePatternStatementsOutput's bounds
 export const MAX_CALIBRATION_UNRESOLVED_ATTEMPTS = 1;
-export const profileIndexKey = (holder: string) => `gbrain-protected-calibration-profile:${holder}`;
+export { profileIndexKey };
 const attemptKey = (holder: string) => `gbrain-protected-calibration-attempt:${holder}`;
+/** Measured repeatable failures (no row, every request measured) per digest; at the bound no new attempt is made. */
+const strikeKey = (holder: string) => `gbrain-protected-calibration-strike:${holder}`;
+export const MAX_CALIBRATION_STRIKES = 2;
 const DEADLINE_MARGIN_MS = 60_000;
 
 export interface CalibrationSettings { model: string; judgeModel: string; promptVersion: string; budgetCap: number; }
@@ -103,7 +107,7 @@ const ATTEMPT = 'attempt';
 const RECORD = 'record';
 const fn = (value: string) => () => value; // replacement without `$` pattern expansion
 
-async function measureScorecard(db: BrainEngine, sourceId: string): Promise<ScorecardMeasurement> {
+export async function measureScorecard(db: BrainEngine, sourceId: string): Promise<ScorecardMeasurement> {
   const holderValue = (await db.getConfig(HOLDER_KEY)) ?? null;
   const holder = resolveOwnerHolder({ configValue: holderValue });
   // getScorecard's exact aggregate, scoped to the source, with the NORMALIZED private exclusion (its own excludePrivate
@@ -308,6 +312,9 @@ export async function runProtectedCalibrationProfile(raw: BrainEngine, permit: W
     const d = scorecardDigest(b.sourceId, m, domainScorecards, settings.promptVersion);
     const { indexed, row } = await indexedProfile(tx, b.sourceId, m.holder, d);
     if (row) {
+      // The reused row is the CURRENT profile again (shared selection in calibration/current-profile.ts).
+      await tx.executeRaw('UPDATE extract_atoms_transcript_state SET updated_at=now() WHERE source_id=$1 AND file_path=$2 AND content_hash=$3',
+        [b.sourceId, profileIndexKey(m.holder), d]);
       await writePhaseArtifact(tx, b.jobId, artifactFile('calibration_profile', RECORD), { ...header, digest: d, holder: m.holder, state: 'cached',
         profileId: Number(row.id), voiceGatePassed: null, voiceGateAttempts: null, patternStatements: [], activeBiasTags: [], modelId: null,
         spendUsd: 0, rowDigest: profileRowDigest(row), unknownUsage: false } satisfies ProfileRecord);
@@ -320,6 +327,7 @@ export async function runProtectedCalibrationProfile(raw: BrainEngine, permit: W
     const backlog = async (reason: string) => { await writeOutcome(tx, outcomeOf('backlog', m, { reason, digest: d })); return { kind: 'done' as const, m }; };
     if (Date.now() >= stopAt) return backlog('deadline');
     if (await unresolvedAttempts(tx, b.sourceId, attemptKey(m.holder), d.slice(0, 16)) >= MAX_CALIBRATION_UNRESOLVED_ATTEMPTS) return backlog('attempt_bound');
+    if (await unresolvedAttempts(tx, b.sourceId, strikeKey(m.holder), d.slice(0, 16)) >= MAX_CALIBRATION_STRIKES) return backlog('strike_bound');
     const slots = calibrationSlots(m.holder, m.scorecard, settings);
     const estimateUsd = settledEstimate(slots, overrides);
     if (estimateUsd === null || estimateUsd > settings.budgetCap) return backlog('budget_deferred');
@@ -383,6 +391,9 @@ export async function runProtectedCalibrationProfile(raw: BrainEngine, permit: W
     // written under unknown billing (e.g. a bias-tags timeout) keeps the counter, so deleting that row (the
     // documented recovery) cannot launder a repeat paid attempt on the same digest.
     if (!unknown) await adjustAttempts(tx, b.sourceId, attemptKey(gate.m.holder), gate.d.slice(0, 16), -1);
+    // A measured failure that wrote no row (e.g. a refused mid-generation request, a judge error with usage) would
+    // repeat identically every cycle: count a strike on this digest.
+    if (!unknown && value.profileId === null) await adjustAttempts(tx, b.sourceId, strikeKey(gate.m.holder), gate.d.slice(0, 16), 1);
     const disposition = value.state === 'generated' || value.state === 'cached' ? value.state : 'backlog';
     await writeOutcome(tx, outcomeOf(disposition, gate.m, { reason: disposition === 'backlog' ? value.state : null, digest: gate.d,
       profileId: value.profileId, spendUsd: actual }));

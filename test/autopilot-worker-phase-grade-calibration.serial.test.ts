@@ -29,8 +29,10 @@ import { createWorkerPhasePump, verifyProtectedPhase } from '../src/core/autopil
 import { artifactFile, jobHeader, outcomeFile, PROTECTED_PHASES, readPhaseArtifact, writePhaseArtifact } from '../src/core/autopilot-service/worker-phase-contract.ts';
 import { FRAMING_MARGIN_TOKENS, normalizedPrivateFilter, settledEstimate, slotAttemptGuard } from '../src/core/autopilot-service/worker-phase-attempts.ts';
 import { isPrivatePage } from '../src/core/autopilot-service/worker-phase-atoms.ts';
-import { GRADE_AUTO_RESOLVE_KEY, takeContentKey } from '../src/core/autopilot-service/worker-phase-grade.ts';
-import { profileIndexKey } from '../src/core/autopilot-service/worker-phase-calibration.ts';
+import { GRADE_AUTO_RESOLVE_KEY, gradeScanOverflow, takeContentKey } from '../src/core/autopilot-service/worker-phase-grade.ts';
+import { computeAutopilotPauseCheck } from '../src/commands/doctor/checks/autopilot-pause.ts';
+import { getLatestProfile } from '../src/commands/calibration.ts';
+import { measureScorecard, profileIndexKey } from '../src/core/autopilot-service/worker-phase-calibration.ts';
 import { digest } from '../src/core/persistence/digest.ts';
 import { cycleLockIdFor } from '../src/core/cycle.ts';
 import { resolveAutopilotPause, type AutopilotPauseState } from '../src/core/autopilot-service/autopilot-pause.ts';
@@ -344,6 +346,19 @@ test('grade_takes: only canonical world takes of the bound source; provider sees
   expect(await outcomeOf(second.id, 'grade_takes')).toMatchObject({ disposition: 'complete', planned: 0, verdicts: 0 });
   expect(await readPhaseArtifact(engine, second.id, artifactFile('grade_takes', 'plan'))).toMatchObject({ eligible: 1, settled: 1, blocked: 0 });
   expect(await verifyPhase('grade_takes', await bindingOf(second.id))).toBe(true);
+  // The verdict is bound to the take's content: a cosmetic whitespace edit keeps it, a real edit (same evidence) does not.
+  const forecasts = (claim: string) => `# Forecasts\n\nSynthetic forecasts page.\n\n${takesFence([
+    `| 1 | ${claim} | bet | world | 0.8 | ${OLD} | s |`,
+    `| 2 | Young world widget call | take | world | 0.6 | ${YOUNG} | s |`,
+    `| 3 | SECRET-HOLDER widget call | take | self | 0.7 | ${OLD} | s |`].join('\n'))}\n`;
+  await coordinated('default', tx => tx.executeRaw("UPDATE takes SET claim='Synthetic  widget demand   will double' WHERE id=$1", [graded.id]));
+  await publish('notes/forecasts', forecasts('Synthetic  widget demand   will double'));
+  expect(await verifyPhase('grade_takes', await bindingOf(second.id))).toBe(true);
+  await publish('notes/forecasts', forecasts('Synthetic widget demand will double by Q4'));
+  expect((await takesOn('notes/forecasts'))[0]).toMatchObject({ id: graded.id, claim: 'Synthetic widget demand will double by Q4' });
+  expect(await verifyPhase('grade_takes', await bindingOf(second.id))).toBe(false);
+  await publish('notes/forecasts', forecasts('Synthetic widget demand will double'));
+  expect(await verifyPhase('grade_takes', await bindingOf(second.id))).toBe(true);
   // New world evidence changes the take's evidence signature: the window re-measurement needs a call.
   await publish('notes/more-evidence', '# More\n\nSynthetic widget demand doubled again later.');
   expect(await verifyPhase('grade_takes', await bindingOf(second.id))).toBe(false);
@@ -549,6 +564,16 @@ test('calibration_profile: under 5 resolved is a measured skip; at 5 ONE row per
   expect(await outcomeOf(third.id, 'calibration_profile')).toMatchObject({ disposition: 'generated' });
   expect(await profiles()).toHaveLength(2);
   expect(await verifyPhase('calibration_profile', await bindingOf(third.id))).toBe(true);
+  const [, newer] = await profiles();
+  expect((await getLatestProfile(engine, { holder: 'self', sourceId: 'default' }))?.id).toBe(String(newer.id));
+  // Back to the first scorecard: `cached` reuses the OLDER row, which becomes the current profile for every reader.
+  await coordinated('default', tx => tx.executeRaw("UPDATE takes SET weight=0.6 WHERE claim='Synthetic resolved call 1'"));
+  const fourth = await f.schedule();
+  await runWorker(f.control, fourth.id);
+  expect(await outcomeOf(fourth.id, 'calibration_profile')).toMatchObject({ disposition: 'cached', profileId: Number(profile.id) });
+  expect(await profiles()).toHaveLength(2);
+  expect((await getLatestProfile(engine, { holder: 'self', sourceId: 'default' }))?.id).toBe(String(profile.id));
+  expect(await verifyPhase('calibration_profile', await bindingOf(fourth.id))).toBe(true);
 }, 180_000);
 
 test('calibration_profile: a voice-judge failure with unknown billing writes no row, stays charged and blocks the next job', async () => {
@@ -743,16 +768,27 @@ test('grade_takes: the window holds only takes needing a call (signature misses,
   expect(chatCalls).toBe(102);
   const settledJob = await bindingOf(fourthFresh.id);
   expect(await verifyPhase('grade_takes', settledJob)).toBe(true);
-  // A take that becomes blocked after the measurement voids the proof (re-measured, not read from the plan).
+  // A counter on a SETTLED take does not block it (it needs no call): still proven; doctor lists it.
   const settings0 = (await readPhaseArtifact<Record<string, any>>(engine, first.id, artifactFile('grade_takes', 'plan')))!.settings;
   const [zep] = (await takesOn('notes/many')).filter(t => t.claim.startsWith('Zeppelin'));
   const zepKey = takeContentKey({ takeId: Number(zep.id), pageId: Number(zep.page_id), pageSlug: 'notes/many', rowNum: Number(zep.row_num), claim: zep.claim,
     kind: 'bet', weight: Number(zep.weight), sinceDate: zep.since_date }, settings0 as never);
-  expect(await inRollback(async tx => {
-    await tx.executeRaw(`INSERT INTO extract_atoms_transcript_state(source_id,file_path,content_hash,fail_count,tombstoned,updated_at)
+  const blockZep = (tx: BrainEngine) => tx.executeRaw(`INSERT INTO extract_atoms_transcript_state(source_id,file_path,content_hash,fail_count,tombstoned,updated_at)
       VALUES('default',$1,$2,1,false,now())`, [`gbrain-protected-grade-attempt:${zep.id}`, zepKey]);
+  expect(await inRollback(async tx => {
+    await blockZep(tx);
+    const doctor = await computeAutopilotPauseCheck(tx, { config: { engine: BACKEND } as GBrainConfig });
+    expect(doctor.details).toMatchObject({ grade_takes_blocked: { default: 1 } });
+    expect(doctor.message).toContain('grade_takes blocked takes');
     return verifyProtectedPhase('grade_takes', tx, settledJob);
-  })).toBe(false);
+  })).toBe(true);
+  // A bound appearing after the measurement on a take that NEEDS a call (its evidence changed) voids the proof.
+  expect(await inRollback(async tx => withCoordinatedWrite(tx, ['default'], async () => {
+    await blockZep(tx);
+    await tx.executeRaw("UPDATE pages SET compiled_truth='# Zeppelin\n\nZeppelin fleet shrank later.' WHERE source_id='default' AND slug='notes/zeppelin'");
+    await tx.executeRaw("UPDATE content_chunks SET chunk_text='# Zeppelin\n\nZeppelin fleet shrank later.' WHERE page_id=(SELECT id FROM pages WHERE source_id='default' AND slug='notes/zeppelin')");
+    return verifyProtectedPhase('grade_takes', tx, settledJob);
+  }))).toBe(false);
   // 50 never-graded takes blocked by unresolved attempts plus one fresh take: the fresh one is still graded.
   const blockedRows = Array.from({ length: 50 }, (_, i) => `| ${i + 1} | Blocked widget forecast ${i + 1} | bet | world | 0.6 | ${OLD} | s |`);
   blockedRows.push(`| 51 | Fresh widget forecast | bet | world | 0.6 | ${OLD} | s |`);
@@ -850,4 +886,45 @@ test('grade_takes: a content bound that appears after the plan is re-checked at 
   expect(chatCalls).toBe(1);
   expect(await outcomeOf(job.id, 'grade_takes')).toMatchObject({ disposition: 'backlog', planned: 2, verdicts: 1 });
 }, 120_000);
+
+test('calibration_profile: two measured failures on one digest bound it (strike_bound, no call)', async () => {
+  await seedResolved(5);
+  const f = await fixture();
+  judgeFails = true; // establishes the digest (attempt marker) without a row
+  const first = await f.schedule();
+  await runWorker(f.control, first.id);
+  const digest0 = (await readPhaseArtifact<Record<string, any>>(engine, first.id, artifactFile('calibration_profile', 'attempt')))!.digest as string;
+  judgeFails = false; chatCalls = 0;
+  await engine.executeRaw("DELETE FROM extract_atoms_transcript_state WHERE source_id='default'");
+  await engine.executeRaw(`INSERT INTO extract_atoms_transcript_state(source_id,file_path,content_hash,fail_count,tombstoned,updated_at)
+    VALUES('default','gbrain-protected-calibration-strike:self',$1,2,false,now())`, [digest0.slice(0, 16)]);
+  const second = await f.schedule();
+  await runWorker(f.control, second.id);
+  expect(chatCalls).toBe(0);
+  expect(await outcomeOf(second.id, 'calibration_profile')).toMatchObject({ disposition: 'backlog', reason: 'strike_bound' });
+}, 180_000);
+
+test('measureScorecard equals legacy getScorecard (no active or deleted-page filter) apart from the normalized private exclusion', async () => {
+  await seedResolved(5);
+  await coordinated('default', async tx => {
+    await tx.executeRaw("UPDATE takes SET active=false WHERE claim='Synthetic resolved call 2'");
+    await tx.executeRaw("UPDATE pages SET deleted_at=now() WHERE source_id='default' AND slug='notes/record'");
+  });
+  const ours = await measureScorecard(engine, 'default');
+  const legacy = await engine.getScorecard({ holder: 'self', sourceId: 'default', excludePrivate: true }, undefined);
+  // The legacy exact-match filter also counts the ` Private ` page's resolved take; ours does not.
+  expect(legacy.resolved).toBe(ours.scorecard.resolved + 1);
+  await coordinated('default', tx => tx.executeRaw("DELETE FROM pages WHERE source_id='default' AND slug='notes/case-private-record'"));
+  expect((await measureScorecard(engine, 'default')).scorecard).toEqual(await engine.getScorecard({ holder: 'self', sourceId: 'default', excludePrivate: true }, undefined));
+  expect(ours.scorecard.resolved).toBe(5);
+}, 120_000);
+
+test('gradeScanOverflow counts exactly the default source\'s candidate takes (normalized private pages excluded)', async () => {
+  await publish('notes/two', `# Two\n\n${takesFence([`| 1 | Overflow gizmo one | bet | world | 0.6 | ${OLD} | s |`,
+    `| 2 | Overflow gizmo two | bet | world | 0.6 | ${OLD} | s |`, `| 3 | Self gizmo | bet | self | 0.6 | ${OLD} | s |`].join('\n'))}\n`);
+  await publish('notes/case-private-two', `# P\n\n${takesFence(`| 1 | Private gizmo | bet | world | 0.6 | ${OLD} | s |`)}\n`, { visibility: ' Private ' });
+  expect(await gradeScanOverflow(engine, 1)).toEqual({ sourceId: 'default', candidates: 2 });
+  expect(await gradeScanOverflow(engine, 2)).toBeNull();
+  expect(await gradeScanOverflow(engine)).toBeNull();
+});
 
