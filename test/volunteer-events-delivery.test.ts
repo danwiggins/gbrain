@@ -232,6 +232,11 @@ describe('E2: volunteer events through the ordinary createEngine facade', () => 
       await awaitPendingVolunteerEventWrites(2_000);
       expect(warning).toHaveBeenCalledTimes(2);
       expect(warning.mock.calls[1][0]).toContain('suppressed_batches=1');
+      now += 60_000; // the count restarts after each logged warning
+      logVolunteerEventsFireAndForget(denied, [ROW]);
+      await awaitPendingVolunteerEventWrites(2_000);
+      expect(warning).toHaveBeenCalledTimes(3);
+      expect(warning.mock.calls[2][0]).toContain('suppressed_batches=0');
       const logged = JSON.stringify(warning.mock.calls);
       for (const secret of ['synthetic-secret-db-error-body', '/private/path', ROW.slug, ROW.rationale, 'e2/other']) {
         expect(logged).not.toContain(secret);
