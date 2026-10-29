@@ -599,3 +599,81 @@ test('fencing: a takeover during calibration generation refuses the record (no p
   expect(await profiles()).toEqual([]);
   expect(await verifyPhase('calibration_profile', await bindingOf(job.id))).toBe(false);
 }, 180_000);
+
+/** Steal the default cycle lock inside the nth lock refresh after an attachment matching `after` exists. */
+async function stealOnRefresh(after: string, nth: number, fn: () => Promise<void>) {
+  await engine.executeRaw('CREATE TABLE IF NOT EXISTS d4b_test_refresh(n int)');
+  await engine.executeRaw('DELETE FROM d4b_test_refresh');
+  await engine.executeRaw('INSERT INTO d4b_test_refresh VALUES (0)');
+  await engine.executeRaw(`CREATE OR REPLACE FUNCTION d4b_test_steal() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN
+    IF pg_trigger_depth() > 1 THEN RETURN NEW; END IF;
+    IF EXISTS (SELECT 1 FROM minion_attachments WHERE filename LIKE '${after}') THEN
+      UPDATE d4b_test_refresh SET n=n+1;
+      IF (SELECT n FROM d4b_test_refresh)=${nth} THEN UPDATE gbrain_cycle_locks SET acquisition_token=gen_random_uuid() WHERE id=NEW.id; END IF;
+    END IF;
+    RETURN NEW; END $fn$`);
+  await engine.executeRaw('CREATE TRIGGER d4b_test_steal AFTER UPDATE ON gbrain_cycle_locks FOR EACH ROW EXECUTE FUNCTION d4b_test_steal()');
+  try { await fn(); } finally {
+    await engine.executeRaw('DROP TRIGGER IF EXISTS d4b_test_steal ON gbrain_cycle_locks');
+    await engine.executeRaw('DROP FUNCTION IF EXISTS d4b_test_steal()');
+    await engine.executeRaw('DROP TABLE IF EXISTS d4b_test_refresh');
+  }
+}
+const filesOf = async (jobId: number) => (await engine.executeRaw<{ filename: string }>('SELECT filename FROM minion_attachments WHERE job_id=$1', [jobId])).map(r => r.filename);
+
+test('fencing: a takeover before the grade plan or the grade gate refuses it (no plan, no marker, no call, no spend)', async () => {
+  await seedGrading();
+  const f = await fixture();
+  await stealOnRefresh('%propose_takes.outcome%', 1, async () => {
+    const job = await f.claim('steal-grade-plan');
+    expect(await f.control.runPhases(job.id, 'steal-grade-plan')).toMatchObject({ state: 'parked', reason: 'cycle_lock_lost' });
+    expect((await filesOf(job.id)).some(n => n.includes('grade_takes.'))).toBe(false);
+  });
+  await engine.executeRaw('DELETE FROM gbrain_cycle_locks WHERE id=$1', [cycleLockIdFor('default')]);
+  await stealOnRefresh('%grade_takes.plan.json', 1, async () => {
+    const job = await f.claim('steal-grade-gate');
+    expect(await f.control.runPhases(job.id, 'steal-grade-gate')).toMatchObject({ state: 'parked', reason: 'cycle_lock_lost' });
+    const files = await filesOf(job.id);
+    expect(files.some(n => n.includes('grade_takes.plan'))).toBe(true);
+    expect(files.some(n => n.includes('grade_takes.attempt-'))).toBe(false);
+  });
+  expect(chatCalls).toBe(0);
+  expect(await spendOf(f.client.clientId, 'grade_takes')).toBe(0);
+  expect(await counterRows('gbrain-protected-grade-attempt:')).toEqual([]);
+}, 180_000);
+
+test('fencing: a takeover before calibration\'s measurement or its gate refuses it (no outcome, no marker, no call)', async () => {
+  await seedResolved(4);
+  const f = await fixture();
+  await stealOnRefresh('%grade_takes.outcome%', 1, async () => {
+    const job = await f.claim('steal-cal-skip');
+    expect(await f.control.runPhases(job.id, 'steal-cal-skip')).toMatchObject({ state: 'parked', reason: 'cycle_lock_lost' });
+    expect((await filesOf(job.id)).some(n => n.includes('calibration_profile.'))).toBe(false);
+  });
+  await engine.executeRaw('DELETE FROM gbrain_cycle_locks WHERE id=$1', [cycleLockIdFor('default')]);
+  await resolveOpenBet();
+  await stealOnRefresh('%grade_takes.outcome%', 2, async () => {
+    const job = await f.claim('steal-cal-gate');
+    expect(await f.control.runPhases(job.id, 'steal-cal-gate')).toMatchObject({ state: 'parked', reason: 'cycle_lock_lost' });
+    expect((await filesOf(job.id)).some(n => n.includes('calibration_profile.'))).toBe(false);
+  });
+  expect(chatCalls).toBe(0); expect(await profiles()).toEqual([]);
+  expect(await counterRows('gbrain-protected-calibration-attempt:')).toEqual([]);
+}, 180_000);
+
+test('grade_takes: the window prefers ungraded takes, so more than 50 eligible takes all get a verdict across jobs', async () => {
+  const rows = Array.from({ length: 51 }, (_, i) => `| ${i + 1} | Synthetic gadget outlook ${i + 1} | bet | world | 0.6 | ${OLD} | s |`);
+  await publish('notes/many', `# Many\n\n${takesFence(rows.join('\n'))}\n`);
+  const f = await fixture();
+  const first = await f.schedule();
+  await runWorker(f.control, first.id, 60_000);
+  expect(await outcomeOf(first.id, 'grade_takes')).toMatchObject({ disposition: 'complete', planned: 50, verdicts: 50 });
+  expect(await verifyPhase('grade_takes', await bindingOf(first.id))).toBe(false); // the 51st is still ungraded
+  const second = await f.schedule();
+  await runWorker(f.control, second.id, 60_000);
+  expect(await outcomeOf(second.id, 'grade_takes')).toMatchObject({ disposition: 'complete', planned: 50, verdicts: 1, cacheHits: 49 });
+  expect(await verdicts()).toHaveLength(51);
+  expect(chatCalls).toBe(51);
+  expect(await verifyPhase('grade_takes', await bindingOf(second.id))).toBe(true);
+}, 180_000);
+
