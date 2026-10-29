@@ -381,6 +381,15 @@ test('embed: enrolled maintenance is the native pump\'s work; the cycle records 
   const column = quoteIdentifier((await resolveActiveEmbeddingColumnFromEngine(engine)).name);
   await guardOff(() => engine.executeRaw(`UPDATE content_chunks SET ${column}=NULL WHERE page_id=$1`, [pageId]));
   expect(await verifyPhase('embed', b)).toBe(false);
+  // Only the per-page proof covers a committed NON-markdown page (the source-wide readiness counts markdown pages).
+  await settleDefaultProjections();
+  await guardOff(async () => {
+    await engine.executeRaw("UPDATE pages SET page_kind='code' WHERE id=$1", [pageId]);
+    await engine.executeRaw('UPDATE pages SET text_projection_revision=knowledge_revision,embedding_signature=$2 WHERE id=$1', [pageId, `${model}:${dimensions}`]);
+  });
+  expect(await verifyPhase('embed', b)).toBe(true);
+  await guardOff(() => engine.executeRaw(`UPDATE content_chunks SET ${column}=NULL WHERE page_id=$1`, [pageId]));
+  expect(await verifyPhase('embed', b)).toBe(false);
 }, 180_000);
 
 test('embed: the pure disposition rule (unconfigured, pending, unenrolled, truncated)', () => {
@@ -472,7 +481,9 @@ test('purge verifier: the policy still in force must equal the record; a volunte
   expect((await f.control.runPhases(job.id, 'policy')).state).toBe('completed');
   const b = await bindingOf(job.id);
   expect(await verifyPhase('purge', b)).toBe(true);
-  for (const changed of [() => ({ policy: WINDOW }), () => ({ policy: HOLD, problem: 'untrusted' as const }),
+  // An out-of-scope class gaining a window changes nothing deleted here, but the record is no longer the policy in force.
+  const CHECKPOINTS: RetentionPolicy = { ...WINDOW, classes: { checkpoints: { hours: 168, backupRecoveryDependency: 'synthetic' } } } as RetentionPolicy;
+  for (const changed of [() => ({ policy: CHECKPOINTS }), () => ({ policy: WINDOW }), () => ({ policy: HOLD, problem: 'untrusted' as const }),
     () => ({ policy: HOLD, problem: 'missing' as const }), () => { throw new Error('unreadable'); }]) {
     policyHook = changed;
     expect(await verifyPhase('purge', b)).toBe(false);
