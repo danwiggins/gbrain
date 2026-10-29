@@ -157,9 +157,9 @@ the genuine-skip phases below (D2), the derived-metadata phases below
 takes phases below (D4: `consolidate`, `propose_takes`; D4b: `grade_takes`,
 `calibration_profile`) and the maintenance phases below (D6: `embed`,
 `schema-suggest`, `purge`) and the conversation backfill below (D5:
-`conversation_facts_backfill`); every
-other census phase still has no verifier, so completion never stamps
-source-cycle or global freshness (doctor `autopilot_pause` lists verified vs
+`conversation_facts_backfill`). Every `autopilot-cycle` census phase now has a
+verifier, so a fully verified job stamps source-cycle freshness (see
+"Freshness stamping" below; doctor `autopilot_pause` lists verified vs
 unverified phases per protected task in `details.phase_verifiers`, and in its
 message while paused). Adapters run only inside `autopilot-cycle` jobs: no
 `autopilot-global-maintenance` phase is verified yet.
@@ -823,21 +823,21 @@ prefix. None makes a provider call.
 
 ### Freshness stamping (deliberate change)
 
-With D4b and D6, every census phase except `conversation_facts_backfill` (D5)
-has a verifier. Once that lands, a
-protected `autopilot-cycle` job whose every planned phase verifies (excluded
-phases are genuine exclusions) stamps `last_source_cycle_at` /
-`last_full_cycle_at` for its source. This is the design (owner approved; the
-autopilot is paused, all phases disallowed, at cutover). A non-default
-source's plan is the freshness set, so its fully verified cycles stamp first.
-On this head (D4b and D6 composed) only `conversation_facts_backfill` is
-unverified, so with the production verifiers nothing is stamped until D5
-composes. `test/autopilot-worker-phase-maintenance.serial.test.ts` pins that,
-and exercises both branches now through a test seam
-(`createWorkerCompletionVerifier(..., missingPhaseVerifiers)`, which supplies a
-verifier only for a phase with no production verifier and is never passed by
-`installProtectedWorkerRuntime`): a fully verified non-default source stamps a
-NEW `last_source_cycle_at`, and one corrupted outcome means no stamp.
+With D4b, D6 and D5 composed, every `autopilot-cycle` census phase has a
+production verifier. A protected `autopilot-cycle` job whose every planned
+phase verifies (excluded phases are genuine exclusions) stamps
+`last_source_cycle_at` / `last_full_cycle_at` for its source. This is the
+design (owner approved; the autopilot is paused, all phases disallowed, at
+cutover). A non-default source's plan is the freshness set, so its fully
+verified cycles stamp first; the default source's whole plan stamps only when
+every phase, `conversation_facts_backfill` included, proves its outcome.
+`test/autopilot-worker-phase-maintenance.serial.test.ts` pins both: with the
+production verifiers alone a fully verified non-default source now stamps for
+real (`D6_FRESHNESS_STAMP {"unverified":[],"stamped":true}`), and its test
+seam (`createWorkerCompletionVerifier(..., missingPhaseVerifiers)`, never
+passed by `installProtectedWorkerRuntime`, and now supplying nothing) keeps
+the corrupted-outcome negative branch. `autopilot-global-maintenance` still has
+no adapter path (D3 follow-up).
 
 ### D6 follow-ups (known, not fixed)
 

@@ -28,6 +28,7 @@ import { bindWorkerExtractionPump, bindWorkerPhasePump, type WorkerExecutionBind
 import { bindWorkerTaskCompletion } from '../src/core/autopilot-service/worker-completion.ts';
 import { createWorkerCompletionVerifier, createWorkerExtractionPump } from '../src/core/autopilot-service/worker-runtime-binding.ts';
 import { createWorkerPhasePump, verifyProtectedPhase } from '../src/core/autopilot-service/worker-phase-pump.ts';
+import { bindProtectedRetentionPolicySource } from '../src/core/autopilot-service/worker-phase-purge.ts';
 import { artifactFile, jobHeader, outcomeFile, PROTECTED_PHASES, readPhaseArtifact, writePhaseArtifact } from '../src/core/autopilot-service/worker-phase-contract.ts';
 import { WorkerTaskParkedError } from '../src/core/autopilot-service/worker-task-parked.ts';
 import { cfbAttemptGuard, DEPLOYED_DEFAULT_TYPES, resolveCfbSettings } from '../src/core/autopilot-service/worker-phase-conversation-facts.ts';
@@ -122,6 +123,8 @@ beforeAll(async () => {
   restorePacks = installSyntheticPacks({ [NO_PACK_PHASES]: [] });
   bindProtectedPackSource(engine, measureCyclePack);
   bindWorkerTaskCompletion(engine, createWorkerCompletionVerifier(engine, brainId));
+  // D6: the default source's plan also runs purge; a trusted operator hold policy (nothing is ever deleted).
+  bindProtectedRetentionPolicySource(engine, () => ({ policy: { version: 1, state: 'hold' } }));
 }, 120_000);
 afterAll(async () => {
   for (const [key, value] of Object.entries(priorEnv)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
