@@ -20,7 +20,7 @@
  * candidate output (counts, suggestions, candidate manifest; library notes are
  * environment text and excluded) is the protected artifact: it is embedded in
  * the insert-once outcome under the reserved phase prefix (one atomic write, so
- * a resume can never meet a stale half), bounded to SCHEMA_SUGGEST_ARTIFACT_BYTES,
+ * a resume can never meet a stale half), bounded to SCHEMA_SUGGEST_ARTIFACT_BYTES (the artifact budget minus the envelope),
  * with its own sha256 recorded beside it. The legacy local audit line is NOT written: the
  * artifact is the audit record. The verifier re-proves the artifact digest and
  * re-measures the trigger in the completion transaction; a brain that changed
@@ -37,8 +37,12 @@ import { prepareWorkerExecutionPhase, readWorkerExecutionBinding,
 import { assertHeader, outcomeFile, phaseHeader, readPhaseArtifact, writePhaseArtifact,
   type PhaseFence, type PhaseHeader } from './worker-phase-contract.ts';
 import type { PhaseRunResult } from './worker-phase-facts.ts';
+import { MAX_ARTIFACT_BYTES } from './extraction-plan.ts';
 
-export const SCHEMA_SUGGEST_ARTIFACT_BYTES = 256 * 1024;
+/** Bytes reserved in the outcome for the header, disposition, digest and JSON keys around the candidates. */
+export const SCHEMA_SUGGEST_ENVELOPE_BYTES = 4096;
+/** The candidate artifact budget, derived from the outcome's artifact budget minus its envelope. */
+export const SCHEMA_SUGGEST_ARTIFACT_BYTES = MAX_ARTIFACT_BYTES - SCHEMA_SUGGEST_ENVELOPE_BYTES;
 const PHASE = 'schema-suggest' as const;
 
 export interface SchemaSuggestCandidates extends PhaseHeader {
@@ -72,6 +76,17 @@ async function measureCandidates(db: BrainEngine, b: Readonly<WorkerExecutionBin
     untypedPages: d.untyped_pages, suggestions: result.suggestions, candidate: d.candidate };
 }
 
+/** The bounded outcome: candidates beyond the budget (or an outcome that would not fit) are recorded `oversized`, never thrown. */
+export function schemaSuggestOutcome(header: PhaseHeader, candidates: SchemaSuggestCandidates): SchemaSuggestOutcome {
+  const text = stableJson(candidates);
+  const bytes = Buffer.byteLength(text);
+  const oversized: SchemaSuggestOutcome = { ...header, disposition: 'oversized', suggestions: candidates.suggestions.length, artifact: null };
+  if (bytes > SCHEMA_SUGGEST_ARTIFACT_BYTES) return oversized;
+  const outcome: SchemaSuggestOutcome = { ...header, disposition: 'suggested', suggestions: candidates.suggestions.length,
+    artifact: { sha256: sha256(Buffer.from(text)), bytes, candidates } };
+  return Buffer.byteLength(stableJson(outcome)) <= MAX_ARTIFACT_BYTES ? outcome : oversized;
+}
+
 export async function runProtectedSchemaSuggest(raw: BrainEngine, permit: WorkerExecutionPermit, guard: PhaseFence): Promise<PhaseRunResult> {
   const b = readWorkerExecutionBinding(raw, permit);
   const live = await prepareWorkerExecutionPhase(raw, permit);
@@ -79,12 +94,7 @@ export async function runProtectedSchemaSuggest(raw: BrainEngine, permit: Worker
     await guard.fence(tx, live); // live permit + this claim's cycle lock + claimed job row, FOR SHARE
     // Measured HERE, at the permit-checked point; the artifact is exactly what was measured.
     const candidates = await measureCandidates(tx, b, true);
-    const text = stableJson(candidates);
-    const bytes = Buffer.byteLength(text);
-    const artifact: SchemaSuggestOutcome['artifact'] = bytes <= SCHEMA_SUGGEST_ARTIFACT_BYTES
-      ? { sha256: sha256(Buffer.from(text)), bytes, candidates } : null;
-    const outcome: SchemaSuggestOutcome = { ...phaseHeader(PHASE, b), disposition: artifact ? 'suggested' : 'oversized',
-      suggestions: candidates.suggestions.length, artifact };
+    const outcome = schemaSuggestOutcome(phaseHeader(PHASE, b), candidates);
     await writePhaseArtifact(tx, b.jobId, outcomeFile(PHASE, b.generation), outcome);
     return { state: 'ran', disposition: outcome.disposition };
   });

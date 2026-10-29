@@ -119,7 +119,8 @@ export interface Readiness {
   ready: boolean;
 }
 
-const verifiedSql = (col: string) => `COALESCE(c.${col} IS NOT NULL AND vector_dims(c.${col})=$2 AND c.model=$3
+/** The strict installed-vector predicate over chunk alias `c` ($2 dimensions, $3 model); shared with the D6 embed verifier. */
+export const verifiedSql = (col: string) => `COALESCE(c.${col} IS NOT NULL AND vector_dims(c.${col})=$2 AND c.model=$3
   AND c.embedded_text_hash=md5(c.chunk_text) AND c.embedded_at IS NOT NULL, false)`;
 
 /** Strict actual-column proof. Without a profile the vector fields are null and readiness is false. */

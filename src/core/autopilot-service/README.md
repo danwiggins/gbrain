@@ -755,9 +755,13 @@ prefix. None makes a provider call.
   md5(chunk_text)`, `embedded_at` set, page signature). `no_stale_work` (the
   genuine skip) and `installed` verify: the verifier re-measures under the same
   live profile and re-proves every committed page chunk by chunk.
-  `native_pending`, `stale_unenrolled` (unverified chunks with no enrolled
-  effect: B6 rebuild territory) and `embedding_unconfigured` are recorded and
-  never verify; none parks. Every paid embedding call stays in the native pump's
+  B6's readiness covers markdown pages only, so unverified chunks of live
+  non-markdown pages are counted with the same strict predicate (`verifiedSql`,
+  now exported) and refuse the proof (`unsupported_kind_unverified`). The
+  verifier re-proves both the recorded committed pages and those committed
+  since. `native_pending`, `stale_unenrolled` (unverified chunks with no
+  enrolled effect: B6 rebuild territory), `unsupported_kind_unverified` and
+  `embedding_unconfigured` are recorded and never verify; none parks. Every paid embedding call stays in the native pump's
   BudgetTracker (the suite counts calls made without one: zero).
 - `schema-suggest` runs the native library for the bound source with the
   heuristic passed explicitly (it cannot reach a provider) and under the
@@ -765,8 +769,9 @@ prefix. None makes a provider call.
   exposes them to remote reads; `excludePrivate` is a new optional
   detect/suggest parameter, default unchanged). The candidate output (counts,
   suggestions, candidate manifest; no environment notes) is embedded in the
-  outcome with its own sha256, bounded to 256 KiB (`oversized` never
-  verifies). The local audit line is not written: the artifact is the audit
+  outcome with its own sha256, bounded to the artifact budget minus a 4 KiB
+  envelope (`oversized` is recorded, never thrown, and never verifies).
+  detect.ts orders ties by prefix and type so re-measurement is deterministic. The local audit line is not written: the artifact is the audit
   record. The verifier re-proves the digest and re-measures the trigger.
 - `purge` reads the policy through an owner-bound source
   (`bindProtectedRetentionPolicySource`; production binds
@@ -781,14 +786,31 @@ prefix. None makes a provider call.
   deleted; the source's tombstone ids (at most 20,000) and its volunteer row
   count at a high-water id are recorded, and the verifier requires every
   recorded tombstone to still exist (a restore is fine) and the count to be
-  unchanged. Approved window: the delete runs through `withAutomaticRetention`
-  and the delete-site assertion under the coordinated write capability, with a
-  database-clock cutoff, at most 500 pages / 5,000 volunteer rows per claim
-  (`backlog` otherwise); the deletes and the record commit together. If the
-  root file enforced at the delete disagrees with the owner source's decision,
-  the transaction rolls back and the job parks (`purge_policy_changed`). The
+  unchanged. The tombstone limit is derived from the artifact budget (4 MiB
+  minus a 64 KiB envelope, 11 bytes per id); a larger source, or any record
+  that would not fit, is recorded `held_unproven` without the proof. A window
+  entry without finite positive hours is `purge_policy_malformed`.
+  Approved window: inside `withAutomaticRetention`, the adapter authorizes the
+  window against the LIVE root file (fingerprint: device, inode, mtime, ctime,
+  size, sha256, taken before and after the validating read) and the owner
+  source, reads the database-clock cutoff, then re-reads both immediately
+  before the DELETE and requires the same fingerprint and the same window, then
+  re-asserts the delete site. Any difference rolls the transaction back and
+  parks (`purge_policy_changed`); nothing is deleted. The statement is the
+  engine's own purge statement (`engine.purgeDeletedPages` is a single
+  `DELETE FROM pages WHERE deleted_at IS NOT NULL AND deleted_at < cutoff`; FK
+  cascades remove the dependents, nothing else is cleaned) narrowed to the
+  bound source and a bounded batch (500 pages / 5,000 volunteer rows per claim,
+  `backlog` otherwise). The suite pins equivalence: a twin tombstone with a
+  version, tag, chunk and inbound cross-source link leaves the same residue
+  under both paths. Victims are locked `FOR UPDATE` and the full predicate is
+  repeated on the outer DELETE, so a restore that commits while the batch waits
+  on its row lock is not deleted (PostgreSQL race test). The deletes and the
+  record commit together. The
   verifier requires the decisions still in force to equal the record, the
-  purged rows to be gone and nothing older than the recorded cutoff to remain.
+  class counts to equal the purged rows (and no hold proof beside a window),
+  the purged rows to be gone and nothing older than the recorded cutoff to
+  remain.
 
 ### Freshness stamping (deliberate change)
 
@@ -813,6 +835,9 @@ head (empty `unverified`) the stamp is asserted.
   receipt history) have no protected lane; a global retention lane needs the
   same brain-wide authority decision as D3's global maintenance. The policy
   file is read inside the write transaction (as D2's pack read).
-- A source with more than 20,000 tombstones never proves `purge` under hold.
+- A source with more tombstones than the derived proof limit (~375,000) never
+  proves `purge` under hold. The pre-DELETE re-read narrows, but cannot close,
+  the window between the last policy read and the DELETE statement (no file
+  lock exists between the operator and the engine).
 - `schema-suggest` proofs are content-level: any page change under the source
   makes the recorded artifact stale (`false`) until the next cycle.

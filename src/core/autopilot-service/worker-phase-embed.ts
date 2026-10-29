@@ -23,12 +23,16 @@
  *    model, embedded_text_hash = md5(chunk_text) and embedded_at set, and every
  *    sealed page with chunks carries the profile signature.
  *
+ * B6's proof covers markdown pages; unverified chunks of live NON-markdown
+ * pages are counted with the same strict predicate (`verifiedSql`).
+ *
  * Dispositions: `no_stale_work` (nothing pending, proof holds, nothing
  * committed during the claim: the genuine skip) and `installed` (the same,
  * with committed pages re-proven chunk by chunk) verify. `native_pending`
  * (open effects or projection jobs: the native pump's work), `stale_unenrolled`
- * (unverified chunks with no enrolled effect: B6 rebuild territory) and
- * `embedding_unconfigured` are recorded and never verify, so the cycle does not
+ * (unverified chunks with no enrolled effect: B6 rebuild territory),
+ * `unsupported_kind_unverified` (a non-markdown page with an unverified chunk)
+ * and `embedding_unconfigured` are recorded and never verify, so the cycle does not
  * stamp freshness. None of them parks: the cycle's other phases are not held
  * hostage by an embedding backlog.
  */
@@ -36,7 +40,8 @@ import type { BrainEngine } from '../engine.ts';
 import { OperationError } from '../ops/contract.ts';
 import { stableJson } from '../persistence/digest.ts';
 import { configuredProfile, type RebuildProfile } from '../retrieval-rebuild/profile.ts';
-import { readReadiness, unverifiedChunkIndexes } from '../retrieval-rebuild/inventory.ts';
+import { readReadiness, unverifiedChunkIndexes, verifiedSql } from '../retrieval-rebuild/inventory.ts';
+import { quoteIdentifier } from '../search/embedding-column.ts';
 import { prepareWorkerExecutionPhase, readWorkerExecutionBinding,
   type WorkerExecutionBinding, type WorkerExecutionPermit } from './worker-extraction-permit.ts';
 import { assertHeader, outcomeFile, phaseHeader, readPhaseArtifact, writePhaseArtifact,
@@ -45,7 +50,8 @@ import type { PhaseRunResult } from './worker-phase-facts.ts';
 
 /** Pages committed during the claim that are re-proven chunk by chunk; more is recorded as a count and never verifies. */
 export const EMBED_PROOF_PAGE_LIMIT = 1000;
-export const EMBED_DISPOSITIONS = ['no_stale_work', 'installed', 'native_pending', 'stale_unenrolled', 'embedding_unconfigured'] as const;
+export const EMBED_DISPOSITIONS = ['no_stale_work', 'installed', 'native_pending', 'stale_unenrolled', 'unsupported_kind_unverified',
+  'embedding_unconfigured'] as const;
 export type EmbedDisposition = typeof EMBED_DISPOSITIONS[number];
 
 export interface EmbedMeasurement {
@@ -54,6 +60,8 @@ export interface EmbedMeasurement {
   profile: { signature: string; column: string; dimensions: number } | null;
   openEffects: number; pendingProjections: number;
   sealedChunks: number | null; verifiedChunks: number | null; unsealedPages: number; signatureMismatch: number | null;
+  /** Unverified chunks of live NON-markdown pages (readReadiness covers markdown pages only); null without a profile. */
+  otherKindUnverified: number | null;
   /** Page ids whose embedding effect the native pump committed since this job started (sorted, bounded). */
   committedPages: number[]; committedTruncated: boolean;
 }
@@ -86,12 +94,19 @@ async function measureEmbed(db: BrainEngine, b: Readonly<WorkerExecutionBinding>
   const readiness = await readReadiness(db, profile, { sources: [b.sourceId] });
   const pendingProjections = Object.values(readiness.pending_jobs_by_reason).reduce((n, v) => n + Number(v), 0);
   const pages = committed.map(r => Number(r.page_id)).filter(Number.isSafeInteger);
+  let otherKindUnverified: number | null = null;
+  if (profile) {
+    const [other] = await db.executeRaw<{ n: number }>(`SELECT count(*)::int AS n FROM content_chunks c JOIN pages p ON p.id=c.page_id
+      JOIN sources s ON s.id=p.source_id WHERE p.source_id=$1 AND p.deleted_at IS NULL AND NOT s.archived AND p.page_kind<>'markdown'
+        AND NOT ${verifiedSql(quoteIdentifier(profile.column.name))}`, [b.sourceId, profile.dimensions, profile.model]);
+    otherKindUnverified = Number(other?.n ?? 0);
+  }
   return { profile, m: {
     sourceId: b.sourceId,
     profile: profile && { signature: profile.signature, column: profile.column.name, dimensions: profile.dimensions },
     openEffects: Number(effects?.open ?? 0), pendingProjections,
     sealedChunks: readiness.sealed_chunks, verifiedChunks: readiness.verified_chunks,
-    unsealedPages: readiness.unsealed_markdown_pages, signatureMismatch: readiness.pages_signature_mismatch,
+    unsealedPages: readiness.unsealed_markdown_pages, signatureMismatch: readiness.pages_signature_mismatch, otherKindUnverified,
     committedPages: pages.slice(0, EMBED_PROOF_PAGE_LIMIT), committedTruncated: pages.length > EMBED_PROOF_PAGE_LIMIT,
   } };
 }
@@ -100,6 +115,8 @@ async function measureEmbed(db: BrainEngine, b: Readonly<WorkerExecutionBinding>
 export function embedDisposition(m: EmbedMeasurement): EmbedDisposition {
   if (!m.profile) return 'embedding_unconfigured';
   if (m.openEffects > 0 || m.pendingProjections > 0 || m.unsealedPages > 0) return 'native_pending';
+  // Chunk-bearing non-markdown pages are outside B6's readiness proof: any unverified chunk refuses the proof.
+  if (m.otherKindUnverified !== 0) return 'unsupported_kind_unverified';
   if (m.sealedChunks === null || m.verifiedChunks !== m.sealedChunks || m.signatureMismatch !== 0 || m.committedTruncated) return 'stale_unenrolled';
   return m.committedPages.length ? 'installed' : 'no_stale_work';
 }
@@ -150,5 +167,6 @@ export async function verifyProtectedEmbed(tx: BrainEngine, b: Readonly<WorkerEx
   if (stableJson(m.profile) !== stableJson(outcome.measured.profile)) return false;
   const recorded = outcome.measured.committedPages;
   if (!Array.isArray(recorded) || !recorded.every(Number.isSafeInteger)) return false;
-  return committedPagesInstalled(tx, b.sourceId, recorded, profile);
+  // Both the recorded pages and those the pump committed since (fresh measurement) are re-proven.
+  return committedPagesInstalled(tx, b.sourceId, [...new Set([...recorded, ...m.committedPages])], profile);
 }

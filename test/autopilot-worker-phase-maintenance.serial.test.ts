@@ -19,7 +19,8 @@
  */
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createOperatorEngine } from '../src/core/engine-factory.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
 import type { GBrainConfig } from '../src/core/config.ts';
@@ -35,14 +36,17 @@ import { bindWorkerTaskCompletion } from '../src/core/autopilot-service/worker-c
 import { createWorkerCompletionVerifier, createWorkerEmbeddingPump, createWorkerExtractionPump,
   protectedPhaseVerifierCoverage } from '../src/core/autopilot-service/worker-runtime-binding.ts';
 import { createWorkerPhasePump, verifyProtectedPhase } from '../src/core/autopilot-service/worker-phase-pump.ts';
-import { outcomeFile, PHASE_ARTIFACT_PREFIX, PROTECTED_PHASES, readPhaseArtifact, type ProtectedPhase } from '../src/core/autopilot-service/worker-phase-contract.ts';
+import { outcomeFile, PHASE_ARTIFACT_PREFIX, phaseHeader, PROTECTED_PHASES, readPhaseArtifact, type ProtectedPhase } from '../src/core/autopilot-service/worker-phase-contract.ts';
 import { embedDisposition, type EmbedMeasurement } from '../src/core/autopilot-service/worker-phase-embed.ts';
-import { bindProtectedRetentionPolicySource, PURGE_SCOPED_CLASSES, purgeDecisions, readProtectedRetentionPolicy,
+import { bindProtectedRetentionPolicySource, fitPurgeOutcome, plannedPurgeRefusal, policyFileFingerprint, PURGE_PROOF_LIMIT,
+  PURGE_SCOPED_CLASSES, purgeDecisions, readProtectedRetentionPolicy, type PurgeOutcome,
   type RetentionPolicySource } from '../src/core/autopilot-service/worker-phase-purge.ts';
+import { SCHEMA_SUGGEST_ARTIFACT_BYTES, schemaSuggestOutcome, type SchemaSuggestCandidates } from '../src/core/autopilot-service/worker-phase-schema-suggest.ts';
+import { MAX_ARTIFACT_BYTES } from '../src/core/autopilot-service/extraction-plan.ts';
 import { resolveAutopilotPause, type AutopilotPauseState } from '../src/core/autopilot-service/autopilot-pause.ts';
 import { bindProtectedPackSource } from '../src/core/autopilot-service/worker-phase-skips.ts';
 import { measureCyclePack } from '../src/core/cycle/phase-gates.ts';
-import { inspectRetentionPolicy, RETENTION_CLASSES, type RetentionPolicy } from '../src/core/retention-policy.ts';
+import { inspectRetentionPolicy, RETENTION_CLASSES, withAutomaticRetention, type RetentionPolicy } from '../src/core/retention-policy.ts';
 import { runSuggest } from '../src/core/schema-pack/suggest.ts';
 import { digest, sha256, stableJson } from '../src/core/persistence/digest.ts';
 import { ALL_PHASES, cycleLockIdFor, SOURCE_FRESHNESS_PHASES } from '../src/core/cycle.ts';
@@ -390,11 +394,22 @@ test('embed: enrolled maintenance is the native pump\'s work; the cycle records 
   expect(await verifyPhase('embed', b)).toBe(true);
   await guardOff(() => engine.executeRaw(`UPDATE content_chunks SET ${column}=NULL WHERE page_id=$1`, [pageId]));
   expect(await verifyPhase('embed', b)).toBe(false);
+  // A SUBSEQUENT job (the page's effect predates it, so it is not a committed page there) still refuses the proof.
+  const next = await f.claim('embed-next');
+  expect(d6(await f.control.runPhases(next.id, 'embed-next'))[0]).toEqual({ phase: 'embed', state: 'ran', disposition: 'unsupported_kind_unverified' });
+  expect((await outcomeOf(next.id, 'embed'))!.measured).toMatchObject({ committedPages: [], otherKindUnverified: 1 });
+  expect(await verifyPhase('embed', await bindingOf(next.id))).toBe(false);
+  // Chunks verified again but the code page's signature is not the profile's: only the per-page proof sees it.
+  await settleDefaultProjections();
+  expect(await verifyPhase('embed', b)).toBe(true);
+  await guardOff(() => engine.executeRaw('UPDATE pages SET embedding_signature=NULL WHERE id=$1', [pageId]));
+  expect(await verifyPhase('embed', b)).toBe(false);
 }, 180_000);
 
 test('embed: the pure disposition rule (unconfigured, pending, unenrolled, truncated)', () => {
   const base: EmbedMeasurement = { sourceId: 'default', profile: { signature: 'm:3', column: 'embedding', dimensions: 3 }, openEffects: 0,
-    pendingProjections: 0, sealedChunks: 2, verifiedChunks: 2, unsealedPages: 0, signatureMismatch: 0, committedPages: [], committedTruncated: false };
+    pendingProjections: 0, sealedChunks: 2, verifiedChunks: 2, unsealedPages: 0, signatureMismatch: 0, otherKindUnverified: 0,
+    committedPages: [], committedTruncated: false };
   expect(embedDisposition(base)).toBe('no_stale_work');
   expect(embedDisposition({ ...base, committedPages: [7] })).toBe('installed');
   expect(embedDisposition({ ...base, profile: null })).toBe('embedding_unconfigured');
@@ -405,6 +420,8 @@ test('embed: the pure disposition rule (unconfigured, pending, unenrolled, trunc
   expect(embedDisposition({ ...base, signatureMismatch: 1 })).toBe('stale_unenrolled');
   expect(embedDisposition({ ...base, sealedChunks: null, verifiedChunks: null })).toBe('stale_unenrolled');
   expect(embedDisposition({ ...base, committedTruncated: true })).toBe('stale_unenrolled');
+  expect(embedDisposition({ ...base, otherKindUnverified: 1 })).toBe('unsupported_kind_unverified');
+  expect(embedDisposition({ ...base, otherKindUnverified: null })).toBe('unsupported_kind_unverified');
 });
 
 // ── schema-suggest ──────────────────────────────────────────────────────────
@@ -444,7 +461,41 @@ test('schema-suggest: bounded candidate artifact under the reserved prefix, remo
   expect(await verifyPhase('schema-suggest', b)).toBe(false);
   await restore();
   expect(await verifyPhase('schema-suggest', b)).toBe(true);
+  // The digest guard alone: content still re-measures identically, only the recorded digest / size is wrong.
+  for (const edit of [(o: any) => { o.artifact.sha256 = 'f'.repeat(64); return o; }, (o: any) => { o.artifact.bytes += 1; return o; }]) {
+    const undo = await rewriteOutcome(job.id, 'schema-suggest', edit);
+    expect(await verifyPhase('schema-suggest', b)).toBe(false);
+    await undo();
+  }
+  expect(await verifyPhase('schema-suggest', b)).toBe(true);
 }, 120_000);
+
+test('artifact budgets are derived from MAX_ARTIFACT_BYTES: worst-case records fit, oversized ones are recorded (never thrown)', () => {
+  const header = (phase: ProtectedPhase) => phaseHeader(phase, { jobId: 2147483647, requestId: randomUUID(), task: 'autopilot-cycle', queue: 'default',
+    clientId: 'c'.repeat(64), sourceId: 's'.repeat(64), sourceIncarnation: randomUUID(), inputDigest: 'a'.repeat(64), policyDigest: 'b'.repeat(64),
+    generation: '9223372036854775807', deadlineAtMs: null });
+  const size = (v: unknown) => Buffer.byteLength(stableJson(v));
+  // schema-suggest: exactly at the candidate budget fits; one byte over is `oversized` with no artifact.
+  const candidates = (pad: number): SchemaSuggestCandidates => ({ ...header('schema-suggest'), sourceId: 'default', excludePrivate: true, totalPages: 1,
+    typedPages: 0, untypedPages: 1, suggestions: [], candidate: { api_version: 'gbrain-schema-pack-v1', name: 'detected-candidate', version: '0.0.1',
+      description: 'x'.repeat(pad), page_types: [], takes_kinds: [] } } as never);
+  const pad = SCHEMA_SUGGEST_ARTIFACT_BYTES - size(candidates(0));
+  expect(size(candidates(pad))).toBe(SCHEMA_SUGGEST_ARTIFACT_BYTES);
+  const atCap = schemaSuggestOutcome(header('schema-suggest'), candidates(pad));
+  expect(atCap.disposition).toBe('suggested'); expect(size(atCap)).toBeLessThanOrEqual(MAX_ARTIFACT_BYTES);
+  const over = schemaSuggestOutcome(header('schema-suggest'), candidates(pad + 1));
+  expect(over).toMatchObject({ disposition: 'oversized', artifact: null }); expect(size(over)).toBeLessThanOrEqual(MAX_ARTIFACT_BYTES);
+  // purge: the derived tombstone limit at its widest ids fits; twice that is recorded held_unproven without the proof.
+  const purgeOutcome = (n: number): PurgeOutcome => ({ ...header('purge'), disposition: 'held',
+    classes: purgeDecisions(HOLD).map(d => ({ ...d, purged: 0 })),
+    pages: { tombstones: Array(n).fill(2147483647), window: null },
+    volunteer: { present: true, held: { count: 2147483647, maxId: '9223372036854775807' }, window: null } });
+  const widest = fitPurgeOutcome(purgeOutcome(PURGE_PROOF_LIMIT));
+  expect(widest.disposition).toBe('held'); expect(size(widest)).toBeLessThanOrEqual(MAX_ARTIFACT_BYTES);
+  const tooMany = fitPurgeOutcome(purgeOutcome(PURGE_PROOF_LIMIT * 2));
+  expect(tooMany).toMatchObject({ disposition: 'held_unproven', pages: { tombstones: null } });
+  expect(size(tooMany)).toBeLessThanOrEqual(MAX_ARTIFACT_BYTES);
+});
 
 // ── purge ───────────────────────────────────────────────────────────────────
 
@@ -513,11 +564,37 @@ test('purge refuses (parks before ANY adapter) when the operator policy is missi
     expect(await artifacts(job.id)).toEqual([]); // no adapter ran
     await engine.executeRaw('DELETE FROM minion_jobs WHERE id=$1', [job.id]);
   }
-  policyHook = () => ({ policy: { version: 1, state: 'approved-window' } as never });
-  const job = await f.claim('refuse-shape');
-  expect(await f.control.runPhases(job.id, 'refuse-shape')).toMatchObject({ state: 'parked', reason: 'purge_policy_malformed' });
-  expect(await artifacts(job.id)).toEqual([]);
+  for (const [name, policy] of [['shape', { version: 1, state: 'approved-window' }],
+    ['no-hours', { ...WINDOW, classes: { pages: { backupRecoveryDependency: 'synthetic' } } }]] as const) {
+    policyHook = () => ({ policy: policy as never }); // a window without hours is malformed, never an eternal policy change
+    const job = await f.claim(`refuse-${name}`);
+    expect(await f.control.runPhases(job.id, `refuse-${name}`)).toMatchObject({ state: 'parked', reason: 'purge_policy_malformed' });
+    expect(await artifacts(job.id)).toEqual([]);
+    await engine.executeRaw('DELETE FROM minion_jobs WHERE id=$1', [job.id]);
+  }
+  // The pump's preflight on an engine with no bound policy source.
+  const unbound = await createOperatorEngine({ engine: 'pglite' } as never);
+  expect(plannedPurgeRefusal(unbound, ['lint', 'purge'])).toBe('purge_policy_unbound');
+  expect(plannedPurgeRefusal(unbound, ['lint'])).toBeNull();
 }, 120_000);
+
+test('policyFileFingerprint binds the root file\'s identity and bytes (rewrite, replace and symlink are all changes)', () => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? '/tmp', 'd6-policy-'));
+  try {
+    const file = join(dir, 'policy.json');
+    writeFileSync(file, stableJson(HOLD));
+    const first = policyFileFingerprint(file)!;
+    expect(first).toMatchObject({ size: stableJson(HOLD).length });
+    expect(policyFileFingerprint(file)).toEqual(first);
+    writeFileSync(file, stableJson(WINDOW));
+    expect(policyFileFingerprint(file)!.sha256).not.toBe(first.sha256);
+    const replaced = join(dir, 'next.json'); writeFileSync(replaced, stableJson(WINDOW)); renameSync(replaced, file);
+    expect(policyFileFingerprint(file)!.ino).not.toBe(first.ino);
+    const link = join(dir, 'link.json'); symlinkSync(file, link);
+    expect(policyFileFingerprint(link)).toBeNull();
+    expect(policyFileFingerprint(join(dir, 'missing.json'))).toBeNull();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
 test.skipIf(realWindow)('purge: a window the root-owned policy does not grant parks at the delete and deletes nothing (native: file missing)', async () => {
   const old = await tombstone('default', 'd6-old-window', 400);
@@ -557,9 +634,95 @@ test.skipIf(!realWindow)('purge: the mounted approved window deletes only the bo
   }
   const b = await bindingOf(job.id);
   expect(await verifyPhase('purge', b)).toBe(true);
+  // The window record must be internally consistent: class counts equal the purged rows, no hold proof beside it.
+  for (const edit of [(o: any) => { o.classes[0].purged += 1; return o; }, (o: any) => { o.pages.tombstones = []; return o; },
+    ...(volunteerHours ? [(o: any) => { o.classes[RETENTION_CLASSES.indexOf('volunteer-telemetry')].purged += 1; return o; }] : [])]) {
+    const undo = await rewriteOutcome(job.id, 'purge', edit);
+    expect(await verifyPhase('purge', b)).toBe(false);
+    await undo();
+  }
+  expect(await verifyPhase('purge', b)).toBe(true);
   // A tombstone older than the recorded cutoff that is still present is unfinished work.
   await coordinated('default', tx => tx.executeRaw("UPDATE pages SET deleted_at=now()-interval '10000 hours' WHERE id=$1", [young]));
   expect(await verifyPhase('purge', b)).toBe(false);
+}, 120_000);
+
+/** A tombstone with dependents: a version, a tag, a chunk and an inbound cross-source link. */
+async function richTombstone(sourceId: string, slug: string, ageHours: number, linkFrom: string) {
+  const id = await seedPage(sourceId, slug);
+  await coordinated(sourceId, async tx => { await tx.createVersion(slug, { sourceId }); await tx.addTag(slug, 'd6-tag', { sourceId }); });
+  await guardOff(() => engine.executeRaw(`INSERT INTO content_chunks(page_id,chunk_index,chunk_text,chunk_source) VALUES($1,0,'d6 chunk','compiled_truth')`, [id]));
+  await coordinated(pool[3], tx => tx.addLink(linkFrom, slug, 'synthetic', 'mentions', undefined, undefined, undefined, { fromSourceId: pool[3], toSourceId: sourceId }));
+  await coordinated(sourceId, tx => tx.executeRaw("UPDATE pages SET deleted_at=now()-($1::double precision*interval '1 hour') WHERE id=$2", [ageHours, id]));
+  return id;
+}
+/** Rows still referencing a page id, per table/column that names a page. */
+async function residue(pageId: number) {
+  const cols = await engine.executeRaw<{ t: string; c: string }>(`SELECT table_name AS t, column_name AS c FROM information_schema.columns
+    WHERE table_schema=current_schema() AND column_name IN ('page_id','from_page_id','to_page_id') ORDER BY 1,2`);
+  const out: Record<string, number> = {};
+  for (const { t, c } of cols) out[`${t}.${c}`] = Number((await engine.executeRaw<{ n: number }>(`SELECT count(*)::int AS n FROM ${t} WHERE ${c}=$1`, [pageId]))[0].n);
+  return out;
+}
+
+test.skipIf(!realWindow)('purge: the bound-source delete leaves the same residue as engine.purgeDeletedPages (the legacy path) on a twin page', async () => {
+  policyHook = null;
+  const hours = (realPolicy.policy as Extract<RetentionPolicy, { state: 'approved-window' }>).classes.pages!.hours;
+  await seedPage(pool[3], 'd6-linker');
+  const viaAdapter = await richTombstone('default', 'd6-eq-adapter', hours + 1, 'd6-linker');
+  const viaEngine = await richTombstone(pool[1], 'd6-eq-engine', hours + 1, 'd6-linker');
+  expect(await residue(viaAdapter)).toEqual(await residue(viaEngine)); // same dependents before
+  const f = await fixture('default');
+  const job = await f.claim('equivalence');
+  expect((await f.control.runPhases(job.id, 'equivalence')).state).toBe('completed');
+  expect(await pageExists(viaAdapter)).toBe(false); expect(await pageExists(viaEngine)).toBe(true); // bound source only
+  const legacy = await engine.transaction(tx => withCoordinatedWrite(tx, [pool[1], pool[3], 'default'],
+    () => withAutomaticRetention('pages', h => tx.purgeDeletedPages(h))));
+  expect(legacy).toMatchObject({ slugs: ['d6-eq-engine'] });
+  const after = await residue(viaAdapter);
+  expect(after).toEqual(await residue(viaEngine));
+  expect(Object.values(after).every(n => n === 0)).toBe(true);
+  expect((await engine.executeRaw("SELECT 1 FROM pages WHERE source_id=$1 AND slug='d6-linker'", [pool[3]])).length).toBe(1);
+}, 120_000);
+
+test.skipIf(!realWindow)('purge: HOLD taking effect between authorization and the DELETE deletes nothing (re-read immediately before the statement)', async () => {
+  const old = await tombstone('default', 'd6-flip', (realPolicy.policy as any).classes.pages.hours + 1);
+  const f = await fixture('default');
+  let reads = 0; // owner-source reads: preflight, adapter decision, window authorization, then the pre-DELETE re-read
+  policyHook = () => (++reads <= 3 ? realPolicy : { policy: HOLD });
+  const job = await f.claim('flip');
+  expect(await f.control.runPhases(job.id, 'flip')).toMatchObject({ state: 'parked', reason: 'purge_policy_changed' });
+  expect(reads).toBeGreaterThanOrEqual(4);
+  expect(await pageExists(old)).toBe(true);
+  expect(await artifacts(job.id)).not.toContain(outcomeFile('purge', (await bindingOf(job.id)).generation));
+}, 120_000);
+
+test.skipIf(BACKEND !== 'postgres' || !realWindow)('purge: a restore that commits while the batch waits on its row lock is not deleted (PostgreSQL)', async () => {
+  policyHook = null;
+  const f = await fixture('default');
+  const job = await f.claim('race');
+  expect((await f.control.runPhases(job.id, 'race')).state).toBe('completed'); // every other phase recorded; nothing to purge yet
+  const id = await tombstone('default', 'd6-race', (realPolicy.policy as any).classes.pages.hours + 1);
+  await engine.executeRaw('DELETE FROM minion_attachments WHERE job_id=$1 AND filename=$2', [job.id, outcomeFile('purge', (await bindingOf(job.id)).generation)]);
+  let release!: () => void; const gate = new Promise<void>(r => { release = r; });
+  let holding!: () => void; const held = new Promise<void>(r => { holding = r; });
+  const restore = engine.transaction(tx => withCoordinatedWrite(tx, ['default'], async () => {
+    await tx.executeRaw('UPDATE pages SET deleted_at=NULL WHERE id=$1', [id]); holding(); await gate; }));
+  await held;
+  const run = f.control.runPhases(job.id, 'race'); // only purge runs: the others replay
+  let waited = false;
+  for (let i = 0; i < 400 && !waited; i++) {
+    const [w] = await engine.executeRaw<{ n: number }>(`SELECT count(*)::int AS n FROM pg_stat_activity
+      WHERE datname=current_database() AND wait_event_type='Lock' AND query ILIKE 'DELETE FROM pages%'`);
+    waited = Number(w.n) > 0; if (!waited) await Bun.sleep(25);
+  }
+  release(); await restore;
+  expect(waited).toBe(true); // the purge DELETE really waited on the restore's row lock
+  expect((await run).state).toBe('completed');
+  expect(await pageExists(id)).toBe(true);
+  const outcome = (await outcomeOf(job.id, 'purge'))!;
+  expect(outcome.pages.window.purged).not.toContain(id);
+  expect((await engine.executeRaw<{ deleted_at: unknown }>('SELECT deleted_at FROM pages WHERE id=$1', [id]))[0].deleted_at).toBeNull();
 }, 120_000);
 
 // ── pause / fencing ─────────────────────────────────────────────────────────
@@ -601,18 +764,19 @@ test('fencing: a cycle-lock takeover before each D6 phase refuses its transactio
 test('freshness: whether a fully-verified non-default source stamps is pinned to verifier coverage (deliberate change once every phase verifies)', async () => {
   const [cycle] = await protectedPhaseVerifierCoverage();
   const f = await fixture(pool[2]);
+  const before = await sourceConfig(f.sourceId); // captured BEFORE any phase runs
   const job = await f.claim('fresh');
   const run = await f.control.runPhases(job.id, 'fresh');
   expect(run.state).toBe('completed');
   const b = await bindingOf(job.id);
   for (const phase of SOURCE_FRESHNESS_PHASES) expect(await verifyPhase(phase as ProtectedPhase, b)).toBe(true);
   for (const phase of D6) expect(await verifyPhase(phase, b)).toBe(true); // excluded by the source plan: genuine exclusion
-  const before = await sourceConfig(f.sourceId);
   expect(await f.control.completeJob(job.id, 'fresh', { status: 'native_phase_completed' })).toMatchObject({ status: 'completed' });
   const after = await sourceConfig(f.sourceId);
   if (cycle.unverified.length === 0) {
-    // Composed Track D head (D4b + D5 + D6): every phase verifies, so completion stamps source-cycle freshness.
+    // Composed Track D head (D4b + D5 + D6): every phase verifies, so completion stamps a NEW source-cycle freshness.
     expect(typeof after.last_source_cycle_at).toBe('string');
+    expect(after.last_source_cycle_at).not.toBe(before.last_source_cycle_at);
     expect(after.last_full_cycle_at).toBe(after.last_source_cycle_at);
   } else {
     // This branch alone: the other lanes' phases are still unverified, so nothing is stamped.
@@ -621,6 +785,19 @@ test('freshness: whether a fully-verified non-default source stamps is pinned to
   }
   console.log('D6_FRESHNESS_STAMP', JSON.stringify({ unverified: cycle.unverified, stamped: after.last_source_cycle_at !== before.last_source_cycle_at }));
   expect(chatCalls).toBe(0); expect(embedCalls).toBe(0);
+}, 120_000);
+
+test('freshness negative: one corrupted outcome of a fully planned non-default source means no stamp, whatever the coverage', async () => {
+  const f = await fixture(pool[2]);
+  const before = await sourceConfig(f.sourceId);
+  const job = await f.claim('fresh-neg');
+  expect((await f.control.runPhases(job.id, 'fresh-neg')).state).toBe('completed');
+  const b = await bindingOf(job.id);
+  // The recorded lint skip now claims a checkout: its verifier refuses, so the job cannot prove its plan.
+  await rewriteOutcome(job.id, 'lint', o => ({ ...o, measured: { ...o.measured, sourceLocalPath: '/synthetic/checkout' } }));
+  expect(await verifyPhase('lint', b)).toBe(false);
+  expect(await f.control.completeJob(job.id, 'fresh-neg', { status: 'native_phase_completed' })).toMatchObject({ status: 'completed' });
+  expect(await sourceConfig(f.sourceId)).toEqual(before);
 }, 120_000);
 
 test('default source whole plan: D6 outcomes replay within a generation and the job completes without a stamp while any phase is unverified', async () => {

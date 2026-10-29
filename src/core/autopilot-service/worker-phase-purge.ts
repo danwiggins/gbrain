@@ -34,12 +34,15 @@
  * unchanged), and for a window proves the purged rows are gone and nothing older
  * than the recorded cutoff remains.
  */
+import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
 import type { BrainEngine } from '../engine.ts';
 import { OperationError } from '../ops/contract.ts';
+import { sha256, stableJson } from '../persistence/digest.ts';
 import { withCoordinatedWrite } from '../persistence/context.ts';
 import { isDeploymentRuntime } from '../persistence/deployment-runtime.ts';
-import { assertAutomaticRetention, parseRetentionPolicy, RETENTION_CLASSES, retentionDecision, withAutomaticRetention,
-  type RetentionClass, type RetentionPolicy, type RetentionPolicyProblem } from '../retention-policy.ts';
+import { assertAutomaticRetention, inspectRetentionPolicy, OPERATOR_RETENTION_POLICY_PATH, parseRetentionPolicy, RETENTION_CLASSES,
+  retentionDecision, withAutomaticRetention, type RetentionClass, type RetentionPolicy, type RetentionPolicyProblem } from '../retention-policy.ts';
+import { MAX_ARTIFACT_BYTES } from './extraction-plan.ts';
 import { prepareWorkerExecutionPhase, readWorkerExecutionBinding,
   type WorkerExecutionBinding, type WorkerExecutionPermit } from './worker-extraction-permit.ts';
 import { assertHeader, outcomeFile, phaseHeader, readPhaseArtifact, writePhaseArtifact,
@@ -48,8 +51,15 @@ import type { PhaseRunResult } from './worker-phase-facts.ts';
 
 export const PURGE_PAGE_LIMIT = 500;
 export const PURGE_VOLUNTEER_LIMIT = 5000;
-/** Tombstone ids a hold proof records; a source with more never proves purge (no freshness stamp). */
-export const PURGE_PROOF_LIMIT = 20_000;
+/** Bytes reserved in the outcome for the header, class records, volunteer proof and JSON keys. */
+export const PURGE_ENVELOPE_BYTES = 64 * 1024;
+/** Worst-case encoded bytes per recorded page id: a 10-digit int4 id plus its comma. */
+const ID_BYTES = 11;
+/**
+ * Tombstone ids a hold proof records, derived from the artifact budget so the outcome always fits
+ * (MAX_ARTIFACT_BYTES - envelope); a source with more is recorded `held_unproven` and never proves purge.
+ */
+export const PURGE_PROOF_LIMIT = Math.floor((MAX_ARTIFACT_BYTES - PURGE_ENVELOPE_BYTES) / ID_BYTES);
 export const PURGE_SCOPED_CLASSES: readonly RetentionClass[] = ['pages', 'volunteer-telemetry'];
 
 export type RetentionPolicySource = () => { policy: RetentionPolicy; problem?: RetentionPolicyProblem };
@@ -68,7 +78,13 @@ export function readProtectedRetentionPolicy(owner: BrainEngine | undefined): { 
   let read: ReturnType<RetentionPolicySource>;
   try { read = source(); } catch { return { refusal: 'purge_policy_unreadable' }; }
   if (read.problem) return { refusal: `purge_policy_${read.problem.replaceAll('-', '_')}` };
-  try { return { policy: parseRetentionPolicy(read.policy) }; } catch { return { refusal: 'purge_policy_malformed' }; }
+  let policy: RetentionPolicy;
+  try { policy = parseRetentionPolicy(read.policy); } catch { return { refusal: 'purge_policy_malformed' }; }
+  // A window without a finite positive hour count is malformed, never an eternal policy change.
+  if (purgeDecisions(policy).some(d => d.status === 'approved-window' && !(Number.isSafeInteger(d.hours) && d.hours! > 0))) {
+    return { refusal: 'purge_policy_malformed' };
+  }
+  return { policy };
 }
 /** Pump preflight: a planned purge with no trusted policy parks the job before any adapter runs. */
 export function plannedPurgeRefusal(raw: BrainEngine, phases: readonly string[]): string | null {
@@ -99,6 +115,49 @@ export function purgeDecisions(policy: RetentionPolicy): Omit<ClassRecord, 'purg
 }
 
 class PolicyChangedError extends Error {}
+
+export interface PolicyFileFingerprint { dev: number; ino: number; mtimeMs: number; ctimeMs: number; size: number; sha256: string }
+/** Identity + content of the root-owned policy file (no symlink, bounded); null when absent or unreadable. */
+export function policyFileFingerprint(path: string = OPERATOR_RETENTION_POLICY_PATH): PolicyFileFingerprint | null {
+  let fd: number | undefined;
+  try {
+    const leaf = lstatSync(path);
+    if (!leaf.isFile() || leaf.isSymbolicLink()) return null;
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const opened = fstatSync(fd);
+    if (opened.dev !== leaf.dev || opened.ino !== leaf.ino || opened.size > 64 * 1024) return null;
+    return { dev: opened.dev, ino: opened.ino, mtimeMs: opened.mtimeMs, ctimeMs: opened.ctimeMs, size: opened.size, sha256: sha256(readFileSync(fd)) };
+  } catch { return null; } finally { if (fd !== undefined) closeSync(fd); }
+}
+/**
+ * The window the LIVE root file and the owner source both grant for this class right now, bound to the
+ * file's identity (fingerprint taken before and after the validating read). null = not granted / changed.
+ */
+function liveWindow(raw: BrainEngine, dataClass: RetentionClass): { fingerprint: PolicyFileFingerprint; hours: number } | null {
+  const before = policyFileFingerprint();
+  if (!before) return null;
+  const root = inspectRetentionPolicy();
+  const after = policyFileFingerprint();
+  if (root.problem || !after || stableJson(after) !== stableJson(before)) return null;
+  const rootDecision = retentionDecision(root.policy, dataClass);
+  const owner = readProtectedRetentionPolicy(raw);
+  if ('refusal' in owner) return null;
+  const ownerDecision = purgeDecisions(owner.policy).find(d => d.dataClass === dataClass)!;
+  if (rootDecision.status !== 'approved-window' || ownerDecision.status !== 'approved-window' || rootDecision.hours !== ownerDecision.hours) return null;
+  return { fingerprint: before, hours: rootDecision.hours! };
+}
+/** Authorization, then (after the cutoff read) the re-check immediately before the DELETE: same file, same window. */
+async function deleteUnderWindow<T>(raw: BrainEngine, tx: BrainEngine, dataClass: RetentionClass, admitted: number,
+  remove: (cutoff: string) => Promise<T>): Promise<T & { cutoff: string }> {
+  assertAutomaticRetention(dataClass, admitted);
+  const granted = liveWindow(raw, dataClass);
+  if (!granted || granted.hours !== admitted) throw new PolicyChangedError();
+  const [{ cutoff }] = await tx.executeRaw<{ cutoff: string }>(`SELECT ${cutoffSql}`, [admitted]);
+  const still = liveWindow(raw, dataClass);
+  if (!still || still.hours !== admitted || stableJson(still.fingerprint) !== stableJson(granted.fingerprint)) throw new PolicyChangedError();
+  assertAutomaticRetention(dataClass, admitted); // the same delete-site assertion engine.purgeDeletedPages makes
+  return { ...(await remove(cutoff)), cutoff };
+}
 const cutoffSql = `to_char((now() - ($1::int * interval '1 hour')) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cutoff`;
 async function volunteerTable(db: BrainEngine): Promise<boolean> {
   const [t] = await db.executeRaw<{ present: boolean }>("SELECT to_regclass('context_volunteer_events') IS NOT NULL AS present");
@@ -110,12 +169,18 @@ async function volunteerAtHighWater(db: BrainEngine, sourceId: string, maxId?: s
   return { count: Number(r?.n ?? 0), maxId: maxId ?? String(r?.max ?? '0') };
 }
 
-async function purgeWindowPages(tx: BrainEngine, sourceId: string, hours: number) {
+/**
+ * The engine's own purge statement (engine.purgeDeletedPages: one `DELETE FROM pages WHERE deleted_at IS NOT
+ * NULL AND deleted_at < cutoff`, FK cascades do the rest, no other cleanup) narrowed to the bound source and a
+ * bounded batch. Victims are locked FOR UPDATE and the full predicate is repeated on the outer DELETE, so a
+ * restore that commits while the batch waits on its row lock is not deleted.
+ */
+async function purgeWindowPages(raw: BrainEngine, tx: BrainEngine, sourceId: string, hours: number) {
   const done = await withAutomaticRetention('pages', admitted => withCoordinatedWrite(tx, [sourceId], async () => {
-    assertAutomaticRetention('pages', admitted); // the same delete-site assertion engine.purgeDeletedPages makes
-    const [{ cutoff }] = await tx.executeRaw<{ cutoff: string }>(`SELECT ${cutoffSql}`, [admitted]);
-    const rows = await tx.executeRaw<{ id: number }>(`DELETE FROM pages WHERE id IN (SELECT id FROM pages WHERE source_id=$1
-      AND deleted_at IS NOT NULL AND deleted_at<$2::timestamptz ORDER BY deleted_at,id LIMIT $3) RETURNING id`, [sourceId, cutoff, PURGE_PAGE_LIMIT]);
+    const { rows, cutoff } = await deleteUnderWindow(raw, tx, 'pages', admitted, async cutoff => ({ rows: await tx.executeRaw<{ id: number }>(
+      `DELETE FROM pages WHERE id IN (SELECT id FROM pages WHERE source_id=$1 AND deleted_at IS NOT NULL AND deleted_at<$2::timestamptz
+        ORDER BY deleted_at,id LIMIT $3 FOR UPDATE)
+      AND source_id=$1 AND deleted_at IS NOT NULL AND deleted_at<$2::timestamptz RETURNING id`, [sourceId, cutoff, PURGE_PAGE_LIMIT]) }));
     const [left] = await tx.executeRaw<{ n: number }>(`SELECT count(*)::int AS n FROM pages WHERE source_id=$1
       AND deleted_at IS NOT NULL AND deleted_at<$2::timestamptz`, [sourceId, cutoff]);
     return { admitted, cutoff, purged: rows.map(r => Number(r.id)).sort((a, b) => a - b), remaining: Number(left?.n ?? 0) };
@@ -124,13 +189,13 @@ async function purgeWindowPages(tx: BrainEngine, sourceId: string, hours: number
   const { admitted: _admitted, ...window } = done;
   return window;
 }
-async function purgeWindowVolunteers(tx: BrainEngine, sourceId: string, hours: number) {
+async function purgeWindowVolunteers(raw: BrainEngine, tx: BrainEngine, sourceId: string, hours: number) {
   const done = await withAutomaticRetention('volunteer-telemetry', async admitted => {
-    assertAutomaticRetention('volunteer-telemetry', admitted);
-    const [{ cutoff }] = await tx.executeRaw<{ cutoff: string }>(`SELECT ${cutoffSql}`, [admitted]);
-    const [deleted] = await tx.executeRaw<{ n: number }>(`WITH gone AS (DELETE FROM context_volunteer_events WHERE id IN (
-        SELECT id FROM context_volunteer_events WHERE source_id=$1 AND volunteered_at<$2::timestamptz ORDER BY id LIMIT $3) RETURNING 1)
-      SELECT count(*)::int AS n FROM gone`, [sourceId, cutoff, PURGE_VOLUNTEER_LIMIT]);
+    const { deleted, cutoff } = await deleteUnderWindow(raw, tx, 'volunteer-telemetry', admitted, async cutoff => ({ deleted: (await tx.executeRaw<{ n: number }>(
+      `WITH gone AS (DELETE FROM context_volunteer_events WHERE id IN (SELECT id FROM context_volunteer_events WHERE source_id=$1
+          AND volunteered_at<$2::timestamptz ORDER BY id LIMIT $3 FOR UPDATE)
+        AND source_id=$1 AND volunteered_at<$2::timestamptz RETURNING 1)
+      SELECT count(*)::int AS n FROM gone`, [sourceId, cutoff, PURGE_VOLUNTEER_LIMIT]))[0] }));
     const [left] = await tx.executeRaw<{ n: number }>(`SELECT count(*)::int AS n FROM context_volunteer_events
       WHERE source_id=$1 AND volunteered_at<$2::timestamptz`, [sourceId, cutoff]);
     return { admitted, cutoff, purged: Number(deleted?.n ?? 0), remaining: Number(left?.n ?? 0) };
@@ -138,6 +203,12 @@ async function purgeWindowVolunteers(tx: BrainEngine, sourceId: string, hours: n
   if ('status' in done || done.admitted !== hours) throw new PolicyChangedError();
   const { admitted: _admitted, ...window } = done;
   return window;
+}
+
+/** An outcome that would not fit the artifact budget is recorded without its hold proof (`held_unproven`), never thrown. */
+export function fitPurgeOutcome(outcome: PurgeOutcome): PurgeOutcome {
+  if (Buffer.byteLength(stableJson(outcome)) <= MAX_ARTIFACT_BYTES || outcome.pages.tombstones === null) return outcome;
+  return { ...outcome, disposition: outcome.disposition === 'backlog' ? 'backlog' : 'held_unproven', pages: { ...outcome.pages, tombstones: null } };
 }
 
 export async function runProtectedPurge(raw: BrainEngine, permit: WorkerExecutionPermit, guard: PhaseFence): Promise<PhaseRunResult> {
@@ -159,7 +230,7 @@ export async function runProtectedPurge(raw: BrainEngine, permit: WorkerExecutio
       const pagesDecision = of('pages');
       let tombstones: number[] | null = null; let pagesWindow: PurgeOutcome['pages']['window'] = null;
       if (pagesDecision.status === 'approved-window') {
-        pagesWindow = await purgeWindowPages(tx, b.sourceId, pagesDecision.hours!);
+        pagesWindow = await purgeWindowPages(raw, tx, b.sourceId, pagesDecision.hours!);
         purged.set('pages', pagesWindow.purged.length);
       } else {
         const rows = await tx.executeRaw<{ id: number }>(`SELECT id FROM pages WHERE source_id=$1 AND deleted_at IS NOT NULL
@@ -170,18 +241,18 @@ export async function runProtectedPurge(raw: BrainEngine, permit: WorkerExecutio
       const volunteerDecision = of('volunteer-telemetry');
       const volunteer: PurgeOutcome['volunteer'] = { present, held: null, window: null };
       if (present && volunteerDecision.status === 'approved-window') {
-        volunteer.window = await purgeWindowVolunteers(tx, b.sourceId, volunteerDecision.hours!);
+        volunteer.window = await purgeWindowVolunteers(raw, tx, b.sourceId, volunteerDecision.hours!);
         purged.set('volunteer-telemetry', volunteer.window.purged);
       } else if (present) volunteer.held = await volunteerAtHighWater(tx, b.sourceId);
       const backlog = (pagesWindow?.remaining ?? 0) > 0 || (volunteer.window?.remaining ?? 0) > 0;
       const disposition: PurgeOutcome['disposition'] = backlog ? 'backlog'
         : pagesDecision.status === 'retention-held' && tombstones === null ? 'held_unproven'
           : pagesWindow || volunteer.window ? 'purged' : 'held';
-      const outcome: PurgeOutcome = { ...phaseHeader('purge', b), disposition,
+      const outcome = fitPurgeOutcome({ ...phaseHeader('purge', b), disposition,
         classes: decisions.map(d => ({ ...d, purged: purged.get(d.dataClass) ?? 0 })),
-        pages: { tombstones, window: pagesWindow }, volunteer };
+        pages: { tombstones, window: pagesWindow }, volunteer });
       await writePhaseArtifact(tx, b.jobId, outcomeFile('purge', b.generation), outcome);
-      return { state: 'ran', disposition };
+      return { state: 'ran', disposition: outcome.disposition };
     });
   } catch (error) {
     if (error instanceof PolicyChangedError) return { state: 'parked', reason: 'purge_policy_changed' };
@@ -218,7 +289,8 @@ export async function verifyProtectedPurge(tx: BrainEngine, b: Readonly<WorkerEx
     if (Number(n?.n ?? -1) !== kept.length) return false; // a recorded tombstone vanished under hold
   } else {
     const w = outcome.pages?.window;
-    if (!w || !ids(w.purged) || w.remaining !== 0 || typeof w.cutoff !== 'string') return false;
+    if (!w || !ids(w.purged) || w.remaining !== 0 || typeof w.cutoff !== 'string' || outcome.pages.tombstones !== null) return false;
+    if (outcome.classes.find(c => c.dataClass === 'pages')?.purged !== w.purged.length) return false;
     const [gone] = await tx.executeRaw<{ n: number }>('SELECT count(*)::int AS n FROM pages WHERE id=ANY($1::int[])', [w.purged]);
     const [older] = await tx.executeRaw<{ n: number }>(`SELECT count(*)::int AS n FROM pages WHERE source_id=$1
       AND deleted_at IS NOT NULL AND deleted_at<$2::timestamptz`, [b.sourceId, w.cutoff]);
@@ -233,6 +305,7 @@ export async function verifyProtectedPurge(tx: BrainEngine, b: Readonly<WorkerEx
     return (await volunteerAtHighWater(tx, b.sourceId, v.held.maxId)).count === v.held.count;
   }
   if (!v.window || v.held !== null || v.window.remaining !== 0) return false;
+  if (outcome.classes.find(c => c.dataClass === 'volunteer-telemetry')?.purged !== v.window.purged) return false;
   const [older] = await tx.executeRaw<{ n: number }>(`SELECT count(*)::int AS n FROM context_volunteer_events
     WHERE source_id=$1 AND volunteered_at<$2::timestamptz`, [b.sourceId, v.window.cutoff]);
   return Number(older?.n) === 0;
