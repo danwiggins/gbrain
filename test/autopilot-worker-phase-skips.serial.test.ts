@@ -313,12 +313,13 @@ test('checkoutless source, freshness plan: four no_brain_dir skips recorded with
   expect(await outcomeOf(job.id, 'synthesize', b.generation)).toBeNull();
   expect((await artifacts(job.id)).filter(n => n.includes('.outcome.')).sort()).toEqual(
     ['backlinks', 'extract', 'extract_facts', 'lint', 'recompute_emotional_weight', 'sync'].map(p => `${PHASE_ARTIFACT_PREFIX}${p}.outcome.g${b.generation}.json`));
-  // Partial proof never stamps freshness; consolidate etc. still lack a verifier.
-  expect(await sourceConfig(f.sourceId)).toEqual(before); expect(await engine.getConfig('autopilot.last_global_at')).toBe(globalBefore);
+  // With D5 composed every cycle phase has a verifier: the fully proven freshness plan stamps the source (never global).
+  const stamped = await sourceConfig(f.sourceId); expect(typeof stamped.last_source_cycle_at).toBe('string');
+  expect(stamped.last_source_cycle_at).not.toBe(before.last_source_cycle_at); expect(await engine.getConfig('autopilot.last_global_at')).toBe(globalBefore);
   expect(chatCalls).toBe(0); expect(embedCalls).toBe(0); expect(readdirSync(checkoutDir)).toEqual([]);
 }, 120_000);
 
-test('default source, whole plan: all ten skips recorded and proven; replay never re-measures; completion stamps nothing', async () => {
+test('default source, whole plan: all ten skips recorded and proven; replay never re-measures; completion stamps the source, never global', async () => {
   const f = await fixture('default');
   const { job, token, control } = await f.claim({});
   const first = await control.runPhases(job.id, token);
@@ -348,7 +349,9 @@ test('default source, whole plan: all ten skips recorded and proven; replay neve
   expect(await artifacts(job.id)).toEqual(files);
   const globalBefore = await engine.getConfig('autopilot.last_global_at'); const before = await sourceConfig('default');
   expect(await control.completeJob(job.id, token, { status: 'native_phase_completed' })).toMatchObject({ status: 'completed' });
-  expect(await engine.getConfig('autopilot.last_global_at')).toBe(globalBefore); expect(await sourceConfig('default')).toEqual(before);
+  // The default source's whole plan is fully proven too (D5 composed): it stamps the source, never global.
+  const stamped = await sourceConfig('default'); expect(typeof stamped.last_source_cycle_at).toBe('string');
+  expect(stamped.last_source_cycle_at).not.toBe(before.last_source_cycle_at); expect(await engine.getConfig('autopilot.last_global_at')).toBe(globalBefore);
   expect(chatCalls).toBe(0); expect(embedCalls).toBe(0);
 }, 120_000);
 
@@ -452,7 +455,7 @@ test('pause: the pump parks before any skip-adapter write unless every planned a
   expect((await outcomeOf(job.id, 'lint', b.generation))?.measured).toMatchObject({ gate: 'checkout', sourceLocalPath: null });
 }, 120_000);
 
-test('doctor: phase readiness lists verified vs unverified phases per protected task; freshness never stamps', async () => {
+test('doctor: phase readiness lists verified vs unverified phases per protected task; only the cycle task can stamp freshness', async () => {
   const coverage = await protectedPhaseVerifierCoverage();
   const cycle = coverage.find(c => c.task === 'autopilot-cycle')!;
   expect(cycle.verified).toEqual([...PROTECTED_PHASES]);
@@ -465,7 +468,7 @@ test('doctor: phase readiness lists verified vs unverified phases per protected 
   const running = await computeAutopilotPauseCheck(engine, { config: { engine: BACKEND } as GBrainConfig });
   expect(running).toMatchObject({ status: 'ok', message: 'autopilot: running (no pause control)' });
   expect(running.details?.phase_verifiers).toMatchObject({
-    'autopilot-cycle': { verified: [...PROTECTED_PHASES], freshness_can_stamp: false },
+    'autopilot-cycle': { verified: [...PROTECTED_PHASES], freshness_can_stamp: true }, // D5 composed: every cycle phase verified
     'autopilot-global-maintenance': { verified: [], freshness_can_stamp: false } });
   const paused = await computeAutopilotPauseCheck(engine, { config: { engine: BACKEND, autopilot: { pause: {
     paused: true, reason: 'engine-cutover', since: SINCE, allow_phases: [] } } } as unknown as GBrainConfig });

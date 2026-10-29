@@ -266,9 +266,10 @@ test('recompute_emotional_weight: bound-source only, idempotent, no provider cal
   expect(await outcomeOf(second.id, 'recompute_emotional_weight')).toMatchObject({ disposition: 'complete', evaluated: 3, updated: 0 });
   const b2 = await bindingOf(second.id);
   expect(await verifyPhase('recompute_emotional_weight', b2)).toBe(true);
-  // Every source-freshness phase of this plan is now proven, yet completion still stamps nothing:
-  // the required set is every cycle phase, and consolidate etc. have no verifier.
-  expect(await sourceConfig(f.sourceId)).toEqual(before); expect(await engine.getConfig('autopilot.last_global_at')).toBe(globalBefore);
+  // With D5 composed every cycle phase has a verifier: a fully proven source plan stamps source-cycle freshness
+  // (never global: autopilot-global-maintenance has no adapter path).
+  const stamped = await sourceConfig(f.sourceId); expect(typeof stamped.last_source_cycle_at).toBe('string');
+  expect(stamped.last_source_cycle_at).not.toBe(before.last_source_cycle_at); expect(await engine.getConfig('autopilot.last_global_at')).toBe(globalBefore);
   // The verifier's statement bound never outlives it: the same transaction keeps its own timeout.
   await engine.transaction(async tx => {
     await tx.executeRaw("SELECT set_config('statement_timeout','0',true)");

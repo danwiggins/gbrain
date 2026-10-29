@@ -273,8 +273,9 @@ test('the writer guard refuses the legacy destructive reconcile; the protected a
   // A fence that cannot be projected losslessly preserves its existing index.
   expect(await factsOf(f.sourceId, 'people/malformed')).toEqual([{ row_num: 3, fact: 'Untouched legacy index row', source: 's', expired: false }]);
   expect(d1Artifacts(await artifacts(job.id))).toEqual([`${PHASE_ARTIFACT_PREFIX}extract_facts.outcome.g1.json`]);
-  // Phase proof alone never claims the whole configured cycle: no freshness stamp.
-  expect(await sourceConfig(f.sourceId)).toEqual(before); expect(await engine.getConfig('autopilot.last_global_at')).toBe(globalBefore);
+  // With D5 composed every cycle phase has a verifier: the fully proven freshness plan stamps the source (never global).
+  const stamped = await sourceConfig(f.sourceId); expect(typeof stamped.last_source_cycle_at).toBe('string');
+  expect(stamped.last_source_cycle_at).not.toBe(before.last_source_cycle_at); expect(await engine.getConfig('autopilot.last_global_at')).toBe(globalBefore);
   expect(chatCalls).toBe(0); expect(embedCalls).toBe(0);
   // The page is repaired (row 2) without re-opening row 1's index-side bound.
   expect(await factsOf(f.sourceId, 'people/db-bounded')).toEqual([
