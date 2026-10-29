@@ -394,7 +394,9 @@ describe('E2 round 1: sink caps, latch, shutdown flush, disconnect', () => {
       expect(JSON.stringify(warn.mock.calls)).not.toContain('synthetic-secret');
     } finally { warn.mockRestore(); _resetTrackRetrievalCacheForTests(); }
   });
+});
 
+describe('E2: persistenceEngine call-site scope (structural)', () => {
   test('persistenceEngine( is called only at the reviewed call sites', () => {
     // A new caller unwraps the deployment facade: review it, then add it here.
     const expected: Record<string, number> = {

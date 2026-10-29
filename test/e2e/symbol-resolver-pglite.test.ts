@@ -269,6 +269,22 @@ describe('E2: the legacy resolver writes exclusively (owner decision 2026-10-29)
     expect(expanded.map(c => c.chunk_id)).toContain(target);
   });
 
+  test('a torn edge is cleaned only when its chunk is walked again (no backfill sweep)', async () => {
+    await registerSource(engine, 'source-a');
+    const page = await insertCodePage(engine, 'source-a', 'src/fresh.ts');
+    const caller = await insertChunk(engine, page, 0, 'caller', 'function');
+    const parse = await insertChunk(engine, page, 1, 'parse', 'function');
+    await engine.executeRaw('UPDATE content_chunks SET edges_backfilled_at = NOW()', []);
+    const torn = await insertEdge(engine, caller, 'parse', 'source-a', { resolved_chunk_id: parse, ambiguous: true, candidates: [parse] });
+    expect((await resolveSymbolEdgesIncremental(engine, { sourceId: 'source-a' })).chunks_walked).toBe(0);
+    expect(Object.keys(await metaById(torn)).sort()).toEqual(['ambiguous', 'candidates', 'resolved_chunk_id']);
+    await engine.executeRaw('UPDATE content_chunks SET edges_backfilled_at = NULL WHERE id = $1', [caller]);
+    await resolveSymbolEdgesIncremental(engine, { sourceId: 'source-a' });
+    expect(await metaById(torn)).toEqual({ resolved_chunk_id: parse });
+  });
+});
+
+describe('E2: resolution-key writer scope (structural)', () => {
   test('only the symbol resolver writes resolution keys (cross-file passes never persist them)', () => {
     const { readFileSync, readdirSync, statSync } = require('node:fs') as typeof import('node:fs');
     const { join } = require('node:path') as typeof import('node:path');
@@ -284,20 +300,6 @@ describe('E2: the legacy resolver writes exclusively (owner decision 2026-10-29)
     walk('src');
     // symbol-resolver: the writer; worker-phase-derived: the verifier (reads); cycle.ts: a comment.
     expect(hits.sort()).toEqual(['src/core/autopilot-service/worker-phase-derived.ts', 'src/core/chunkers/symbol-resolver.ts', 'src/core/cycle.ts']);
-  });
-
-  test('a torn edge is cleaned only when its chunk is walked again (no backfill sweep)', async () => {
-    await registerSource(engine, 'source-a');
-    const page = await insertCodePage(engine, 'source-a', 'src/fresh.ts');
-    const caller = await insertChunk(engine, page, 0, 'caller', 'function');
-    const parse = await insertChunk(engine, page, 1, 'parse', 'function');
-    await engine.executeRaw('UPDATE content_chunks SET edges_backfilled_at = NOW()', []);
-    const torn = await insertEdge(engine, caller, 'parse', 'source-a', { resolved_chunk_id: parse, ambiguous: true, candidates: [parse] });
-    expect((await resolveSymbolEdgesIncremental(engine, { sourceId: 'source-a' })).chunks_walked).toBe(0);
-    expect(Object.keys(await metaById(torn)).sort()).toEqual(['ambiguous', 'candidates', 'resolved_chunk_id']);
-    await engine.executeRaw('UPDATE content_chunks SET edges_backfilled_at = NULL WHERE id = $1', [caller]);
-    await resolveSymbolEdgesIncremental(engine, { sourceId: 'source-a' });
-    expect(await metaById(torn)).toEqual({ resolved_chunk_id: parse });
   });
 });
 
