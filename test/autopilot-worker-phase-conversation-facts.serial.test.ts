@@ -39,6 +39,8 @@ import { disposePersistenceConsumer, persistenceConsumerStatus } from '../src/co
 import { withCoordinatedWrite } from '../src/core/persistence/context.ts';
 import { registerLocalWriter } from '../src/core/persistence/identity.ts';
 import { admitWrite } from '../src/core/persistence/journal.ts';
+import { CONVERSATION_ROW_BASE } from '../src/core/persistence/conversation-facts-publication.ts';
+import { extractFactsFromTurnWithOutcome, FrozenFactsRequestError } from '../src/core/facts/extract.ts';
 import { MinionWorker } from '../src/core/minions/worker.ts';
 import { registerBuiltinHandlers } from '../src/commands/jobs.ts';
 import { runPhaseConversationFactsBackfill } from '../src/core/cycle/conversation-facts-backfill.ts';
@@ -59,6 +61,7 @@ const pauseOf = (allow_phases: string[]) => resolveAutopilotPause({ engine: BACK
   autopilot: { pause: { paused: true, reason: 'engine-cutover', since: SINCE, allow_phases } } } as unknown as GBrainConfig);
 
 let engine: BrainEngine; let provider: GBrainOAuthProvider; let brainId: string; let dims = 0;
+const OTHER = `cfb-other-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
 const bearers = new Map<string, string>();
 const config = { engine: BACKEND } as unknown as GBrainConfig & Record<string, unknown>;
 let chatCalls = 0; let embedCalls = 0; let lastDaemonError: unknown;
@@ -105,6 +108,7 @@ beforeAll(async () => {
   }) as never);
   await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
   await engine.executeRaw("UPDATE sources SET local_path=NULL WHERE id='default'");
+  await engine.executeRaw('INSERT INTO sources(id,name) VALUES($1,$1)', [OTHER]);
   await registerLocalWriter(engine, 'cli');
   await engine.executeRaw('UPDATE persistence_brain SET enabled=true WHERE singleton=1');
   await engine.setConfig('models.chat', MODEL);
@@ -125,8 +129,11 @@ afterAll(async () => {
   try { await disposePersistenceConsumer(engine); } catch (error) { step(`dispose failed: ${String(error)}`); }
   try {
     step('reset default source'); await resetDefault();
-    await engine.executeRaw("DELETE FROM config WHERE key LIKE 'cycle.conversation_facts_backfill.%' OR key IN ('cycle.propose_takes.enabled','models.chat','facts.extraction_model','facts.extraction_enabled')");
+    await engine.executeRaw("DELETE FROM config WHERE key LIKE 'cycle.conversation_facts_backfill.%' OR key IN ('cycle.propose_takes.enabled','models.chat','facts.extraction_model','facts.extraction_enabled','facts.extraction_prompt_appendix')");
     step('disable writer guard'); await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
+    await engine.executeRaw('DELETE FROM facts WHERE source_id=$1', [OTHER]);
+    await engine.executeRaw('DELETE FROM pages WHERE source_id=$1', [OTHER]);
+    await engine.executeRaw('DELETE FROM sources WHERE id=$1', [OTHER]);
     const clients = [...bearers.keys()];
     await engine.executeRaw('DELETE FROM oauth_tokens WHERE client_id=ANY($1::text[])', [clients]);
     await engine.executeRaw('DELETE FROM oauth_clients WHERE client_id=ANY($1::text[])', [clients]);
@@ -152,7 +159,8 @@ beforeEach(async () => {
   await resetDefault();
   chatCalls = 0; embedCalls = 0; onChat = null; failTransport = false; guardSeen.length = 0; chatInputs.length = 0;
   process.env.GBRAIN_SCHEMA_PACK = NO_PACK_PHASES;
-  await engine.executeRaw("DELETE FROM config WHERE key LIKE 'cycle.conversation_facts_backfill.%' OR key='facts.extraction_enabled'");
+  await engine.executeRaw("DELETE FROM config WHERE key LIKE 'cycle.conversation_facts_backfill.%' OR key IN ('facts.extraction_enabled','facts.extraction_prompt_appendix')");
+  await coordinated(OTHER, async tx => { await tx.executeRaw('DELETE FROM facts WHERE source_id=$1', [OTHER]); await tx.executeRaw('DELETE FROM pages WHERE source_id=$1', [OTHER]); });
   await engine.setConfig('cycle.propose_takes.enabled', 'false');
   await engine.setConfig(ENABLED, 'true'); // production: enabled=true, types key absent
 });
@@ -258,14 +266,14 @@ test('the native backfill is refused by the writer guard; the protected adapter 
   expect(guardSeen).toEqual([true, true]);
   const sent = chatInputs.join('\n');
   for (const secret of ['SECRET-PRIVATE-ROW', 'SECRET-PRIVATE-PAGE', 'SECRET-EMAIL']) expect(sent).not.toContain(secret);
-  // The page's indexed fence row (row 1, extract_facts) keeps its number; this command's rows follow it.
+  // The page's indexed fence row (row 1, extract_facts) keeps its number; this command's rows use the disjoint high range.
   const all = await factsOf('meetings/2024-03-15');
   expect(all.map(r => [r.row_num, r.fact])).toContainEqual([1, 'SECRET-PRIVATE-ROW']);
   const facts = all.filter(r => r.source.startsWith(PER_SEGMENT_SOURCE_PREFIX));
   expect(facts.map(r => [r.row_num, r.fact, r.source])).toEqual([
-    [2, 'The synthetic cohort renews annually', PER_SEGMENT_SOURCE_PREFIX],
-    [3, 'The synthetic launch moved to May', PER_SEGMENT_SOURCE_PREFIX],
-    [4, 'EXTRACTION_COMPLETE', TERMINAL_AUDIT_SOURCE],
+    [CONVERSATION_ROW_BASE, 'The synthetic cohort renews annually', PER_SEGMENT_SOURCE_PREFIX],
+    [CONVERSATION_ROW_BASE + 1, 'The synthetic launch moved to May', PER_SEGMENT_SOURCE_PREFIX],
+    [CONVERSATION_ROW_BASE + 2, 'EXTRACTION_COMPLETE', TERMINAL_AUDIT_SOURCE],
   ]);
   // Original provenance: segment start as valid_from, the native session, private by default, embeddings frozen.
   expect(new Date(facts[0].valid_from).toISOString()).toBe('2024-03-15T09:00:00.000Z');
@@ -454,6 +462,13 @@ test('conversation_facts_v1 is admitted only inside its protected scope; the per
   await expect(cfbAttemptGuard(1000, 1, overrides)({ operation: 'x', kind: 'chat', model: 'anthropic:claude-synthetic-unpriced-9', maxOutputTokens: 100 }))
     .rejects.toMatchObject({ code: 'budget_exhausted' });
   expect(ledger.chat).toBe(3);
+  // Bound to the frozen request: its model and one of its two output caps; nothing else, at any price.
+  const frozen = cfbAttemptGuard(1000, 10, overrides, undefined, { model: MODEL, maxTokens: 100, embeddingModel: 'openai:text-embedding-3-large' });
+  await frozen({ operation: 'x', kind: 'chat', model: MODEL, maxOutputTokens: 200 });
+  await expect(frozen({ operation: 'x', kind: 'chat', model: MODEL, maxOutputTokens: 150 })).rejects.toMatchObject({ code: 'budget_exhausted' });
+  await expect(frozen({ operation: 'x', kind: 'chat', model: 'anthropic:claude-sonnet-4-6', maxOutputTokens: 100 })).rejects.toMatchObject({ code: 'budget_exhausted' });
+  await expect(frozen({ operation: 'x', kind: 'embedding', model: 'openai:text-embedding-3-small', maxOutputTokens: 0 })).rejects.toMatchObject({ code: 'budget_exhausted' });
+  await frozen({ operation: 'x', kind: 'embedding', model: 'openai:text-embedding-3-large', maxOutputTokens: 0 });
 }, 60_000);
 
 /** Steal the default source's cycle lock from inside a native write (fires after the writer's own fence check). */
@@ -555,3 +570,83 @@ test('fencing: a takeover right after the pre-call heartbeat is refused by the f
     await engine.executeRaw('DROP TABLE IF EXISTS d5_test_once');
   }
 }, 120_000);
+
+/** Run `body` (plpgsql) once per matching row of `table` inside the writer's own transaction. */
+async function withTrigger(table: string, when: string, body: string, fn: () => Promise<void>) {
+  await engine.executeRaw(`CREATE OR REPLACE FUNCTION d5_test_hook() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN ${body} RETURN NEW; END $fn$`);
+  await engine.executeRaw(`CREATE TRIGGER d5_test_hook AFTER INSERT ON ${table} FOR EACH ROW WHEN (${when}) EXECUTE FUNCTION d5_test_hook()`);
+  try { await fn(); } finally {
+    await engine.executeRaw(`DROP TRIGGER IF EXISTS d5_test_hook ON ${table}`);
+    await engine.executeRaw('DROP FUNCTION IF EXISTS d5_test_hook()');
+  }
+}
+
+test('frozen request: an appendix enlarged after the marker commits is refused before dispatch (no call, attempt resolved at zero)', async () => {
+  await seedPage('meetings/a', 'meeting', MEETING);
+  const f = await fixture();
+  const job = await f.claim('lease-a');
+  await withTrigger('minion_attachments', "NEW.filename LIKE '%conversation_facts_backfill.attempt-%'",
+    "INSERT INTO config(key,value) VALUES('facts.extraction_prompt_appendix', repeat('APPENDIX-GROWN ', 2000)) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value;",
+    async () => { expect(await f.control.runPhases(job.id, 'lease-a')).toMatchObject({ state: 'completed' }); });
+  expect(chatCalls).toBe(0);
+  expect(await readPhaseArtifact(engine, job.id, artifactFile(PHASE, 'seg-0-0'))).toMatchObject({ state: 'settings_changed', spendUsd: 0 });
+  expect(await engine.executeRaw("SELECT 1 FROM extract_atoms_transcript_state WHERE source_id='default' AND file_path LIKE 'gbrain-protected-cfb-attempt:%'")).toEqual([]);
+  const [spend] = await engine.executeRaw<{ cents: string | null }>('SELECT sum(spend_cents)::text AS cents FROM mcp_spend_log WHERE client_id=$1', [f.client.clientId]);
+  expect(Number(spend.cents ?? 0)).toBe(0);
+  expect(await outcomeOf(job.id)).toMatchObject({ disposition: 'backlog', published: 0 });
+  // The extractor executes only the frozen policy and refuses a request that no longer has the disclosed digest.
+  await expect(extractFactsFromTurnWithOutcome({ turnText: 'Alice: renewal', source: PER_SEGMENT_SOURCE_PREFIX, engine,
+    frozenRequest: { policy: { model: MODEL, maxTokens: 4000, promptAppendix: null, junkFilter: true }, digest: 'not-the-digest' } }))
+    .rejects.toBeInstanceOf(FrozenFactsRequestError);
+  expect(chatCalls).toBe(0);
+}, 120_000);
+
+test('a canonical fence row carrying the command provenance is preserved; only derived rows are replaced; other sources are never planned', async () => {
+  const fence = `<!--- gbrain:facts:begin -->
+| # | claim | kind | confidence | visibility | notability | valid_from | valid_until | source | context |
+|---|-------|------|------------|------------|------------|------------|-------------|--------|---------|
+| 1 | Promoted synthetic claim | fact | 1.0 | world | high | 2024-03-15 |  | cli:extract-conversation-facts |  |
+<!--- gbrain:facts:end -->`;
+  await seedPage('meetings/a', 'meeting', `${MEETING}\n\n${fence}\n`);
+  // Its index row, as fence publication writes it (authored source kept verbatim), plus a derived row from an older run.
+  await coordinated('default', tx => tx.insertFacts([
+    { fact: 'Promoted synthetic claim', kind: 'fact', visibility: 'world', source: PER_SEGMENT_SOURCE_PREFIX, row_num: 1, source_markdown_slug: 'meetings/a' },
+    { fact: 'old derived fact', kind: 'fact', source: PER_SEGMENT_SOURCE_PREFIX, source_session: 'x', row_num: 7, source_markdown_slug: 'meetings/a' },
+  ], { source_id: 'default' }));
+  await coordinated(OTHER, tx => tx.putPage('meetings/other-source', { type: 'meeting', title: 'x', compiled_truth: MEETING, timeline: '', frontmatter: {} }, { sourceId: OTHER }));
+  const f = await fixture();
+  const job = await f.claim('lease-a');
+  expect(await f.control.runPhases(job.id, 'lease-a')).toMatchObject({ state: 'completed' });
+  const plan = await readPhaseArtifact<Record<string, any>>(engine, job.id, artifactFile(PHASE, 'plan'));
+  expect(plan!.items.map((i: { slug: string }) => i.slug)).toEqual(['meetings/a']);
+  expect(plan!.truncated).toBe(false);
+  const rows = (await factsOf('meetings/a')).map(r => [r.row_num, r.fact]);
+  expect(rows).toContainEqual([1, 'Promoted synthetic claim']);
+  expect(rows.map(r => r[1])).not.toContain('old derived fact');
+  expect(await outcomeOf(job.id)).toMatchObject({ disposition: 'complete', published: 1 });
+  expect(await verify(await bindingOf(job.id))).toBe(true);
+}, 120_000);
+
+test('coordinator path: a page made private (same revision) or edited after admission is refused at publication; nothing is written', async () => {
+  await seedPage('meetings/a', 'meeting', MEETING);
+  const f = await fixture();
+  const flip = `PERFORM set_config('gbrain.write_sources','["default"]',true);
+    UPDATE pages SET frontmatter=frontmatter || '{"visibility":"private"}'::jsonb WHERE source_id='default' AND slug='meetings/a';`;
+  const job = await f.claim('lease-a');
+  await withTrigger('persistence_requests', "NEW.operation='extract_facts'", flip,
+    async () => { expect(await f.control.runPhases(job.id, 'lease-a')).toMatchObject({ state: 'completed' }); });
+  const [req] = await engine.executeRaw<{ state: string; error_code: string | null }>('SELECT state,error_code FROM persistence_requests WHERE principal_id=$1', [f.client.clientId]);
+  expect(req.state === 'failed' || req.state === 'conflict').toBe(true);
+  expect(await factsOf('meetings/a')).toEqual([]);
+  expect(await readPhaseArtifact(engine, job.id, artifactFile(PHASE, 'page-0'))).toMatchObject({ state: 'publication_failed' });
+  // A revision-changing edit between admission and apply: the coordinator's page CAS refuses it.
+  await resetDefault(); await seedPage('meetings/b', 'meeting', MEETING);
+  const edit = `PERFORM set_config('gbrain.write_sources','["default"]',true);
+    UPDATE pages SET knowledge_revision=gen_random_uuid() WHERE source_id='default' AND slug='meetings/b';`;
+  const second = await f.claim('lease-b');
+  await withTrigger('persistence_requests', "NEW.operation='extract_facts'", edit,
+    async () => { expect(await f.control.runPhases(second.id, 'lease-b')).toMatchObject({ state: 'completed' }); });
+  const [req2] = await engine.executeRaw<{ state: string }>("SELECT state FROM persistence_requests WHERE principal_id=$1 AND slug='meetings/b'", [f.client.clientId]);
+  expect(req2.state === 'failed' || req2.state === 'conflict').toBe(true);
+  expect(await factsOf('meetings/b')).toEqual([]);
+}, 180_000);

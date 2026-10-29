@@ -942,9 +942,8 @@ NEW `last_source_cycle_at`, and one corrupted outcome means no stamp.
   re-binds it to its protected job (client, source, request, planned slug),
   re-checks the kill switch, page identity, privacy and version token, and in
   the coordinator's transaction (page CAS) replaces this command's own rows for
-  the page with the frozen facts and the terminal / non-extractable row,
-  numbered after any rows other writers own on the page (fix for the native
-  collision). The page record and the native checkpoint entry commit fenced
+  the page with the frozen facts and the terminal / non-extractable row
+  (ownership and numbering: see below). The page record and the native checkpoint entry commit fenced
   together; the extract rollup with the outcome.
 - Verifier: re-proves every planned page: its published record, the
   committed receipt whose digest equals the intent REBUILT from the frozen plan
@@ -952,6 +951,26 @@ NEW `last_source_cycle_at`, and one corrupted outcome means no stamp.
   checkpoint entry; then re-measures the window under the CURRENT settings (a
   widened `types` key is unfinished work). A pending receipt parks; a
   contradicted record is `phase_integrity`.
+- Frozen request (review round 1): the plan freezes the extraction policy
+  (model, token cap, prompt appendix, junk filter) and the embedding model and
+  dimension. The gate compares that digest (and re-runs the dimension check);
+  right before dispatch the live policy is re-read and any change is refused
+  with no call (attempt resolved at zero). The extractor executes the FROZEN
+  policy (`frozenRequest`, no config re-read) and refuses unless the request it
+  builds has the disclosed digest; every retry derives from that request (the
+  malformed retry resends the same system plus a fixed reminder and the same
+  user content; the estimate counts the reminder bytes). The guard admits only
+  the frozen chat model at its two output caps and the frozen embedding model.
+  Entity resolution of extracted facts is DB-only (aliases, trigram fuzzy).
+- Ownership at publication: this command's rows are numbered from
+  `CONVERSATION_ROW_BASE` (1e9), disjoint from any facts fence on the page now
+  or after it grows. A row is "own" only if it carries the command provenance
+  AND is not a row (row_num + claim) of the page's CURRENT canonical facts
+  fence, read under the coordinator's page CAS; an authored or promoted fence
+  row with that provenance is preserved.
+- The preparer re-binds each request to the intent REBUILT from its job's
+  frozen plan and segment records (job, client, source, page, revision,
+  version token, facts: exact digest).
 - Not migrated: the `facts.conversation` receipt page (as D1/D4), sidecar
   reads, the LLM parse fallback.
 
@@ -969,9 +988,11 @@ NEW `last_source_cycle_at`, and one corrupted outcome means no stamp.
 
 - More than `CFB_WINDOW_LIMIT` (5,000) candidate pages without a fresh outcome
   never verifies (no cross-job cursor), like D1/D4.
-- A page failing deterministically (refusal, truncation, malformed output)
-  re-extracts every segment in each later job (native behaviour), bounded only
-  by the per-job cap.
+- A page failing deterministically (refusal, truncation, malformed output),
+  and a page whose publication failed, re-extracts and re-pays every segment in
+  each later job (native behaviour), bounded only by the per-job cap. Reusing
+  another job's frozen facts while the version token is unchanged would need a
+  cross-job record lookup; not built.
 - Attempt counters reuse `extract_atoms_transcript_state` under
   `gbrain-protected-cfb-attempt:` (no cleanup after an edit, as D1/D4).
   Operator clear after checking provider billing: `DELETE FROM

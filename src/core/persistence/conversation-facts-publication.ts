@@ -22,14 +22,19 @@ import type { GBrainConfig } from '../config.ts';
 import { OperationError, type AuthInfo, type OperationContext } from '../ops/contract.ts';
 import { digest, requireUuid } from './digest.ts';
 import type { PreparedMutation } from './coordinator.ts';
+import { parseFactsFence } from '../facts-fence.ts';
 import type { WriteRequest } from './model.ts';
 
 export const CONVERSATION_FACTS_OPERATION = 'extract_facts';
 export const CONVERSATION_FACTS_KIND = 'conversation_facts_v1';
 /** Every row this command owns for a page starts with this source (segments, terminal, non-extractable). */
 export const CONVERSATION_FACTS_SOURCE_PREFIX = 'cli:extract-conversation-facts';
-/** Reserved phase-artifact plan file the preparer re-binds against (worker-phase-conversation-facts.ts writes it). */
-export const CONVERSATION_FACTS_PLAN_FILE = '.gbrain-autopilot-phase-v1.conversation_facts_backfill.plan.json';
+/**
+ * Published rows are numbered from this fixed base: disjoint from any facts
+ * fence on the page (fence rows are small page-local numbers, now or after the
+ * fence grows), so neither writer's rows can collide with the other's.
+ */
+export const CONVERSATION_ROW_BASE = 1_000_000_000;
 
 /** JSON-exact frozen fact row (dates as ISO strings, embedding as numbers). */
 export interface FrozenConversationFact {
@@ -143,18 +148,18 @@ export async function admitConversationFacts(raw: BrainEngine, auth: AuthInfo, r
   return waitForWrite(engine, row, config, waitMs);
 }
 
-interface JobRow { name: string; submission_authority: Record<string, unknown> | null; }
-/** The request is still bound to its original protected job, client, source and planned page. */
-async function assertJobBinding(db: Pick<BrainEngine, 'executeRaw'>, row: WriteRequest, intent: ConversationFactsIntent): Promise<void> {
-  const [job] = await db.executeRaw<JobRow>('SELECT name,submission_authority FROM minion_jobs WHERE id=$1', [intent.job.jobId]);
+interface JobRow { id: number; name: string; queue: string; submission_authority: Record<string, unknown> | null; }
+/** The request is exactly what its protected job's frozen plan and segment records rebuild (job, client, source, page, revision, token, facts). */
+async function assertJobBinding(db: BrainEngine, row: WriteRequest, intent: ConversationFactsIntent): Promise<void> {
+  const [job] = await db.executeRaw<JobRow>('SELECT id,name,queue,submission_authority FROM minion_jobs WHERE id=$1', [intent.job.jobId]);
   const a = job?.submission_authority;
   if (!job || job.name !== 'autopilot-cycle' || !a || a.requestId !== intent.job.requestId || a.clientId !== row.principal_id
     || a.sourceId !== row.source_id || a.sourceIncarnation !== row.source_incarnation) return fail();
-  const [plan] = await db.executeRaw<{ content: Uint8Array | null }>('SELECT content FROM minion_attachments WHERE job_id=$1 AND filename=$2',
-    [intent.job.jobId, CONVERSATION_FACTS_PLAN_FILE]);
-  let items: Array<{ ordinal: number; slug: string }> = [];
-  try { items = JSON.parse(Buffer.from(plan!.content!).toString('utf8')).items; } catch { return fail(); }
-  if (!Array.isArray(items) || items[intent.job.ordinal]?.slug !== intent.slug) return fail();
+  const { rebuildCfbIntent } = await import('../autopilot-service/worker-phase-conversation-facts.ts');
+  const rebuilt = await rebuildCfbIntent(db, { jobId: Number(job.id), requestId: String(a.requestId), task: job.name, queue: job.queue,
+    clientId: String(a.clientId), sourceId: String(a.sourceId), sourceIncarnation: String(a.sourceIncarnation), inputDigest: String(a.inputDigest),
+    policyDigest: '', generation: '', deadlineAtMs: null }, intent.job.ordinal);
+  if (!rebuilt || conversationFactsIntentDigest(rebuilt) !== row.digest) return fail();
 }
 
 /** Coordinator preparer: validation outside the publication lock, then one DB-only atomic replace. */
@@ -177,12 +182,15 @@ export async function prepareConversationFactsMutation(engine: BrainEngine, row:
   };
   await check(engine);
   return { observedRevision: intent.expected_revision, noop: true, validate: check, apply: async tx => {
-    const [{ n }] = await tx.executeRaw<{ n: number | string }>(`WITH del AS (DELETE FROM facts WHERE source_id=$1 AND source_markdown_slug=$2
-      AND source LIKE $3 RETURNING 1) SELECT count(*)::int AS n FROM del`, [intent.source_id, intent.slug, `${CONVERSATION_FACTS_SOURCE_PREFIX}%`]);
-    // Rows other writers own on this page (an indexed facts fence) keep their numbers: this command's rows follow them.
-    const [{ base }] = await tx.executeRaw<{ base: number | string }>(`SELECT COALESCE(MAX(row_num),-1)+1 AS base FROM facts
-      WHERE source_id=$1 AND source_markdown_slug=$2 AND row_num IS NOT NULL`, [intent.source_id, intent.slug]);
-    const offset = Number(base);
+    // Own rows = this command's provenance AND not a row of the page's CURRENT canonical facts fence (read under the
+    // coordinator's page CAS): an authored or promoted fence row carrying the same provenance is canonical, never deleted.
+    const page = await tx.readPageSnapshot(intent.slug, { sourceId: intent.source_id });
+    const fence = new Map(parseFactsFence(page?.page.compiled_truth ?? '').facts.map(f => [f.rowNum, f.claim]));
+    const candidates = await tx.executeRaw<{ id: number; row_num: number | null; fact: string }>(`SELECT id,row_num,fact FROM facts
+      WHERE source_id=$1 AND source_markdown_slug=$2 AND source LIKE $3`, [intent.source_id, intent.slug, `${CONVERSATION_FACTS_SOURCE_PREFIX}%`]);
+    const own = candidates.filter(r => r.row_num === null || fence.get(Number(r.row_num)) !== r.fact).map(r => Number(r.id));
+    if (own.length) await tx.executeRaw('DELETE FROM facts WHERE id=ANY($1::bigint[]) AND source_id=$2', [own, intent.source_id]);
+    const n = own.length; const offset = CONVERSATION_ROW_BASE;
     const rows = [...intent.facts, intent.audit].map(f => nativeConversationFact({ ...f, row_num: f.row_num + offset }, intent.slug));
     const inserted = await tx.insertFacts(rows, { source_id: intent.source_id }); // gbrain-allow-direct-insert: exact protected journaled conversation backfill (native per-page replace), coordinator publication transaction
     if (inserted.ids.length !== rows.length) throw new OperationError('storage_error', 'The conversation facts were not all indexed.');

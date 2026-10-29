@@ -208,6 +208,17 @@ export interface ExtractInput {
     allowed: readonly FactNotability[];
     invalid: 'drop';
   };
+  /**
+   * Protected callers only: execute EXACTLY this frozen request policy (no
+   * config re-read of model, token cap, appendix or junk filter) and refuse,
+   * before any dispatch, unless the request built from it has this digest.
+   */
+  frozenRequest?: { policy: FactsRequestPolicy; digest: string };
+}
+
+/** The frozen request no longer builds the disclosed digest: nothing was sent. */
+export class FrozenFactsRequestError extends Error {
+  constructor() { super('[facts-extract] the frozen extraction request changed before dispatch; nothing was sent'); this.name = 'FrozenFactsRequestError'; }
 }
 
 /** A pre-INSERT fact ready for the engine.insertFact path. */
@@ -542,8 +553,9 @@ export async function extractFactsFromTurnWithOutcome(
   // When the caller (the backstop availability gate) already resolved the
   // model, honor it — resolving again costs up to 3 engine.getConfig
   // round-trips per gated page write.
-  const model = input.model ?? await getFactsExtractionModel(input.engine);
-  const maxTokens = await getFactsExtractionMaxTokens(input.engine);
+  const frozen = input.frozenRequest;
+  const model = frozen ? frozen.policy.model : input.model ?? await getFactsExtractionModel(input.engine);
+  const maxTokens = frozen ? frozen.policy.maxTokens : await getFactsExtractionMaxTokens(input.engine);
 
   if (!isAvailable('chat', model)) {
     // No servable chat model → no extraction. Caller still inserts facts via
@@ -558,12 +570,14 @@ export async function extractFactsFromTurnWithOutcome(
   // because those reuse `extractorSystem`. Read AFTER the availability gate —
   // a chat_unavailable early return must not pay config round-trips (#4298
   // resolved the model/gate ordering; these reads sit behind it).
-  const [promptAppendix, junkFilterOn] = await Promise.all([
+  const [promptAppendix, junkFilterOn] = frozen ? [frozen.policy.promptAppendix, frozen.policy.junkFilter] : await Promise.all([
     getFactsExtractionPromptAppendix(input.engine),
     isJunkFilterEnabled(input.engine),
   ]);
   const request = requestFromTurn(input, { model, maxTokens, promptAppendix, junkFilter: junkFilterOn }, turn);
   if (request.disposition !== 'provider') throw new Error('Prepared extraction turn unexpectedly changed.');
+  // Every attempt below (call, truncation retry, malformed retry) is derived from this digest-checked request.
+  if (frozen && digest(request) !== frozen.digest) throw new FrozenFactsRequestError();
   const { cap } = request;
   const responses: FactsResponseMetadata[] = [];
   const recordResponse = (response: ChatResult, tokens: number, malformedRetry = false) => {
