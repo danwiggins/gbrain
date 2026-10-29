@@ -506,6 +506,11 @@ test('calibration_profile: under 5 resolved is a measured skip; at 5 ONE row per
   expect(await spendOf(f.client.clientId, 'calibration_profile')).toBeGreaterThan(0);
   const b = await bindingOf(warm.id);
   expect(await verifyPhase('calibration_profile', b)).toBe(true);
+  // A take on a normalized-private page is not part of the digest: editing it leaves the proof standing.
+  expect(await inRollback(async tx => withCoordinatedWrite(tx, ['default'], async () => {
+    await tx.executeRaw("UPDATE takes SET weight=0.9 WHERE claim='SECRET-CASE-PRIVATE-RESOLVED call'");
+    return verifyProtectedPhase('calibration_profile', tx, b, engine);
+  }))).toBe(true);
   // A tampered row contradicts the record; a removed index row is not proven.
   await expect(inRollback(async tx => { await tx.executeRaw("UPDATE calibration_profiles SET pattern_statements=ARRAY['edited'] WHERE id=$1", [profile.id]);
     return verifyProtectedPhase('calibration_profile', tx, b, engine); })).rejects.toMatchObject({ code: 'phase_integrity' });
@@ -724,14 +729,30 @@ test('grade_takes: the window holds only takes needing a call (signature misses,
   expect(await outcomeOf(second.id, 'grade_takes')).toMatchObject({ disposition: 'complete', planned: 1, verdicts: 1 });
   expect(await verdicts()).toHaveLength(51); expect(chatCalls).toBe(51);
   expect(await verifyPhase('grade_takes', await bindingOf(second.id))).toBe(true);
-  // New evidence for take 51 only: its current-signature miss enters the window ahead of 50 older cache hits.
+  // New evidence for take 51 only, while 50 never-graded takes compete: its current-signature miss is first in the window.
   await publish('notes/zeppelin', '# Zeppelin\n\nZeppelin fleet expanded twice.');
+  await publish('notes/fresh', `# Fresh\n\n${takesFence(Array.from({ length: 50 }, (_, i) =>
+    `| ${i + 1} | Synthetic sprocket view ${i + 1} | bet | world | 0.6 | ${OLD} | s |`).join('\n'))}\n`);
   expect(await verifyPhase('grade_takes', await bindingOf(second.id))).toBe(false);
   const third = await f.schedule();
   await runWorker(f.control, third.id, 60_000);
-  expect(await outcomeOf(third.id, 'grade_takes')).toMatchObject({ disposition: 'complete', planned: 1, verdicts: 1 });
-  expect(chatCalls).toBe(52); expect(chatInputs[51]).toContain('Zeppelin fleet expanded twice');
-  expect(await verifyPhase('grade_takes', await bindingOf(third.id))).toBe(true);
+  expect(await outcomeOf(third.id, 'grade_takes')).toMatchObject({ disposition: 'complete', planned: 50, verdicts: 50 });
+  expect(chatCalls).toBe(101); expect(chatInputs[51]).toContain('Zeppelin fleet expanded twice');
+  const fourthFresh = await f.schedule();
+  await runWorker(f.control, fourthFresh.id, 60_000); // the last never-graded sprocket take
+  expect(chatCalls).toBe(102);
+  const settledJob = await bindingOf(fourthFresh.id);
+  expect(await verifyPhase('grade_takes', settledJob)).toBe(true);
+  // A take that becomes blocked after the measurement voids the proof (re-measured, not read from the plan).
+  const settings0 = (await readPhaseArtifact<Record<string, any>>(engine, first.id, artifactFile('grade_takes', 'plan')))!.settings;
+  const [zep] = (await takesOn('notes/many')).filter(t => t.claim.startsWith('Zeppelin'));
+  const zepKey = takeContentKey({ takeId: Number(zep.id), pageId: Number(zep.page_id), pageSlug: 'notes/many', rowNum: Number(zep.row_num), claim: zep.claim,
+    kind: 'bet', weight: Number(zep.weight), sinceDate: zep.since_date }, settings0 as never);
+  expect(await inRollback(async tx => {
+    await tx.executeRaw(`INSERT INTO extract_atoms_transcript_state(source_id,file_path,content_hash,fail_count,tombstoned,updated_at)
+      VALUES('default',$1,$2,1,false,now())`, [`gbrain-protected-grade-attempt:${zep.id}`, zepKey]);
+    return verifyProtectedPhase('grade_takes', tx, settledJob);
+  })).toBe(false);
   // 50 never-graded takes blocked by unresolved attempts plus one fresh take: the fresh one is still graded.
   const blockedRows = Array.from({ length: 50 }, (_, i) => `| ${i + 1} | Blocked widget forecast ${i + 1} | bet | world | 0.6 | ${OLD} | s |`);
   blockedRows.push(`| 51 | Fresh widget forecast | bet | world | 0.6 | ${OLD} | s |`);
@@ -746,7 +767,7 @@ test('grade_takes: the window holds only takes needing a call (signature misses,
   const fourth = await f.schedule();
   await runWorker(f.control, fourth.id, 60_000);
   expect(await outcomeOf(fourth.id, 'grade_takes')).toMatchObject({ disposition: 'backlog', blocked: 50, planned: 1, verdicts: 1 });
-  expect(chatCalls).toBe(53); expect(chatInputs[52]).toContain('Fresh widget forecast');
+  expect(chatCalls).toBe(103); expect(chatInputs[102]).toContain('Fresh widget forecast');
   expect(await verifyPhase('grade_takes', await bindingOf(fourth.id))).toBe(false);
 }, 240_000);
 
@@ -812,4 +833,21 @@ test('normalized private filter: the SQL predicate agrees with isPrivatePage on 
     expect([fm, row.world]).toEqual([fm, !isPrivatePage(fm)]);
   }
 });
+
+test('grade_takes: a content bound that appears after the plan is re-checked at the gate (no call for that take)', async () => {
+  await publish('notes/pair', `# Pair\n\n${takesFence([`| 1 | GRADE-FIRST gizmo outlook | bet | world | 0.6 | ${OLD} | s |`,
+    `| 2 | GRADE-SECOND gizmo outlook | bet | world | 0.6 | ${OLD} | s |`].join('\n'))}\n`);
+  const f = await fixture();
+  const job = await f.claim('late-bound');
+  onChat = async content => {
+    if (!content.includes('GRADE-FIRST')) return;
+    const plan = (await readPhaseArtifact<Record<string, any>>(engine, job.id, artifactFile('grade_takes', 'plan')))!;
+    const second = plan.items.find((i: Record<string, any>) => i.claim.startsWith('GRADE-SECOND'));
+    await engine.executeRaw(`INSERT INTO extract_atoms_transcript_state(source_id,file_path,content_hash,fail_count,tombstoned,updated_at)
+      VALUES('default',$1,$2,1,false,now())`, [`gbrain-protected-grade-attempt:${second.takeId}`, takeContentKey(second, plan.settings)]);
+  };
+  expect(await f.control.runPhases(job.id, 'late-bound')).toMatchObject({ state: 'completed' });
+  expect(chatCalls).toBe(1);
+  expect(await outcomeOf(job.id, 'grade_takes')).toMatchObject({ disposition: 'backlog', planned: 2, verdicts: 1 });
+}, 120_000);
 
