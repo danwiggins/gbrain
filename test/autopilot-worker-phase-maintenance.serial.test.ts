@@ -406,6 +406,28 @@ test('embed: enrolled maintenance is the native pump\'s work; the cycle records 
   expect(await verifyPhase('embed', b)).toBe(false);
 }, 180_000);
 
+test('embed: pages the pump commits AFTER the record are re-proven too (a fresh non-markdown page with a stale signature)', async () => {
+  await settleDefaultProjections();
+  const f = await fixture('default');
+  const job = await f.claim('embed-fresh');
+  expect(d6(await f.control.runPhases(job.id, 'embed-fresh'))[0]).toEqual({ phase: 'embed', state: 'ran', disposition: 'no_stale_work' });
+  const b = await bindingOf(job.id);
+  expect((await outcomeOf(job.id, 'embed'))!.measured.committedPages).toEqual([]);
+  await enroll('d6-embed-late');
+  const backfill = await f.schedule({ sourceId: 'default' }, 'embed-backfill');
+  expect((await runWorker(f.port(), backfill.id)).status).toBe('completed');
+  const [{ id: pageId }] = await engine.executeRaw<{ id: number }>("SELECT id FROM pages WHERE source_id='default' AND slug='d6-embed-late'");
+  expect(await verifyPhase('embed', b)).toBe(true); // committed after the record, verified chunks: still installed
+  // As a non-markdown page (outside B6's readiness) whose signature is not the profile's, only the per-page proof sees it.
+  await guardOff(async () => {
+    await engine.executeRaw("UPDATE pages SET page_kind='code' WHERE id=$1", [pageId]);
+    await engine.executeRaw('UPDATE pages SET text_projection_revision=knowledge_revision,embedding_signature=NULL WHERE id=$1', [pageId]);
+  });
+  expect(await verifyPhase('embed', b)).toBe(false);
+  await guardOff(() => engine.executeRaw('UPDATE pages SET embedding_signature=$2 WHERE id=$1', [pageId, `${model}:${dimensions}`]));
+  expect(await verifyPhase('embed', b)).toBe(true);
+}, 180_000);
+
 test('embed: the pure disposition rule (unconfigured, pending, unenrolled, truncated)', () => {
   const base: EmbedMeasurement = { sourceId: 'default', profile: { signature: 'm:3', column: 'embedding', dimensions: 3 }, openEffects: 0,
     pendingProjections: 0, sealedChunks: 2, verifiedChunks: 2, unsealedPages: 0, signatureMismatch: 0, otherKindUnverified: 0,
