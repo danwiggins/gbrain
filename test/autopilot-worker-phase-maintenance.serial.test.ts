@@ -93,7 +93,11 @@ const priorEnv = { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY, OPENAI_API_
 const pool = Array.from({ length: 4 }, () => `maint-${randomUUID().replaceAll('-', '').slice(0, 16)}`);
 let restorePacks: () => void;
 const realPolicy = inspectRetentionPolicy();
-const realWindow = !realPolicy.problem && realPolicy.policy.state === 'approved-window';
+const realClasses = !realPolicy.problem && realPolicy.policy.state === 'approved-window' ? realPolicy.policy.classes : {};
+/** The mounted fixture grants a pages window (test/fixtures/retention-d6-scoped-window.json). */
+const realWindow = !!realClasses.pages;
+/** The mounted fixture grants ONLY a volunteer-telemetry window (E2's test/fixtures/volunteer-retention-approved.json, 2160 h). */
+const realVolunteerOnly = !realClasses.pages && !!realClasses['volunteer-telemetry'];
 
 async function guardOff<T>(fn: () => Promise<T>): Promise<T> {
   await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
@@ -617,6 +621,26 @@ test('policyFileFingerprint binds the root file\'s identity and bytes (rewrite, 
     expect(policyFileFingerprint(join(dir, 'missing.json'))).toBeNull();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test.skipIf(!realVolunteerOnly)('purge: E2\'s volunteer-only 2160 h window — decisions and withAutomaticRetention agree; pages stay held with their proof', async () => {
+  policyHook = null; // the real root-owned loader
+  const hours = realClasses['volunteer-telemetry']!.hours;
+  const kept = await tombstone('default', 'd6-held-tomb', 10_000);
+  await volunteer('default', 'd6-v-expired', hours + 1); await volunteer('default', 'd6-v-recent', hours - 1);
+  await volunteer(pool[1], 'd6-v-other-expired', hours + 1);
+  const f = await fixture('default');
+  const job = await f.claim('volunteer-only');
+  expect((await f.control.runPhases(job.id, 'volunteer-only')).state).toBe('completed'); // no purge_policy_changed
+  const outcome = (await outcomeOf(job.id, 'purge'))!;
+  expect(outcome.disposition).toBe('purged');
+  expect(outcome.classes.find((c: any) => c.dataClass === 'volunteer-telemetry')).toMatchObject({ status: 'approved-window', hours, purged: 1 });
+  expect(outcome.classes.find((c: any) => c.dataClass === 'pages')).toMatchObject({ status: 'retention-held', purged: 0 });
+  expect(outcome.pages).toMatchObject({ window: null }); expect(outcome.pages.tombstones).toContain(kept);
+  expect(await pageExists(kept)).toBe(true);
+  expect((await engine.executeRaw("SELECT slug FROM context_volunteer_events WHERE slug LIKE 'd6-v-%' ORDER BY slug")).map((r: any) => r.slug))
+    .toEqual(['d6-v-other-expired', 'd6-v-recent']);
+  expect(await verifyPhase('purge', await bindingOf(job.id))).toBe(true);
+}, 120_000);
 
 test.skipIf(realWindow)('purge: a window the root-owned policy does not grant parks at the delete and deletes nothing (native: file missing)', async () => {
   const old = await tombstone('default', 'd6-old-window', 400);
