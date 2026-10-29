@@ -57,7 +57,10 @@ source-scoped `volunteer_context` calls and hook deliveries included), so under
 hold `context_volunteer_events` grows until the window is written. Growth is
 bounded per process by `VOLUNTEER_EVENT_CAPS` (`context/volunteer-events.ts`):
 at most 600 rows per (source, session) and 6,000 rows per source per hour;
-rows over a cap are dropped with a `recording_capped` warning. At B8: check
+rows over a cap are dropped with a `recording_capped` warning. The caps live
+in process memory: they bound a long-lived `gbrain serve`, but they bound
+nothing for short-lived processes (each hook invocation or CLI run starts with
+fresh budgets), so they are not a growth limit for hook traffic. At B8: check
 `gbrain doctor` `volunteer_retention` (row count, oldest age) before and after
 writing the window, and write the window in the same change window as the
 cutover rather than leaving the class held.

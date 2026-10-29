@@ -330,11 +330,18 @@ describe('E2 round 1: sink caps, latch, shutdown flush, disconnect', () => {
     } finally { warning.mockRestore(); clock.mockRestore(); }
   });
 
-  test('a missing table (pre-v117) warns once and stops recording for that engine only', async () => {
-    let calls = 0;
-    const missing = { executeRaw: async () => { calls++; throw Object.assign(new Error('relation "context_volunteer_events" does not exist'), { code: '42P01' }); } } as unknown as BrainEngine;
+  test('a missing table (pre-v117) warns once, pauses recording for that engine only, and retries after the interval', async () => {
+    let calls = 0; let migrated = false;
     const captured: CapturedInsert[] = [];
+    const missing = { executeRaw: async (sql: string, params: unknown[]) => {
+      calls++;
+      if (!migrated) throw Object.assign(new Error('relation "context_volunteer_events" does not exist'), { code: '42P01' });
+      captured.push({ sql, params }); return [];
+    } } as unknown as BrainEngine;
+    const other: CapturedInsert[] = [];
     const warning = spyOn(console, 'error').mockImplementation(() => {});
+    let now = 2_000;
+    const clock = spyOn(performance, 'now').mockImplementation(() => now);
     try {
       logVolunteerEventsFireAndForget(missing, rows(2));
       await awaitPendingVolunteerEventWrites(2_000);
@@ -342,10 +349,59 @@ describe('E2 round 1: sink caps, latch, shutdown flush, disconnect', () => {
       logVolunteerEventsFireAndForget(missing, rows(2));
       expect(_peekPendingVolunteerEventWritesForTests()).toBe(0);
       expect(calls).toBe(1);
-      logVolunteerEventsFireAndForget(stubEngine(captured), rows(1, { session_id: 'other' }));
+      logVolunteerEventsFireAndForget(stubEngine(other), rows(1, { session_id: 'other' }));
       await awaitPendingVolunteerEventWrites(2_000);
-      expect(captured).toHaveLength(1);
+      expect(other).toHaveLength(1);
       expect(warning).toHaveBeenCalledTimes(1);
+      now += 59_999;
+      logVolunteerEventsFireAndForget(missing, rows(1));
+      expect(calls).toBe(1); // still paused
+      migrated = true; now += 1;
+      logVolunteerEventsFireAndForget(missing, rows(1));
+      await awaitPendingVolunteerEventWrites(2_000);
+      expect(calls).toBe(2);
+      expect(captured).toHaveLength(1); // a serve started before v117 resumes after the migration
+    } finally { warning.mockRestore(); clock.mockRestore(); }
+  });
+
+  test('session churn across two sources never resets a live budget; a full session table fails closed until windows expire', async () => {
+    const captured: CapturedInsert[] = [];
+    const engine = stubEngine(captured);
+    const warning = spyOn(console, 'error').mockImplementation(() => {});
+    let now = 50_000;
+    const clock = spyOn(performance, 'now').mockImplementation(() => now);
+    const one = (source_id: string, session_id: string) => logVolunteerEventsFireAndForget(engine, [{ ...ROW, source_id, session_id }]);
+    const stored = (src: string, session?: string) => captured.reduce((n, c) => {
+      let k = 0; for (let i = 0; i < c.params.length; i += 8) if (c.params[i] === src && (!session || c.params[i + 6] === session)) k++;
+      return n + k; }, 0);
+    try {
+      const { perSessionRows, perSourceRows, maxTrackedSessions, windowMs } = VOLUNTEER_EVENT_CAPS;
+      for (let i = 0; i < perSessionRows; i++) one('A', 'hot');
+      for (let i = 0; i < perSourceRows - perSessionRows; i++) one('A', `a-${i}`); // A full: 6,000 rows, 5,401 sessions
+      for (let i = 0; i < perSourceRows; i++) one('B', `b-${i}`); // fills the session table past 10,000
+      for (let i = 0; i < 50; i++) { one('A', 'hot'); one('A', `late-${i}`); }
+      await awaitPendingVolunteerEventWrites(30_000);
+      expect(stored('A')).toBe(perSourceRows);
+      expect(stored('A', 'hot')).toBe(perSessionRows);
+      expect(stored('B')).toBe(maxTrackedSessions - (perSourceRows - perSessionRows + 1)); // the rest failed closed
+      expect(warning.mock.calls.some(c => String(c[0]).includes('recording_capped'))).toBe(true);
+      // Expired windows are reclaimed: after the window, new sessions record again.
+      now += windowMs;
+      one('B', 'b-after'); one('A', 'hot');
+      await awaitPendingVolunteerEventWrites(5_000);
+      expect(stored('B', 'b-after')).toBe(1);
+      expect(stored('A', 'hot')).toBe(perSessionRows + 1);
+    } finally { warning.mockRestore(); clock.mockRestore(); }
+  }, 60_000);
+
+  test('a throw in the synchronous prelude is reported, never thrown into the caller', async () => {
+    const warning = spyOn(console, 'error').mockImplementation(() => {});
+    const bad = { ...ROW } as VolunteerEventRow;
+    Object.defineProperty(bad, 'source_id', { get() { throw new Error('synthetic-secret-getter'); } });
+    try {
+      expect(() => logVolunteerEventsFireAndForget(stubEngine([]), [bad])).not.toThrow();
+      expect(warning).toHaveBeenCalledWith('[volunteer-events] recording_failed: reason=unexpected_error rows=1 suppressed_batches=0; delivery telemetry was not persisted');
+      expect(JSON.stringify(warning.mock.calls)).not.toContain('synthetic-secret');
     } finally { warning.mockRestore(); }
   });
 

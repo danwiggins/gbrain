@@ -300,6 +300,12 @@ describe('E2: resolution-key writer scope (structural)', () => {
     walk('src');
     // symbol-resolver: the writer; worker-phase-derived: the verifier (reads); cycle.ts: a comment.
     expect(hits.sort()).toEqual(['src/core/autopilot-service/worker-phase-derived.ts', 'src/core/chunkers/symbol-resolver.ts', 'src/core/cycle.ts']);
+    const cycleLines = readFileSync(join(root, 'src/core/cycle.ts'), 'utf8').split('\n').filter(l => l.includes('resolved_chunk_id'));
+    expect(cycleLines.length).toBeGreaterThan(0);
+    for (const line of cycleLines) expect(line.trim().startsWith('//') || line.trim().startsWith('*')).toBe(true);
+    const verifierWrites = readFileSync(join(root, 'src/core/autopilot-service/worker-phase-derived.ts'), 'utf8')
+      .split('\n').filter(l => l.includes('resolved_chunk_id') && /jsonb_build_object|SET\s+edge_metadata|UPDATE/i.test(l));
+    expect(verifierWrites).toEqual([]);
   });
 });
 

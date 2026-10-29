@@ -46,14 +46,17 @@ export const VOLUNTEER_TELEMETRY_OWNER_APPROVED_HOURS = 2160;
  * the monotonic clock: at most `perSessionRows` rows per (source, session) and
  * `perSourceRows` rows per source per `windowMs`; rows over a cap are dropped
  * and reported in a throttled `recording_capped` warning. Rows without a
- * session id count only against their source. Tracked keys are bounded
- * (oldest evicted). Direct insertVolunteerEvents calls are not capped.
+ * session id count only against their source. Source windows are never
+ * evicted (one per source). At most `maxTrackedSessions` session windows are
+ * kept: a new session first reclaims EXPIRED windows; if none has expired its
+ * rows are dropped as capped (fail closed), so session churn can never reset a
+ * live budget. Direct insertVolunteerEvents calls are not capped.
  */
 export const VOLUNTEER_EVENT_CAPS = Object.freeze({
   windowMs: 3_600_000,
   perSessionRows: 600,
   perSourceRows: 6_000,
-  maxTrackedKeys: 10_000,
+  maxTrackedSessions: 10_000,
 });
 
 /** Single source of truth for channel values — type + guards derive from it.
@@ -233,9 +236,15 @@ interface Throttle { lastAt?: number; suppressed: number }
 const failureThrottle: Throttle = { suppressed: 0 };
 const capThrottle: Throttle = { suppressed: 0 };
 let cappedRowsSinceWarning = 0;
-/** Engines whose table is missing (pre-v117): recording stops for that engine. */
-let missingTableEngines = new WeakSet<object>();
-const capWindows = new Map<string, { start: number; rows: number }>();
+/** Engines whose table was missing (pre-v117), with the monotonic time it was seen:
+ * recording pauses for that engine and is retried after the warning interval
+ * (a serve started before v117 resumes once the migration ran). */
+let missingTableEngines = new WeakMap<object, number>();
+interface CapWindow { start: number; rows: number }
+const sourceWindows = new Map<string, CapWindow>();
+// Insertion order == window start order (a reset window is re-inserted at the
+// end, on a non-decreasing clock), so expired windows are always at the front.
+const sessionWindows = new Map<string, CapWindow>();
 
 function throttled(t: Throttle, now: number): boolean {
   if (t.lastAt !== undefined && now - t.lastAt < FAILURE_WARNING_INTERVAL_MS) { t.suppressed++; return true; }
@@ -243,30 +252,36 @@ function throttled(t: Throttle, now: number): boolean {
   return false;
 }
 
-function admit(key: string, limit: number, now: number): boolean {
-  let w = capWindows.get(key);
-  if (!w || now - w.start >= VOLUNTEER_EVENT_CAPS.windowMs) {
-    if (w) capWindows.delete(key);
-    else if (capWindows.size >= VOLUNTEER_EVENT_CAPS.maxTrackedKeys) capWindows.delete(capWindows.keys().next().value!);
-    w = { start: now, rows: 0 };
-    capWindows.set(key, w);
+const expired = (w: CapWindow, now: number) => now - w.start >= VOLUNTEER_EVENT_CAPS.windowMs;
+
+/** The live window for a key; a missing or expired one is (re)opened, or undefined when no slot is free. */
+function windowFor(map: Map<string, CapWindow>, key: string, now: number, maxKeys: number): CapWindow | undefined {
+  const w = map.get(key);
+  if (w && !expired(w, now)) return w;
+  if (w) map.delete(key);
+  else {
+    for (const [k, old] of map) { if (map.size < maxKeys || !expired(old, now)) break; map.delete(k); }
+    if (map.size >= maxKeys) return undefined; // every tracked session is live: fail closed
   }
-  if (w.rows >= limit) return false;
-  w.rows++;
-  return true;
+  const opened = { start: now, rows: 0 };
+  map.set(key, opened);
+  return opened;
 }
 
 /** Apply the per-session and per-source caps; returns the admitted rows. */
 function admitRows(rows: VolunteerEventRow[], now: number): VolunteerEventRow[] {
   const admitted: VolunteerEventRow[] = [];
   for (const r of rows) {
-    const sourceKey = `source\u0000${r.source_id}`;
-    const sessionKey = r.session_id ? `session\u0000${r.source_id}\u0000${r.session_id}` : undefined;
-    const sessionWindow = sessionKey ? capWindows.get(sessionKey) : undefined;
-    const sessionFull = !!sessionWindow && now - sessionWindow.start < VOLUNTEER_EVENT_CAPS.windowMs
-      && sessionWindow.rows >= VOLUNTEER_EVENT_CAPS.perSessionRows;
-    if (!sessionFull && admit(sourceKey, VOLUNTEER_EVENT_CAPS.perSourceRows, now)
-      && (!sessionKey || admit(sessionKey, VOLUNTEER_EVENT_CAPS.perSessionRows, now))) admitted.push(r);
+    const source = windowFor(sourceWindows, r.source_id, now, Infinity)!;
+    if (source.rows >= VOLUNTEER_EVENT_CAPS.perSourceRows) continue;
+    let session: CapWindow | undefined;
+    if (r.session_id) {
+      session = windowFor(sessionWindows, `${r.source_id}\u0000${r.session_id}`, now, VOLUNTEER_EVENT_CAPS.maxTrackedSessions);
+      if (!session || session.rows >= VOLUNTEER_EVENT_CAPS.perSessionRows) continue;
+    }
+    source.rows++;
+    if (session) session.rows++;
+    admitted.push(r);
   }
   return admitted;
 }
@@ -296,17 +311,31 @@ function flushSuppressedWarnings(): void {
  * a sanitized `recording_failed` warning with a fixed reason label and the row
  * count only — never the error text, SQL, slugs, rationale or session ids.
  * Rows over VOLUNTEER_EVENT_CAPS are dropped (`recording_capped`). After a
- * missing table (pre-v117) the sink stops recording for that engine.
+ * missing table (pre-v117) recording pauses for that engine for the warning
+ * interval, then retries. Never throws into the caller, including its
+ * synchronous admission steps.
  */
 export function logVolunteerEventsFireAndForget(
   engine: BrainEngine,
   rows: VolunteerEventRow[],
 ): void {
   if (!rows.length) return;
-  const target = persistenceEngine(engine);
-  if (missingTableEngines.has(target)) return;
-  const now = monotonicNow();
-  const admitted = admitRows(rows, now);
+  let target: object;
+  let admitted: VolunteerEventRow[];
+  let now: number;
+  try {
+    target = persistenceEngine(engine);
+    now = monotonicNow();
+    const latchedAt = missingTableEngines.get(target);
+    if (latchedAt !== undefined) {
+      if (now - latchedAt < FAILURE_WARNING_INTERVAL_MS) return;
+      missingTableEngines.delete(target); // retry: the table may exist now
+    }
+    admitted = admitRows(rows, now);
+  } catch (error) {
+    warnFailure(error, rows.length, monotonicNow());
+    return;
+  }
   if (admitted.length < rows.length) {
     cappedRowsSinceWarning += rows.length - admitted.length;
     if (!throttled(capThrottle, now)) {
@@ -316,7 +345,7 @@ export function logVolunteerEventsFireAndForget(
   }
   if (!admitted.length) return;
   const p = insertVolunteerEvents(engine, admitted).catch((error: unknown) => {
-    if (maintenanceFailureReason(error) === 'missing_relation') missingTableEngines.add(target);
+    if (maintenanceFailureReason(error) === 'missing_relation') missingTableEngines.set(target, monotonicNow());
     warnFailure(error, admitted.length, monotonicNow());
   });
   pendingVolunteerEventWrites.add(p);
@@ -365,8 +394,8 @@ export function _resetPendingVolunteerEventWritesForTests(): void {
   failureThrottle.lastAt = undefined; failureThrottle.suppressed = 0;
   capThrottle.lastAt = undefined; capThrottle.suppressed = 0;
   cappedRowsSinceWarning = 0;
-  missingTableEngines = new WeakSet<object>();
-  capWindows.clear();
+  missingTableEngines = new WeakMap<object, number>();
+  sourceWindows.clear(); sessionWindows.clear();
 }
 
 /** Test seam — peek the current pending count. */
