@@ -698,9 +698,10 @@ test.skipIf(!realWindow)('purge: the bound-source delete leaves the same residue
   const job = await f.claim('equivalence');
   expect((await f.control.runPhases(job.id, 'equivalence')).state).toBe('completed');
   expect(await pageExists(viaAdapter)).toBe(false); expect(await pageExists(viaEngine)).toBe(true); // bound source only
-  const legacy = await engine.transaction(tx => withCoordinatedWrite(tx, [pool[1], pool[3], 'default'],
+  // The legacy path is brain-wide: it may also remove earlier tests' expired tombstones in other pool sources.
+  const legacy = await engine.transaction(tx => withCoordinatedWrite(tx, [...pool, 'default'],
     () => withAutomaticRetention('pages', h => tx.purgeDeletedPages(h))));
-  expect(legacy).toMatchObject({ slugs: ['d6-eq-engine'] });
+  expect('slugs' in legacy ? legacy.slugs : []).toContain('d6-eq-engine');
   const after = await residue(viaAdapter);
   expect(after).toEqual(await residue(viaEngine));
   expect(Object.values(after).every(n => n === 0)).toBe(true);
