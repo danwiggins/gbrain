@@ -25,8 +25,9 @@ import type { BrainEngine } from './../engine.ts';
 import { registerBackgroundWorkDrainer } from '../background-work.ts';
 import { reflexPointerRationale } from './reflex-rationale.ts';
 import { assertAutomaticRetention } from '../retention-policy.ts';
-import { persistenceEngine } from '../persistence/deployment-runtime.ts';
+import { isDeploymentRuntime, persistenceEngine } from '../persistence/deployment-runtime.ts';
 import { maintenanceFailureReason } from '../maintenance-diagnostics.ts';
+import { OperationError } from '../ops/contract.ts';
 
 export const VOLUNTEER_EVENTS_TTL_DAYS = 90;
 
@@ -36,7 +37,24 @@ export const VOLUNTEER_EVENTS_TTL_DAYS = 90;
  * authority. The engine default stays hold until the operator writes this
  * window into the root-owned retention policy (see qualification/volunteer).
  */
-export const VOLUNTEER_TELEMETRY_OWNER_APPROVED_HOURS = VOLUNTEER_EVENTS_TTL_DAYS * 24;
+export const VOLUNTEER_TELEMETRY_OWNER_APPROVED_HOURS = 2160;
+
+/**
+ * Per-process admission caps for the fire-and-forget sink (E2). Retention is
+ * held, so every admitted row is kept until the operator approves a window;
+ * the caps bound how fast any one caller can grow the table. Fixed windows on
+ * the monotonic clock: at most `perSessionRows` rows per (source, session) and
+ * `perSourceRows` rows per source per `windowMs`; rows over a cap are dropped
+ * and reported in a throttled `recording_capped` warning. Rows without a
+ * session id count only against their source. Tracked keys are bounded
+ * (oldest evicted). Direct insertVolunteerEvents calls are not capped.
+ */
+export const VOLUNTEER_EVENT_CAPS = Object.freeze({
+  windowMs: 3_600_000,
+  perSessionRows: 600,
+  perSourceRows: 6_000,
+  maxTrackedKeys: 10_000,
+});
 
 /** Single source of truth for channel values — type + guards derive from it.
  * 'openclaw' (2026-08 wave) is the IN-PROCESS OpenClaw reflex lane's volunteer
@@ -161,13 +179,20 @@ export interface VolunteerEventRow {
  * deployment facade (createEngine returns that facade on every path, and the
  * facade denies every write with writer_coordinator_required). This one fixed,
  * parameterized statement writes only derived telemetry; the caller keeps the
- * read-only facade for everything else.
+ * read-only facade for everything else. A transaction handle taken from the
+ * facade (its READ ONLY transaction) is refused: unwrapping it would hand out
+ * the raw transaction. A plain engine (or its own transaction) is used as is.
  */
 export async function insertVolunteerEvents(
   engine: BrainEngine,
   rows: VolunteerEventRow[],
 ): Promise<void> {
   if (!rows.length) return;
+  const target = persistenceEngine(engine);
+  if (isDeploymentRuntime(engine) && (target as { _pageTransaction?: unknown })._pageTransaction === true) {
+    throw new OperationError('writer_coordinator_required',
+      'Volunteer telemetry is recorded through the runtime engine, not a runtime transaction handle.');
+  }
   const params: unknown[] = [];
   const tuples = rows.map((r) => {
     const base = params.length;
@@ -184,7 +209,7 @@ export async function insertVolunteerEvents(
     const ph = Array.from({ length: 8 }, (_, i) => `$${base + i + 1}`);
     return `(${ph.join(', ')})`;
   });
-  await persistenceEngine(engine).executeRaw(
+  await target.executeRaw(
     `INSERT INTO context_volunteer_events
        (source_id, slug, confidence, match_arm, rationale, channel, session_id, turn)
      VALUES ${tuples.join(', ')}`,
@@ -199,10 +224,70 @@ export async function insertVolunteerEvents(
 // drain hoist). Logging failure never fails the caller.
 
 const pendingVolunteerEventWrites = new Set<Promise<unknown>>();
-let lastFailureWarningAt: number | undefined;
-let suppressedFailureBatches = 0;
-/** At most one recording_failed warning per window; later failures are counted. */
+/** At most one warning of each kind per window; later ones are counted. */
 const FAILURE_WARNING_INTERVAL_MS = 60_000;
+// Monotonic clock: a wall-clock step (NTP, manual set) can neither unthrottle
+// nor freeze the warnings and caps.
+const monotonicNow = () => performance.now();
+interface Throttle { lastAt?: number; suppressed: number }
+const failureThrottle: Throttle = { suppressed: 0 };
+const capThrottle: Throttle = { suppressed: 0 };
+let cappedRowsSinceWarning = 0;
+/** Engines whose table is missing (pre-v117): recording stops for that engine. */
+let missingTableEngines = new WeakSet<object>();
+const capWindows = new Map<string, { start: number; rows: number }>();
+
+function throttled(t: Throttle, now: number): boolean {
+  if (t.lastAt !== undefined && now - t.lastAt < FAILURE_WARNING_INTERVAL_MS) { t.suppressed++; return true; }
+  t.lastAt = now;
+  return false;
+}
+
+function admit(key: string, limit: number, now: number): boolean {
+  let w = capWindows.get(key);
+  if (!w || now - w.start >= VOLUNTEER_EVENT_CAPS.windowMs) {
+    if (w) capWindows.delete(key);
+    else if (capWindows.size >= VOLUNTEER_EVENT_CAPS.maxTrackedKeys) capWindows.delete(capWindows.keys().next().value!);
+    w = { start: now, rows: 0 };
+    capWindows.set(key, w);
+  }
+  if (w.rows >= limit) return false;
+  w.rows++;
+  return true;
+}
+
+/** Apply the per-session and per-source caps; returns the admitted rows. */
+function admitRows(rows: VolunteerEventRow[], now: number): VolunteerEventRow[] {
+  const admitted: VolunteerEventRow[] = [];
+  for (const r of rows) {
+    const sourceKey = `source\u0000${r.source_id}`;
+    const sessionKey = r.session_id ? `session\u0000${r.source_id}\u0000${r.session_id}` : undefined;
+    const sessionWindow = sessionKey ? capWindows.get(sessionKey) : undefined;
+    const sessionFull = !!sessionWindow && now - sessionWindow.start < VOLUNTEER_EVENT_CAPS.windowMs
+      && sessionWindow.rows >= VOLUNTEER_EVENT_CAPS.perSessionRows;
+    if (!sessionFull && admit(sourceKey, VOLUNTEER_EVENT_CAPS.perSourceRows, now)
+      && (!sessionKey || admit(sessionKey, VOLUNTEER_EVENT_CAPS.perSessionRows, now))) admitted.push(r);
+  }
+  return admitted;
+}
+
+function warnFailure(error: unknown, rows: number, now: number): void {
+  if (throttled(failureThrottle, now)) return;
+  console.error(`[volunteer-events] recording_failed: reason=${maintenanceFailureReason(error)} rows=${rows} suppressed_batches=${failureThrottle.suppressed}; delivery telemetry was not persisted`);
+  failureThrottle.suppressed = 0;
+}
+
+/** Shutdown flush: report suppressed failures and capped rows not yet reported. */
+function flushSuppressedWarnings(): void {
+  if (failureThrottle.suppressed > 0) {
+    console.error(`[volunteer-events] recording_failed: suppressed_batches=${failureThrottle.suppressed} at shutdown; delivery telemetry was not persisted`);
+    failureThrottle.suppressed = 0;
+  }
+  if (cappedRowsSinceWarning > 0) {
+    console.error(`[volunteer-events] recording_capped: rows=${cappedRowsSinceWarning} at shutdown; over the per-session/per-source cap`);
+    cappedRowsSinceWarning = 0; capThrottle.suppressed = 0;
+  }
+}
 
 /**
  * Log volunteered pages without blocking the hot path. The batched INSERT
@@ -210,22 +295,29 @@ const FAILURE_WARNING_INTERVAL_MS = 60_000;
  * delivered volunteer result is unaffected) but is not silent either: it emits
  * a sanitized `recording_failed` warning with a fixed reason label and the row
  * count only — never the error text, SQL, slugs, rationale or session ids.
+ * Rows over VOLUNTEER_EVENT_CAPS are dropped (`recording_capped`). After a
+ * missing table (pre-v117) the sink stops recording for that engine.
  */
 export function logVolunteerEventsFireAndForget(
   engine: BrainEngine,
   rows: VolunteerEventRow[],
 ): void {
   if (!rows.length) return;
-  const p = insertVolunteerEvents(engine, rows).catch((error: unknown) => {
-    const now = Date.now();
-    if (lastFailureWarningAt !== undefined && now >= lastFailureWarningAt
-      && now - lastFailureWarningAt < FAILURE_WARNING_INTERVAL_MS) {
-      suppressedFailureBatches++;
-      return;
+  const target = persistenceEngine(engine);
+  if (missingTableEngines.has(target)) return;
+  const now = monotonicNow();
+  const admitted = admitRows(rows, now);
+  if (admitted.length < rows.length) {
+    cappedRowsSinceWarning += rows.length - admitted.length;
+    if (!throttled(capThrottle, now)) {
+      console.error(`[volunteer-events] recording_capped: rows=${cappedRowsSinceWarning} suppressed_warnings=${capThrottle.suppressed}; over the per-session/per-source cap`);
+      cappedRowsSinceWarning = 0; capThrottle.suppressed = 0;
     }
-    lastFailureWarningAt = now;
-    console.error(`[volunteer-events] recording_failed: reason=${maintenanceFailureReason(error)} rows=${rows.length} suppressed_batches=${suppressedFailureBatches}; delivery telemetry was not persisted`);
-    suppressedFailureBatches = 0;
+  }
+  if (!admitted.length) return;
+  const p = insertVolunteerEvents(engine, admitted).catch((error: unknown) => {
+    if (maintenanceFailureReason(error) === 'missing_relation') missingTableEngines.add(target);
+    warnFailure(error, admitted.length, monotonicNow());
   });
   pendingVolunteerEventWrites.add(p);
   void p.finally(() => pendingVolunteerEventWrites.delete(p));
@@ -260,14 +352,21 @@ export async function awaitPendingVolunteerEventWrites(
 registerBackgroundWorkDrainer({
   name: 'volunteer-events',
   order: 4,
-  drain: (ms) => awaitPendingVolunteerEventWrites(ms),
+  drain: async (ms) => {
+    const result = await awaitPendingVolunteerEventWrites(ms);
+    flushSuppressedWarnings();
+    return result;
+  },
 });
 
 /** Test seam — clears the pending set so each test starts clean. */
 export function _resetPendingVolunteerEventWritesForTests(): void {
   pendingVolunteerEventWrites.clear();
-  lastFailureWarningAt = undefined;
-  suppressedFailureBatches = 0;
+  failureThrottle.lastAt = undefined; failureThrottle.suppressed = 0;
+  capThrottle.lastAt = undefined; capThrottle.suppressed = 0;
+  cappedRowsSinceWarning = 0;
+  missingTableEngines = new WeakSet<object>();
+  capWindows.clear();
 }
 
 /** Test seam — peek the current pending count. */

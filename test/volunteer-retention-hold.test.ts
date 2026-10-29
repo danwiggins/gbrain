@@ -181,6 +181,12 @@ test('E2: inserts land through the ordinary read-only runtime facade on this bac
   await insertVolunteerEvents(facade, [{ source_id: 'default', slug: 'e2-facade', confidence: 0.7,
     match_arm: 'entity', rationale: 'synthetic e2 facade', channel: 'op' }]);
   expect(await volunteerSlugs(engine)).toEqual([...ALL, 'e2-facade'].sort());
+  // A facade transaction handle is refused; a plain engine's own transaction is used as is.
+  await expect(facade.transaction(tx => insertVolunteerEvents(tx, [{ source_id: 'default', slug: 'e2-facade-tx',
+    confidence: 0.7, match_arm: 'entity', rationale: 'synthetic', channel: 'op' }]))).rejects.toMatchObject({ code: 'writer_coordinator_required' });
+  await engine.transaction(tx => insertVolunteerEvents(tx, [{ source_id: 'default', slug: 'e2-plain-tx',
+    confidence: 0.7, match_arm: 'entity', rationale: 'synthetic', channel: 'op' }]));
+  expect(await volunteerSlugs(engine)).toEqual([...ALL, 'e2-facade', 'e2-plain-tx'].sort());
   expect(isDeploymentRuntime(engine)).toBe(false);
   expect(requiresDeploymentWriter(engine)).toBe(false);
 });

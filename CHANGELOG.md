@@ -43,7 +43,9 @@ names them among the missing phases while paused.
 Volunteer telemetry is recorded again: `context_volunteer_events` inserts were
 denied by the ordinary runtime and silently dropped, so `volunteer_channels` and
 `volunteer-context --stats` showed nothing. A failed insert now logs a
-`recording_failed` warning with a fixed reason and row count only. Expiry of these
+`recording_failed` warning with a fixed reason and row count only. Per-process
+caps bound recording to 600 rows per session and 6,000 per source per hour
+(`recording_capped`). Expiry of these
 rows stays held until the operator policy approves the class; the owner-approved
 window is 2160 h (the legacy 90 days), and `gbrain doctor` names it while held.
 

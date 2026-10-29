@@ -4,6 +4,7 @@ export function maintenanceFailureReason(error: unknown): string {
   switch (code) {
     case 'writer_coordinator_required': return 'writer_coordinator_required';
     case 'permission_denied': return 'permission_denied';
+    case '42501': return 'permission_denied';
     case '42P01': return 'missing_relation';
     case '25006': return 'read_only_transaction';
     case '23503': return 'foreign_key_violation';

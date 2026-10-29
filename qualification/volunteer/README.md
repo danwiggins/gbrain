@@ -49,3 +49,15 @@ fixture's record):
 
 After writing it: `gbrain doctor` reports `context_volunteer_events approved
 window 2160h`; the next purge phase deletes rows strictly older than 2160 h.
+
+### B8 checklist note: growth while held
+
+Since E2 the ordinary runtime records volunteer events again (remote
+source-scoped `volunteer_context` calls and hook deliveries included), so under
+hold `context_volunteer_events` grows until the window is written. Growth is
+bounded per process by `VOLUNTEER_EVENT_CAPS` (`context/volunteer-events.ts`):
+at most 600 rows per (source, session) and 6,000 rows per source per hour;
+rows over a cap are dropped with a `recording_capped` warning. At B8: check
+`gbrain doctor` `volunteer_retention` (row count, oldest age) before and after
+writing the window, and write the window in the same change window as the
+cutover rather than leaving the class held.

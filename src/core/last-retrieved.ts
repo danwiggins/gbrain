@@ -1,3 +1,4 @@
+import { maintenanceFailureReason } from './maintenance-diagnostics.ts';
 import { persistenceEngine } from './persistence/deployment-runtime.ts';
 /**
  * v0.37.0 — `pages.last_retrieved_at` write-back for the LSD stale-page signal.
@@ -198,8 +199,8 @@ export function bumpLastRetrievedAt(engine: BrainEngine, pageIds: number[]): voi
       // op already returned, the LSD signal just stays NULL until upgrade.
       if (isUndefinedColumnError(err, 'last_retrieved_at')) return;
       // Other errors: stderr-warn but don't break the op response.
-      const msg = err instanceof Error ? err.message : String(err);
-      console.warn(`[last-retrieved] write-back failed (best-effort): ${msg}`);
+      // Fixed label only: database errors can carry private values (E2).
+      console.warn(`[last-retrieved] write-back failed (best-effort): ${maintenanceFailureReason(err)}`);
     }
   })();
   trackLastRetrievedWrite(promise);

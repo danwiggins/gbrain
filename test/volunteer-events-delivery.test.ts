@@ -13,11 +13,16 @@ import {
   awaitPendingVolunteerEventWrites,
   _resetPendingVolunteerEventWritesForTests,
   _peekPendingVolunteerEventWritesForTests,
+  VOLUNTEER_EVENT_CAPS,
   type VolunteerEventRow,
 } from '../src/core/context/volunteer-events.ts';
+import { drainBackgroundWorkBeforeDisconnect } from '../src/core/background-work.ts';
+import { persistenceConsumerStatus } from '../src/core/persistence/service.ts';
+import { bumpLastRetrievedAt, awaitPendingLastRetrievedWrites, _resetTrackRetrievalCacheForTests } from '../src/core/last-retrieved.ts';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { createEngine } from '../src/core/engine-factory.ts';
 import { isDeploymentRuntime } from '../src/core/persistence/deployment-runtime.ts';
-import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
 import { maintenanceFailureReason } from '../src/core/maintenance-diagnostics.ts';
 import { OperationError } from '../src/core/ops/contract.ts';
 import { checkVolunteerChannels } from '../src/commands/doctor.ts';
@@ -179,7 +184,8 @@ describe('E2: volunteer events through the ordinary createEngine facade', () => 
     facade = await createEngine({ engine: 'pglite' });
     await facade.connect({ engine: 'pglite' }); await facade.initSchema();
   }, 120_000);
-  afterAll(async () => { await disposePersistenceConsumer(facade); await facade.disconnect(); });
+  // No persistence-consumer disposal: the insert path never starts one (pinned below).
+  afterAll(async () => { await facade?.disconnect(); });
 
   test('direct insert, the drained sink and the serve wiring all land; raw writes stay denied', async () => {
     expect(isDeploymentRuntime(facade)).toBe(true);
@@ -210,12 +216,21 @@ describe('E2: volunteer events through the ordinary createEngine facade', () => 
       .rejects.toMatchObject({ code: 'writer_coordinator_required' });
     await expect(facade.executeRaw('DELETE FROM context_volunteer_events'))
       .rejects.toMatchObject({ code: 'writer_coordinator_required' });
+    // Recording never starts a persistence consumer on the engine behind the facade.
+    expect(persistenceConsumerStatus(facade).state).toBe('not_running');
+  });
+
+  test('a facade transaction handle is refused (no raw transaction escapes); the facade itself still records', async () => {
+    await expect(facade.transaction(tx => insertVolunteerEvents(tx, [{ ...ROW, slug: 'e2/tx' }])))
+      .rejects.toMatchObject({ code: 'writer_coordinator_required' });
+    const rows = await facade.executeRaw<{ n: number }>("SELECT count(*)::int AS n FROM context_volunteer_events WHERE slug='e2/tx'");
+    expect(rows[0].n).toBe(0);
   });
 
   test('a denied insert warns with a fixed label and throttles, never a silent swallow or a private leak', async () => {
     const warning = spyOn(console, 'error').mockImplementation(() => {});
     let now = 1_000;
-    const clock = spyOn(Date, 'now').mockImplementation(() => now);
+    const clock = spyOn(performance, 'now').mockImplementation(() => now);
     const denied = { executeRaw: async () => {
       throw new OperationError('writer_coordinator_required', 'synthetic-secret-db-error-body /private/path');
     } } as unknown as BrainEngine;
@@ -227,11 +242,22 @@ describe('E2: volunteer events through the ordinary createEngine facade', () => 
       logVolunteerEventsFireAndForget(denied, [ROW]);
       await awaitPendingVolunteerEventWrites(2_000);
       expect(warning).toHaveBeenCalledTimes(1); // inside the 60 s window: counted, not logged
+      // Wall-clock steps in either direction change nothing (monotonic throttle).
+      let wall = Date.now();
+      const wallClock = spyOn(Date, 'now').mockImplementation(() => wall);
+      try {
+        for (const step of [-3_600_000, 7_200_000, -86_400_000]) {
+          wall += step;
+          logVolunteerEventsFireAndForget(denied, [ROW]);
+          await awaitPendingVolunteerEventWrites(2_000);
+        }
+      } finally { wallClock.mockRestore(); }
+      expect(warning).toHaveBeenCalledTimes(1);
       now += 60_000;
       logVolunteerEventsFireAndForget(denied, [ROW]);
       await awaitPendingVolunteerEventWrites(2_000);
       expect(warning).toHaveBeenCalledTimes(2);
-      expect(warning.mock.calls[1][0]).toContain('suppressed_batches=1');
+      expect(warning.mock.calls[1][0]).toContain('suppressed_batches=4');
       now += 60_000; // the count restarts after each logged warning
       logVolunteerEventsFireAndForget(denied, [ROW]);
       await awaitPendingVolunteerEventWrites(2_000);
@@ -247,9 +273,154 @@ describe('E2: volunteer events through the ordinary createEngine facade', () => 
   test('maintenance diagnostics admit only fixed reason labels', () => {
     expect(maintenanceFailureReason(new OperationError('writer_coordinator_required', 'x'))).toBe('writer_coordinator_required');
     expect(maintenanceFailureReason({ code: '25006', message: 'private' })).toBe('read_only_transaction');
+    expect(maintenanceFailureReason({ code: '42501', message: 'private role' })).toBe('permission_denied');
     expect(maintenanceFailureReason({ code: '42P01', message: 'private table' })).toBe('missing_relation');
     expect(maintenanceFailureReason({ code: 'synthetic-secret', message: 'private body' })).toBe('unexpected_error');
     expect(maintenanceFailureReason(new Error('no code'))).toBe('unexpected_error');
     expect(maintenanceFailureReason(undefined)).toBe('unexpected_error');
+  });
+});
+
+describe('E2 round 1: sink caps, latch, shutdown flush, disconnect', () => {
+  const ROW: VolunteerEventRow = { source_id: 'src-a', slug: 'e2/cap', confidence: 0.8,
+    match_arm: 'entity', rationale: 'synthetic', channel: 'op', session_id: 's-1' };
+  const rows = (n: number, over: Partial<VolunteerEventRow> = {}) => Array.from({ length: n }, (_, i) => ({ ...ROW, slug: `e2/cap-${i}`, ...over }));
+
+  test('per-session cap: rows past it are dropped with a recording_capped warning; the window reopens on the monotonic clock', async () => {
+    const captured: CapturedInsert[] = [];
+    const engine = stubEngine(captured);
+    const warning = spyOn(console, 'error').mockImplementation(() => {});
+    let now = 5_000;
+    const clock = spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      const cap = VOLUNTEER_EVENT_CAPS.perSessionRows;
+      for (let i = 0; i < cap / 5; i++) logVolunteerEventsFireAndForget(engine, rows(5));
+      logVolunteerEventsFireAndForget(engine, rows(5));
+      logVolunteerEventsFireAndForget(engine, rows(3, { session_id: 's-2' })); // another session still records
+      await awaitPendingVolunteerEventWrites(5_000);
+      const stored = () => captured.reduce((n, c) => n + c.params.length / 8, 0);
+      expect(stored()).toBe(cap + 3);
+      expect(warning).toHaveBeenCalledTimes(1);
+      expect(warning.mock.calls[0][0]).toContain('[volunteer-events] recording_capped: rows=5');
+      expect(JSON.stringify(warning.mock.calls)).not.toContain('s-1');
+      now += VOLUNTEER_EVENT_CAPS.windowMs;
+      logVolunteerEventsFireAndForget(engine, rows(5));
+      await awaitPendingVolunteerEventWrites(5_000);
+      expect(stored()).toBe(cap + 8);
+    } finally { warning.mockRestore(); clock.mockRestore(); }
+  });
+
+  test('per-source cap bounds a caller that rotates session ids; rows without a session count against the source', async () => {
+    const captured: CapturedInsert[] = [];
+    const engine = stubEngine(captured);
+    const warning = spyOn(console, 'error').mockImplementation(() => {});
+    const clock = spyOn(performance, 'now').mockImplementation(() => 9_000);
+    try {
+      const cap = VOLUNTEER_EVENT_CAPS.perSourceRows;
+      for (let i = 0; i < cap / 5; i++) logVolunteerEventsFireAndForget(engine, rows(5, { session_id: `rot-${i}` }));
+      logVolunteerEventsFireAndForget(engine, rows(5, { session_id: 'rot-new' }));
+      logVolunteerEventsFireAndForget(engine, rows(2, { session_id: null }));
+      logVolunteerEventsFireAndForget(engine, rows(2, { source_id: 'src-b', session_id: null }));
+      await awaitPendingVolunteerEventWrites(10_000);
+      const bySource = (src: string) => captured.reduce((n, c) => n + c.params.filter((v, i) => i % 8 === 0 && v === src).length, 0);
+      expect(bySource('src-a')).toBe(cap);
+      expect(bySource('src-b')).toBe(2);
+      expect(warning).toHaveBeenCalledTimes(1);
+      expect(warning.mock.calls[0][0]).toContain('recording_capped: rows=5');
+    } finally { warning.mockRestore(); clock.mockRestore(); }
+  });
+
+  test('a missing table (pre-v117) warns once and stops recording for that engine only', async () => {
+    let calls = 0;
+    const missing = { executeRaw: async () => { calls++; throw Object.assign(new Error('relation "context_volunteer_events" does not exist'), { code: '42P01' }); } } as unknown as BrainEngine;
+    const captured: CapturedInsert[] = [];
+    const warning = spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      logVolunteerEventsFireAndForget(missing, rows(2));
+      await awaitPendingVolunteerEventWrites(2_000);
+      expect(warning).toHaveBeenCalledWith('[volunteer-events] recording_failed: reason=missing_relation rows=2 suppressed_batches=0; delivery telemetry was not persisted');
+      logVolunteerEventsFireAndForget(missing, rows(2));
+      expect(_peekPendingVolunteerEventWritesForTests()).toBe(0);
+      expect(calls).toBe(1);
+      logVolunteerEventsFireAndForget(stubEngine(captured), rows(1, { session_id: 'other' }));
+      await awaitPendingVolunteerEventWrites(2_000);
+      expect(captured).toHaveLength(1);
+      expect(warning).toHaveBeenCalledTimes(1);
+    } finally { warning.mockRestore(); }
+  });
+
+  test('the background-work drainer flushes suppressed failures and capped rows at shutdown', async () => {
+    const warning = spyOn(console, 'error').mockImplementation(() => {});
+    let now = 1_000;
+    const clock = spyOn(performance, 'now').mockImplementation(() => now);
+    const failing = stubEngine([], true);
+    try {
+      logVolunteerEventsFireAndForget(failing, rows(1, { session_id: 'f-1' }));
+      logVolunteerEventsFireAndForget(failing, rows(1, { session_id: 'f-2' }));
+      logVolunteerEventsFireAndForget(failing, rows(1, { session_id: 'f-3' }));
+      await awaitPendingVolunteerEventWrites(2_000);
+      expect(warning).toHaveBeenCalledTimes(1);
+      await drainBackgroundWorkBeforeDisconnect();
+      expect(warning).toHaveBeenCalledTimes(2);
+      expect(warning.mock.calls[1][0]).toContain('recording_failed: suppressed_batches=2 at shutdown');
+      await drainBackgroundWorkBeforeDisconnect();
+      expect(warning).toHaveBeenCalledTimes(2); // nothing left to flush
+    } finally { warning.mockRestore(); clock.mockRestore(); }
+  });
+
+  test('disconnect settles a pending fire-and-forget insert before closing, without disposing any consumer', async () => {
+    const own = await createEngine({ engine: 'pglite' });
+    await own.connect({ engine: 'pglite' }); await own.initSchema();
+    const warning = spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      logVolunteerEventsFireAndForget(own, rows(3, { source_id: 'default', session_id: 'disc' }));
+      expect(_peekPendingVolunteerEventWritesForTests()).toBe(1);
+      await own.disconnect();
+      expect(_peekPendingVolunteerEventWritesForTests()).toBe(0);
+      expect(warning).not.toHaveBeenCalled();
+    } finally { warning.mockRestore(); }
+  });
+
+  test('sibling retrieval telemetry warning withholds private database error text', async () => {
+    _resetTrackRetrievalCacheForTests();
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    const failed = { getConfig: async () => 'true', executeRaw: async () => {
+      throw Object.assign(new Error('synthetic-secret-db-error-body /private/path'), { code: '25006' });
+    } } as unknown as BrainEngine;
+    try {
+      bumpLastRetrievedAt(failed, [123]);
+      await awaitPendingLastRetrievedWrites();
+      expect(warn).toHaveBeenCalledWith('[last-retrieved] write-back failed (best-effort): read_only_transaction');
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('synthetic-secret');
+    } finally { warn.mockRestore(); _resetTrackRetrievalCacheForTests(); }
+  });
+
+  test('persistenceEngine( is called only at the reviewed call sites', () => {
+    // A new caller unwraps the deployment facade: review it, then add it here.
+    const expected: Record<string, number> = {
+      'src/commands/agent-register.ts': 1, 'src/commands/serve-http.ts': 11,
+      'src/core/context/session-state.ts': 2, 'src/core/context/volunteer-events.ts': 2,
+      'src/core/last-retrieved.ts': 1, 'src/core/ops/persistence.ts': 1,
+      'src/core/persistence/administration.ts': 1, 'src/core/persistence/deployment-runtime.ts': 1,
+      'src/core/persistence/identity.ts': 2, 'src/core/persistence/memory-mutations.ts': 2,
+      'src/core/persistence/page-mutations.ts': 1, 'src/core/persistence/provider.ts': 1,
+      'src/core/persistence/retrieval-maintenance.ts': 1, 'src/core/persistence/service.ts': 7,
+      'src/core/persistence/source-lifecycle.ts': 1, 'src/core/persistence/sync-run.ts': 1,
+      'src/mcp/http-transport.ts': 1,
+    };
+    const root = join(import.meta.dir, '..');
+    const found: Record<string, number> = {};
+    const walk = (dir: string) => {
+      for (const name of readdirSync(join(root, dir))) {
+        const rel = `${dir}/${name}`;
+        if (statSync(join(root, rel)).isDirectory()) walk(rel);
+        else if (/\.(ts|tsx|mjs|js)$/.test(name)) {
+          const n = (readFileSync(join(root, rel), 'utf8').match(/persistenceEngine\(/g) ?? []).length;
+          if (n) found[rel] = n;
+        }
+      }
+    };
+    walk('src');
+    expect(found).toEqual(expected);
   });
 });

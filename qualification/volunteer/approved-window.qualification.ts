@@ -48,10 +48,12 @@ test('strict 2160 h boundary through the admitted path; manual and shorter windo
     expect(purged).toBe(2);
   });
   expect(await volunteerSlugs(engine)).toEqual(['e1-boundary', 'e1-fresh']);
-  // The legacy days entry point at its 90-day default is the same window. Outside
-  // the pinned transaction e1-boundary is now strictly older than 2160 h.
+  // The legacy days entry point at its 90-day default is the same window, with an
+  // explicit boundary: 2160 h + 1 s is past it, 2159 h is inside.
+  await engine.executeRaw('DELETE FROM context_volunteer_events');
+  await seedVolunteerEvents(engine, { 'e1-just-past': 2160 + 1 / 3600, 'e1-just-inside': 2159 });
   expect(await withAutomaticRetention('volunteer-telemetry', () => purgeStaleVolunteerEvents(engine))).toBe(1);
-  expect(await volunteerSlugs(engine)).toEqual(['e1-fresh']);
+  expect(await volunteerSlugs(engine)).toEqual(['e1-just-inside']);
 });
 
 test('dry-run is inert; shared maintenance and the cycle purge phase delete and report', async () => {
