@@ -17,7 +17,8 @@
  *     have before (we know it could be any of {X, Y, Z}, not "this is
  *     definitely `render`").
  *   - Leave it unresolved if zero chunks match (call is to something
- *     defined in another file — caller's resolver expands via two-pass).
+ *     defined in another file — caller's resolver expands via two-pass,
+ *     at read time by symbol name; that pass never writes edge_metadata).
  *
  * Every write is exclusive (E2, owner decision 2026-10-29): an edge ends with
  * exactly its current outcome's resolution keys. A changed outcome drops the

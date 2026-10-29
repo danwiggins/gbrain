@@ -397,7 +397,11 @@ checkout never suppresses them.
   An edge whose stored keys already match its outcome gets the same jsonb
   value. Edges torn by earlier merge writes are cleaned only when their chunk
   is walked again (watermark NULL or older than `EDGE_EXTRACTOR_VERSION_TS`);
-  there is no backfill sweep.
+  there is no backfill sweep. Removing resolution keys from an unmatched edge
+  cannot erase a cross-file resolution: the cross-file pass
+  (`search/two-pass.ts:expandAnchors`) resolves at read time by
+  `symbol_name_qualified` and never writes `edge_metadata`; only this resolver
+  writes the resolution keys (both pinned by tests).
 ## Track D4: takes-phase adapters
 
 ### Native behaviour measured before building (legacy cycle routes)

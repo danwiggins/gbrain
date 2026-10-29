@@ -253,6 +253,39 @@ describe('E2: the legacy resolver writes exclusively (owner decision 2026-10-29)
     expect(await metaById(torn)).toEqual({ resolved_chunk_id: parse });
   });
 
+  test('cross-file resolution is read-time only: a re-walk that clears stale keys does not lose the cross-file neighbour', async () => {
+    await registerSource(engine, 'source-a');
+    const pageA = await insertCodePage(engine, 'source-a', 'src/caller.ts');
+    const pageB = await insertCodePage(engine, 'source-a', 'src/target.ts');
+    const caller = await insertChunk(engine, pageA, 0, 'caller', 'function');
+    const target = await insertChunk(engine, pageB, 0, 'externalFn', 'function');
+    // Worst case: a resolution key pointing at the cross-file target (no writer produces it; pinned below).
+    const e = await insertEdge(engine, caller, 'externalFn', 'source-a', { resolved_chunk_id: target });
+    await resolveSymbolEdgesIncremental(engine, { sourceId: 'source-a' });
+    expect(await metaById(e)).toEqual({});
+    const { expandAnchors } = await import('../../src/core/search/two-pass.ts');
+    const anchor = { chunk_id: caller, score: 1 } as unknown as import('../../src/core/types.ts').SearchResult;
+    const expanded = await expandAnchors(engine, [anchor], { walkDepth: 1, sourceId: 'source-a' });
+    expect(expanded.map(c => c.chunk_id)).toContain(target);
+  });
+
+  test('only the symbol resolver writes resolution keys (cross-file passes never persist them)', () => {
+    const { readFileSync, readdirSync, statSync } = require('node:fs') as typeof import('node:fs');
+    const { join } = require('node:path') as typeof import('node:path');
+    const root = join(import.meta.dir, '..', '..');
+    const hits: string[] = [];
+    const walk = (dir: string) => {
+      for (const name of readdirSync(join(root, dir))) {
+        const rel = `${dir}/${name}`;
+        if (statSync(join(root, rel)).isDirectory()) walk(rel);
+        else if (/\.(ts|tsx|sql)$/.test(name) && readFileSync(join(root, rel), 'utf8').includes('resolved_chunk_id')) hits.push(rel);
+      }
+    };
+    walk('src');
+    // symbol-resolver: the writer; worker-phase-derived: the verifier (reads); cycle.ts: a comment.
+    expect(hits.sort()).toEqual(['src/core/autopilot-service/worker-phase-derived.ts', 'src/core/chunkers/symbol-resolver.ts', 'src/core/cycle.ts']);
+  });
+
   test('a torn edge is cleaned only when its chunk is walked again (no backfill sweep)', async () => {
     await registerSource(engine, 'source-a');
     const page = await insertCodePage(engine, 'source-a', 'src/fresh.ts');
