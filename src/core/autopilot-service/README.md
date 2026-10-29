@@ -814,16 +814,16 @@ prefix. None makes a provider call.
 
 ### Freshness stamping (deliberate change)
 
-With D6, every census phase except `grade_takes`, `calibration_profile` (D4b)
-and `conversation_facts_backfill` (D5) has a verifier. Once those land, a
+With D4b and D6, every census phase except `conversation_facts_backfill` (D5)
+has a verifier. Once that lands, a
 protected `autopilot-cycle` job whose every planned phase verifies (excluded
 phases are genuine exclusions) stamps `last_source_cycle_at` /
 `last_full_cycle_at` for its source. This is the design (owner approved; the
 autopilot is paused, all phases disallowed, at cutover). A non-default
 source's plan is the freshness set, so its fully verified cycles stamp first.
 `test/autopilot-worker-phase-maintenance.serial.test.ts` pins the result to the
-verifier coverage: on the D6 branch alone nothing is stamped; on the composed
-head (empty `unverified`) the stamp is asserted.
+verifier coverage: until D5 lands nothing is stamped; on the composed head
+(empty `unverified`) a new stamp is asserted.
 
 ### D6 follow-ups (known, not fixed)
 
