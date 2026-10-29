@@ -40,7 +40,9 @@ import { withCoordinatedWrite } from '../src/core/persistence/context.ts';
 import { registerLocalWriter } from '../src/core/persistence/identity.ts';
 import { admitWrite } from '../src/core/persistence/journal.ts';
 import { CONVERSATION_ROW_BASE } from '../src/core/persistence/conversation-facts-publication.ts';
-import { extractFactsFromTurnWithOutcome, FrozenFactsRequestError } from '../src/core/facts/extract.ts';
+import { describeFactsExtractionRequest, extractFactsFromTurnWithOutcome, FrozenFactsRequestError } from '../src/core/facts/extract.ts';
+import { admitConversationFacts } from '../src/core/persistence/conversation-facts-publication.ts';
+import { rebuildCfbIntent } from '../src/core/autopilot-service/worker-phase-conversation-facts.ts';
 import { MinionWorker } from '../src/core/minions/worker.ts';
 import { registerBuiltinHandlers } from '../src/commands/jobs.ts';
 import { runPhaseConversationFactsBackfill } from '../src/core/cycle/conversation-facts-backfill.ts';
@@ -65,7 +67,7 @@ const OTHER = `cfb-other-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
 const bearers = new Map<string, string>();
 const config = { engine: BACKEND } as unknown as GBrainConfig & Record<string, unknown>;
 let chatCalls = 0; let embedCalls = 0; let lastDaemonError: unknown;
-const guardSeen: boolean[] = []; const chatInputs: string[] = [];
+const guardSeen: boolean[] = []; const chatInputs: string[] = []; const chatSystems: string[] = [];
 let onChat: ((content: string) => Promise<void>) | null = null; let failTransport = false;
 const NO_PACK_PHASES = 'synthetic-no-cycle-phases';
 let restorePacks: () => void = () => {};
@@ -94,7 +96,7 @@ beforeAll(async () => {
   __setChatTransportForTests(async (opts: ChatOpts): Promise<ChatResult> => {
     chatCalls++;
     const content = String(opts.messages[0]?.content ?? '');
-    chatInputs.push(content);
+    chatInputs.push(content); chatSystems.push(String(opts.system ?? ''));
     guardSeen.push(hasAIInvocationGuard());
     if (onChat) await onChat(content);
     if (failTransport) throw new Error('socket hang up (synthetic transport failure, no usage)');
@@ -650,3 +652,36 @@ test('coordinator path: a page made private (same revision) or edited after admi
   expect(req2.state === 'failed' || req2.state === 'conflict').toBe(true);
   expect(await factsOf('meetings/b')).toEqual([]);
 }, 180_000);
+
+test('the extractor executes the frozen policy: a live appendix and token cap are not read when a frozen request is given', async () => {
+  await engine.setConfig('facts.extraction_prompt_appendix', 'LIVE-APPENDIX-NEVER-SENT');
+  await engine.setConfig('facts.extraction_max_tokens', '9999');
+  const policy = { model: MODEL, maxTokens: 4000, promptAppendix: null, junkFilter: true };
+  const input = { turnText: 'Alice: the renewal plan', source: PER_SEGMENT_SOURCE_PREFIX };
+  const d = describeFactsExtractionRequest(input, policy);
+  chatSystems.length = 0;
+  const out = await extractFactsFromTurnWithOutcome({ ...input, engine, frozenRequest: { policy, digest: digest(d) } });
+  expect(out.ok).toBe(true);
+  expect(chatSystems).toHaveLength(1);
+  expect(chatSystems[0]).not.toContain('LIVE-APPENDIX-NEVER-SENT');
+  await engine.executeRaw("DELETE FROM config WHERE key IN ('facts.extraction_prompt_appendix','facts.extraction_max_tokens')");
+}, 60_000);
+
+test('the preparer binds each request to the intent rebuilt from its job: a tampered intent in scope is refused, nothing replaced', async () => {
+  await seedPage('meetings/a', 'meeting', MEETING);
+  const f = await fixture();
+  const job = await f.claim('lease-a');
+  expect(await f.control.runPhases(job.id, 'lease-a')).toMatchObject({ state: 'completed' });
+  const before = (await factsOf('meetings/a')).map(r => r.fact);
+  const b = await bindingOf(job.id);
+  const intent = (await rebuildCfbIntent(engine, b, 0))!;
+  const tampered = { ...intent, facts: intent.facts.map((x, i) => (i === 0 ? { ...x, fact: 'TAMPERED-FACT' } : x)) };
+  const auth = await provider.verifyAccessToken(f.bearer) as never;
+  const row = await admitConversationFacts(engine, auth, randomUUID(), tampered, config, 10_000).catch(error => error);
+  void row;
+  const reqs = await engine.executeRaw<{ state: string; error_code: string | null }>("SELECT state,error_code FROM persistence_requests WHERE principal_id=$1 ORDER BY created_at", [f.client.clientId]);
+  expect(reqs).toHaveLength(2);
+  expect(reqs[1].state).toBe('failed');
+  expect((await factsOf('meetings/a')).map(r => r.fact)).toEqual(before);
+  expect(before).not.toContain('TAMPERED-FACT');
+}, 120_000);
