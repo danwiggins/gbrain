@@ -96,7 +96,7 @@ export interface CfbSettings {
   raw: Record<string, string | null>;
   policy: { model: string; maxTokens: number; promptAppendix: string | null; junkFilter: boolean };
   /** Frozen with the plan: the embedding model the guard admits and the facts column dimension it must match. */
-  embedding: { model: string | null; dims: number | null };
+  embedding: { model: string | null; dims: number | null; invocation: string | null };
 }
 /** What every paid call is bound to (the gate and the pre-dispatch re-read compare this digest). */
 const policyDigest = (s: Pick<CfbSettings, 'policy' | 'embedding'>) => digest({ policy: s.policy, embedding: s.embedding });
@@ -151,10 +151,13 @@ export async function resolveCfbSettings(db: BrainEngine): Promise<CfbSettings> 
   const walltimeMs = Math.min(num(raw[`${CFG}.max_walltime_min`], 20), num(raw[`${CFG}.max_total_walltime_min`], 30)) * 60_000;
   const [model, maxTokens, promptAppendix, junkFilter] = await Promise.all([getFactsExtractionModel(db), getFactsExtractionMaxTokens(db),
     getFactsExtractionPromptAppendix(db), isJunkFilterEnabled(db)]);
-  let embedding: CfbSettings['embedding'] = { model: null, dims: null };
+  let embedding: CfbSettings['embedding'] = { model: null, dims: null, invocation: null };
   try {
     const { getEmbeddingModel, getEmbeddingDimensions } = await import('../ai/gateway.ts');
-    embedding = { model: getEmbeddingModel(), dims: getEmbeddingDimensions() };
+    const { resolveRecipe } = await import('../ai/model-resolver.ts');
+    const model = getEmbeddingModel(); const { parsed, recipe } = resolveRecipe(model);
+    // The exact provider identity the gateway names the attempt with (`<recipe>:<model>`).
+    embedding = { model, dims: getEmbeddingDimensions(), invocation: `${recipe.id}:${parsed.modelId}` };
   } catch { /* gateway not configured in this process: no embedding is admitted */ }
   return { types, concreteTypes: pageTypesForAllowed(types), capUsd, walltimeMs, raw, policy: { model, maxTokens, promptAppendix, junkFilter }, embedding };
 }
@@ -209,9 +212,13 @@ export async function measureCfbWindow(db: BrainEngine, sourceId: string, settin
   const counts: Record<string, number> = {}; const work: Array<{ page: Page; c: PageClass }> = [];
   let candidates = 0; let truncated = false; let workCount = 0;
   outer: for (const type of settings.concreteTypes) {
-    for (let offset = 0; ; offset += BATCH) {
-      // Source-scoped by the engine (WHERE p.source_id=$n, live pages only); slug order keeps offset paging deterministic.
-      const batch = await db.listPages({ type: type as PageType, sourceId, limit: BATCH, offset, sort: 'slug' });
+    for (let after = ''; ;) {
+      // Keyset on slug within the bound source (a deletion between batches cannot shift a page past the cursor).
+      const slugs = await db.executeRaw<{ slug: string }>(`SELECT slug FROM pages WHERE source_id=$1 AND type=$2 AND deleted_at IS NULL
+        AND slug>$3 ORDER BY slug LIMIT $4`, [sourceId, type, after, BATCH]);
+      const batch: Page[] = [];
+      for (const r of slugs) { const p = await db.getPage(r.slug, { sourceId }); if (p) batch.push(p); }
+      if (slugs.length) after = slugs[slugs.length - 1].slug;
       const ctx = await classifyCtx(db, sourceId, batch.map(p => p.slug));
       for (const page of batch) {
         const c = classifyPage(page, ctx);
@@ -220,7 +227,7 @@ export async function measureCfbWindow(db: BrainEngine, sourceId: string, settin
         if (++candidates > CFB_WINDOW_LIMIT) { truncated = true; break outer; }
         if (WORK.has(c.kind)) { workCount++; if (work.length < limit) work.push({ page, c }); }
       }
-      if (batch.length < BATCH) break;
+      if (slugs.length < BATCH) break;
     }
   }
   return { window: { candidates, counts, work: workCount, truncated } satisfies CfbWindow, work };
@@ -229,17 +236,22 @@ export async function measureCfbWindow(db: BrainEngine, sourceId: string, settin
 const segmentText = (page: Pick<Page, 'title' | 'slug'>, seg: ConversationSegment) => renderSegmentForExtraction(page.title || page.slug, seg);
 const sessionOf = (slug: string) => `${PER_SEGMENT_SOURCE_PREFIX}:${slug}`;
 /** The provider request the native extractor builds for this segment under the frozen policy (bytes for pricing). */
-function requestBytes(policy: CfbSettings['policy'], text: string, slug: string): { bytes: number; digest: string } | null {
-  const d = describeFactsExtractionRequest({ turnText: text, sessionId: sessionOf(slug), source: PER_SEGMENT_SOURCE_PREFIX }, policy);
+const turnOf = (text: string, slug: string) => ({ turnText: text, sessionId: sessionOf(slug), source: PER_SEGMENT_SOURCE_PREFIX,
+  maxFactsPerTurn: CFB_FACTS_PER_SEGMENT });
+/** The provider request the native extractor builds for this segment under the frozen policy: bytes, digest and its two output caps. */
+function requestBytes(policy: CfbSettings['policy'], text: string, slug: string): { bytes: number; digest: string; caps: [number, number] } | null {
+  const d = describeFactsExtractionRequest(turnOf(text, slug), policy);
   if (d.disposition !== 'provider') return null;
-  return { bytes: Buffer.byteLength(d.system) + Buffer.byteLength(d.malformedReminder) + Buffer.byteLength(d.userContent), digest: digest(d) };
+  return { bytes: Buffer.byteLength(d.system) + Buffer.byteLength(d.malformedReminder) + Buffer.byteLength(d.userContent), digest: digest(d),
+    caps: [d.maxTokens, d.truncationRetryMaxTokens] };
 }
-/** Upper bound for one segment: the call and both native retries at their caps, plus one embedding per admitted fact. */
-function segmentEstimate(policy: CfbSettings['policy'], bytes: number, overrides: Parameters<typeof costForUsage>[4], embedModel: string): number | null {
-  const first = costForUsage(policy.model, bytes, policy.maxTokens, 'chat', overrides);
-  const retry = costForUsage(policy.model, bytes, policy.maxTokens * 2, 'chat', overrides);
+/** Upper bound for one segment: the call and both native retries at the request's own caps, plus one embedding per admitted fact. */
+function segmentEstimate(policy: CfbSettings['policy'], bytes: number, caps: [number, number], overrides: Parameters<typeof costForUsage>[4],
+  embedModel: string | null): number | null {
+  const first = costForUsage(policy.model, bytes, caps[0], 'chat', overrides);
+  const retry = costForUsage(policy.model, bytes, Math.max(...caps), 'chat', overrides);
   if (first === null || retry === null) return null;
-  const embed = costForUsage(embedModel, EMBED_INPUT_TOKENS, 0, 'embed', overrides) ?? 0;
+  const embed = embedModel ? costForUsage(embedModel, EMBED_INPUT_TOKENS, 0, 'embed', overrides) ?? 0 : 0;
   return first + 2 * retry + CFB_FACTS_PER_SEGMENT * embed;
 }
 export interface CfbAttemptLedger { chat: number; embed: number; unknownUsage: boolean; }
@@ -252,15 +264,16 @@ export interface CfbAttemptLedger { chat: number; embed: number; unknownUsage: b
  * NULL embedding, as on a gateway outage); anything else outside is refused
  * before it is made.
  */
-export interface CfbFrozenCall { model: string; maxTokens: number; embeddingModel: string | null; }
+/** The frozen request a guard admits: its chat model, exactly its output caps, and the embedding provider identity (one text per send). */
+export interface CfbFrozenCall { model: string; caps: readonly number[]; embeddingInvocation: string | null; }
 export function cfbAttemptGuard(promptBytes: number, estimateUsd: number, overrides: Parameters<typeof costForUsage>[4],
   ledger: CfbAttemptLedger = { chat: 0, embed: 0, unknownUsage: false }, frozen?: CfbFrozenCall): AIInvocationGuard {
   let admitted = 0;
   return async call => {
     const isChat = call.kind === 'chat'; const isEmbed = call.kind === 'embedding';
     // Exactly the frozen request: its model, one of its two output caps, its embedding model. Anything else is refused, never re-priced.
-    if (frozen && ((isChat && (call.model !== frozen.model || ![frozen.maxTokens, frozen.maxTokens * 2].includes(call.maxOutputTokens ?? -1)))
-      || (isEmbed && (frozen.embeddingModel === null || !sameEmbeddingModel(call.model, frozen.embeddingModel))))) {
+    if (frozen && ((isChat && (call.model !== frozen.model || !frozen.caps.includes(call.maxOutputTokens ?? -1)))
+      || (isEmbed && (frozen.embeddingInvocation === null || call.model !== frozen.embeddingInvocation)))) {
       throw new OperationError('budget_exhausted', 'This provider attempt is not the frozen request settled before the call.');
     }
     const cost = isChat ? costForUsage(call.model, promptBytes, call.maxOutputTokens ?? Number.POSITIVE_INFINITY, 'chat', overrides)
@@ -274,11 +287,6 @@ export function cfbAttemptGuard(promptBytes: number, estimateUsd: number, overri
   };
 }
 
-/** The gateway names the embedding attempt `<recipe>:<model>`; the configured model may be `<provider>:<model>` or `<provider>/<model>`. */
-function sameEmbeddingModel(invoked: string, configured: string): boolean {
-  const tail = (m: string) => m.replace('/', ':').split(':').slice(1).join(':') || m;
-  return invoked === configured || tail(invoked) === tail(configured);
-}
 const attemptKey = (slug: string) => `gbrain-protected-cfb-attempt:${slug}`;
 const attemptHash = (item: PlanItem, seg: PlanSegment) => digest({ token: item.versionToken, index: seg.index, text: seg.textDigest }).slice(0, 16);
 async function unresolvedAttempts(tx: Pick<BrainEngine, 'executeRaw'>, sourceId: string, slug: string, hash: string): Promise<number> {
@@ -426,6 +434,8 @@ export async function runProtectedConversationFactsBackfill(raw: BrainEngine, pe
     if (!window.truncated && window.work === 0) return finish('no_eligible', true); // native: the rollup fires on no-op runs too
     await refreshGateway(raw);
     if (!isAvailable('chat', settings.policy.model)) return finish('provider_unavailable');
+    // Facts must not publish with NULL embeddings while an embedding provider is serving: freeze its identity or refuse.
+    if (isAvailable('embedding') && (!settings.embedding.invocation || !settings.embedding.dims)) return finish('provider_unavailable');
     if (costForUsage(settings.policy.model, 1, 1, 'chat', await loadPricingOverrides(raw)) === null) return finish('provider_unpriced');
     try { await assertFactsEmbeddingDimMatchesConfig(raw); } catch { return finish('embedding_dimension_mismatch'); }
     const items: PlanItem[] = [];
@@ -450,7 +460,6 @@ export async function runProtectedConversationFactsBackfill(raw: BrainEngine, pe
   counts.planned = plan.items.length;
   counts.segments = plan.items.reduce((n, i) => n + i.segments.length, 0);
   const overrides = await loadPricingOverrides(raw);
-  const { getEmbeddingModel } = await import('../ai/gateway.ts');
   let committed = 0;
   for (const item of plan.items) for (const seg of item.segments) {
     const done = await readPhaseArtifact<SegRecord>(raw, b.jobId, segFile(item.ordinal, seg.index));
@@ -513,7 +522,7 @@ export async function runProtectedConversationFactsBackfill(raw: BrainEngine, pe
           if (!providerReady) { await refreshGateway(raw); providerReady = true; }
           phase = await prepareWorkerExecutionPhase(raw, permit);
           await guard.heartbeat();
-          const embedModel = s.embedding.model ?? getEmbeddingModel();
+          const embedModel = s.embedding.invocation;
           const g = await raw.transaction(async tx => {
             await guard.fence(tx, phase);
             // The switches are re-read at every paid-call admission point, not once per claim.
@@ -529,13 +538,13 @@ export async function runProtectedConversationFactsBackfill(raw: BrainEngine, pe
             try { await assertFactsEmbeddingDimMatchesConfig(tx); } catch { return { kind: 'settings_changed' as const }; }
             const req = requestBytes(s.policy, text, item.slug);
             if (!req) return { kind: 'skipped_turn' as const };
-            const estimateUsd = segmentEstimate(s.policy, req.bytes, overrides, embedModel);
+            const estimateUsd = segmentEstimate(s.policy, req.bytes, req.caps, overrides, embedModel);
             if (estimateUsd === null || committed + estimateUsd > s.capUsd) return { kind: 'budget' as const };
             if (await unresolvedAttempts(tx, b.sourceId, item.slug, hash) >= MAX_CFB_UNRESOLVED_ATTEMPTS) return { kind: 'attempt_bound' as const };
             await writePhaseArtifact(tx, b.jobId, attemptFile(item.ordinal, seg.index), { ...segHeader, promptDigest: req.digest, estimateUsd } satisfies SegAttempt);
             await adjustAttempts(tx, b.sourceId, item.slug, hash, 1);
             await settleSpend(tx, b, estimateUsd, s.policy.model);
-            return { kind: 'disclose' as const, text, bytes: req.bytes, requestDigest: req.digest, estimateUsd };
+            return { kind: 'disclose' as const, text, bytes: req.bytes, requestDigest: req.digest, caps: req.caps, estimateUsd };
           });
           if (g.kind === 'disabled' || g.kind === 'extraction_disabled') { switchedOff = g.kind; break; }
           if (g.kind === 'budget') { counts.budgetExhausted = true; break; }
@@ -553,9 +562,10 @@ export async function runProtectedConversationFactsBackfill(raw: BrainEngine, pe
               // the extractor executes the FROZEN policy, refusing unless its request still has the disclosed digest.
               if (policyDigest(await resolveCfbSettings(raw)) !== policyDigest(s)) throw new FrozenFactsRequestError();
               const out = await withAIInvocationGuard(cfbAttemptGuard(g.bytes, g.estimateUsd, overrides, ledger,
-                { model: s.policy.model, maxTokens: s.policy.maxTokens, embeddingModel: s.embedding.model }), () => withBudgetTracker(tracker,
-                () => extractFactsFromTurnWithOutcome({ turnText: g.text, sessionId: sessionOf(item.slug), source: PER_SEGMENT_SOURCE_PREFIX,
-                  engine: raw, abortSignal: signal, frozenRequest: { policy: s.policy, digest: g.requestDigest } })));
+                { model: s.policy.model, caps: g.caps, embeddingInvocation: s.embedding.invocation }), () => withBudgetTracker(tracker,
+                () => extractFactsFromTurnWithOutcome({ ...turnOf(g.text, item.slug), engine: raw, abortSignal: signal,
+                  frozenRequest: { policy: s.policy, digest: g.requestDigest,
+                    embedding: s.embedding.model && s.embedding.dims ? { model: s.embedding.model, dimensions: s.embedding.dims } : null } })));
               if (out.ok) {
                 halt.reset();
                 const extracted = [...out.facts];

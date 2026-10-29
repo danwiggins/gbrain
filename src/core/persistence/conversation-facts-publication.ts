@@ -22,7 +22,7 @@ import type { GBrainConfig } from '../config.ts';
 import { OperationError, type AuthInfo, type OperationContext } from '../ops/contract.ts';
 import { digest, requireUuid } from './digest.ts';
 import type { PreparedMutation } from './coordinator.ts';
-import { parseFactsFence } from '../facts-fence.ts';
+import { compileCanonicalFactRows } from './canonical-projections.ts';
 import type { WriteRequest } from './model.ts';
 
 export const CONVERSATION_FACTS_OPERATION = 'extract_facts';
@@ -30,9 +30,9 @@ export const CONVERSATION_FACTS_KIND = 'conversation_facts_v1';
 /** Every row this command owns for a page starts with this source (segments, terminal, non-extractable). */
 export const CONVERSATION_FACTS_SOURCE_PREFIX = 'cli:extract-conversation-facts';
 /**
- * Published rows are numbered from this fixed base: disjoint from any facts
- * fence on the page (fence rows are small page-local numbers, now or after the
- * fence grows), so neither writer's rows can collide with the other's.
+ * Published rows are numbered from this base, skipping every number the index
+ * or a canonical fence of the page already holds. The fence allocator
+ * (fence-write.ts) seeds below it, so a growing fence never enters the range.
  */
 export const CONVERSATION_ROW_BASE = 1_000_000_000;
 
@@ -182,19 +182,29 @@ export async function prepareConversationFactsMutation(engine: BrainEngine, row:
   };
   await check(engine);
   return { observedRevision: intent.expected_revision, noop: true, validate: check, apply: async tx => {
-    // Own rows = this command's provenance AND not a row of the page's CURRENT canonical facts fence (read under the
-    // coordinator's page CAS): an authored or promoted fence row carrying the same provenance is canonical, never deleted.
+    // Own rows = this command's provenance AND not a row the page's CURRENT canonical fences project (both sections,
+    // compiled exactly as publication compiles them, read under the coordinator's page CAS). A fence that cannot be
+    // parsed losslessly refuses the publication (invalid_params): it proves nothing about which rows are canonical.
     const page = await tx.readPageSnapshot(intent.slug, { sourceId: intent.source_id });
-    const fence = new Map(parseFactsFence(page?.page.compiled_truth ?? '').facts.map(f => [f.rowNum, f.claim]));
+    const canonical = compileCanonicalFactRows({ compiled_truth: page?.page.compiled_truth ?? '', timeline: page?.page.timeline ?? '' },
+      intent.slug, intent.source_id);
+    const canon = new Set(canonical.map(f => `${f.row_num}\u0000${f.fact}`));
     const candidates = await tx.executeRaw<{ id: number; row_num: number | null; fact: string }>(`SELECT id,row_num,fact FROM facts
       WHERE source_id=$1 AND source_markdown_slug=$2 AND source LIKE $3`, [intent.source_id, intent.slug, `${CONVERSATION_FACTS_SOURCE_PREFIX}%`]);
-    const own = candidates.filter(r => r.row_num === null || fence.get(Number(r.row_num)) !== r.fact).map(r => Number(r.id));
+    const own = candidates.filter(r => r.row_num === null || !canon.has(`${Number(r.row_num)}\u0000${r.fact}`)).map(r => Number(r.id));
     if (own.length) await tx.executeRaw('DELETE FROM facts WHERE id=ANY($1::bigint[]) AND source_id=$2', [own, intent.source_id]);
-    const n = own.length; const offset = CONVERSATION_ROW_BASE;
-    const rows = [...intent.facts, intent.audit].map(f => nativeConversationFact({ ...f, row_num: f.row_num + offset }, intent.slug));
+    const n = own.length;
+    // Collision-free positions from CONVERSATION_ROW_BASE: skip every row number the index or a canonical fence holds.
+    const held = await tx.executeRaw<{ row_num: number }>(`SELECT row_num FROM facts WHERE source_id=$1 AND source_markdown_slug=$2
+      AND row_num IS NOT NULL`, [intent.source_id, intent.slug]);
+    const used = new Set([...held.map(r => Number(r.row_num)), ...canonical.map(f => f.row_num)]);
+    let next = CONVERSATION_ROW_BASE; const positions: number[] = [];
+    for (let i = 0; i < intent.facts.length + 1; i++) { while (used.has(next)) next++; positions.push(next); used.add(next); }
+    const offset = CONVERSATION_ROW_BASE;
+    const rows = [...intent.facts, intent.audit].map(f => nativeConversationFact({ ...f, row_num: positions[f.row_num] }, intent.slug));
     const inserted = await tx.insertFacts(rows, { source_id: intent.source_id }); // gbrain-allow-direct-insert: exact protected journaled conversation backfill (native per-page replace), coordinator publication transaction
     if (inserted.ids.length !== rows.length) throw new OperationError('storage_error', 'The conversation facts were not all indexed.');
     return { status: 'inserted', outcome: intent.outcome, version_token: intent.version_token, facts_inserted: intent.facts.length,
-      fact_ids: inserted.ids, replaced: Number(n), row_offset: offset, job_id: intent.job.jobId, ordinal: intent.job.ordinal };
+      fact_ids: inserted.ids, replaced: Number(n), row_base: offset, row_nums: positions, job_id: intent.job.jobId, ordinal: intent.job.ordinal };
   } };
 }

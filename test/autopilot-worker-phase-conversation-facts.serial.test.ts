@@ -40,6 +40,7 @@ import { withCoordinatedWrite } from '../src/core/persistence/context.ts';
 import { registerLocalWriter } from '../src/core/persistence/identity.ts';
 import { admitWrite } from '../src/core/persistence/journal.ts';
 import { CONVERSATION_ROW_BASE } from '../src/core/persistence/conversation-facts-publication.ts';
+import { compileCanonicalFactRows } from '../src/core/persistence/canonical-projections.ts';
 import { describeFactsExtractionRequest, extractFactsFromTurnWithOutcome, FrozenFactsRequestError } from '../src/core/facts/extract.ts';
 import { admitConversationFacts } from '../src/core/persistence/conversation-facts-publication.ts';
 import { rebuildCfbIntent } from '../src/core/autopilot-service/worker-phase-conversation-facts.ts';
@@ -465,7 +466,7 @@ test('conversation_facts_v1 is admitted only inside its protected scope; the per
     .rejects.toMatchObject({ code: 'budget_exhausted' });
   expect(ledger.chat).toBe(3);
   // Bound to the frozen request: its model and one of its two output caps; nothing else, at any price.
-  const frozen = cfbAttemptGuard(1000, 10, overrides, undefined, { model: MODEL, maxTokens: 100, embeddingModel: 'openai:text-embedding-3-large' });
+  const frozen = cfbAttemptGuard(1000, 10, overrides, undefined, { model: MODEL, caps: [100, 200], embeddingInvocation: 'openai:text-embedding-3-large' });
   await frozen({ operation: 'x', kind: 'chat', model: MODEL, maxOutputTokens: 200 });
   await expect(frozen({ operation: 'x', kind: 'chat', model: MODEL, maxOutputTokens: 150 })).rejects.toMatchObject({ code: 'budget_exhausted' });
   await expect(frozen({ operation: 'x', kind: 'chat', model: 'anthropic:claude-sonnet-4-6', maxOutputTokens: 100 })).rejects.toMatchObject({ code: 'budget_exhausted' });
@@ -598,7 +599,7 @@ test('frozen request: an appendix enlarged after the marker commits is refused b
   expect(await outcomeOf(job.id)).toMatchObject({ disposition: 'backlog', published: 0 });
   // The extractor executes only the frozen policy and refuses a request that no longer has the disclosed digest.
   await expect(extractFactsFromTurnWithOutcome({ turnText: 'Alice: renewal', source: PER_SEGMENT_SOURCE_PREFIX, engine,
-    frozenRequest: { policy: { model: MODEL, maxTokens: 4000, promptAppendix: null, junkFilter: true }, digest: 'not-the-digest' } }))
+    frozenRequest: { policy: { model: MODEL, maxTokens: 4000, promptAppendix: null, junkFilter: true }, digest: 'not-the-digest', embedding: null } }))
     .rejects.toBeInstanceOf(FrozenFactsRequestError);
   expect(chatCalls).toBe(0);
 }, 120_000);
@@ -660,7 +661,7 @@ test('the extractor executes the frozen policy: a live appendix and token cap ar
   const input = { turnText: 'Alice: the renewal plan', source: PER_SEGMENT_SOURCE_PREFIX };
   const d = describeFactsExtractionRequest(input, policy);
   chatSystems.length = 0;
-  const out = await extractFactsFromTurnWithOutcome({ ...input, engine, frozenRequest: { policy, digest: digest(d) } });
+  const out = await extractFactsFromTurnWithOutcome({ ...input, engine, frozenRequest: { policy, digest: digest(d), embedding: null } });
   expect(out.ok).toBe(true);
   expect(chatSystems).toHaveLength(1);
   expect(chatSystems[0]).not.toContain('LIVE-APPENDIX-NEVER-SENT');
@@ -684,4 +685,47 @@ test('the preparer binds each request to the intent rebuilt from its job: a tamp
   expect(reqs[1].state).toBe('failed');
   expect((await factsOf('meetings/a')).map(r => r.fact)).toEqual(before);
   expect(before).not.toContain('TAMPERED-FACT');
+}, 120_000);
+
+test('ownership uses the canonical projection of BOTH sections: a timeline fence row and an escaped claim survive; another writer at the base row is skipped', async () => {
+  const fenceOf = (claim: string, row = 1) => `<!--- gbrain:facts:begin -->
+| # | claim | kind | confidence | visibility | notability | valid_from | valid_until | source | context |
+|---|-------|------|------------|------------|------------|------------|-------------|--------|---------|
+| ${row} | ${claim} | fact | 1.0 | world | high | 2024-03-15 |  | cli:extract-conversation-facts |  |
+<!--- gbrain:facts:end -->`;
+  const timeline = fenceOf('Timeline promoted claim', 2);
+  const body = `${MEETING}\n\n${fenceOf('Pipe a \\| b claim')}\n`;
+  await coordinated('default', tx => tx.putPage('meetings/a', { type: 'meeting', title: 'meetings/a', compiled_truth: body, timeline, frontmatter: {} }, { sourceId: 'default' }));
+  const projected = compileCanonicalFactRows({ compiled_truth: body, timeline }, 'meetings/a', 'default');
+  expect(projected.map(r => r.row_num).sort()).toEqual([1, 2]);
+  await coordinated('default', tx => tx.insertFacts([...projected.map(r => ({ ...r, source: PER_SEGMENT_SOURCE_PREFIX })),
+    { fact: 'another writer at the base row', kind: 'fact', source: 'mcp:remember', row_num: CONVERSATION_ROW_BASE, source_markdown_slug: 'meetings/a' }],
+  { source_id: 'default' }));
+  const f = await fixture();
+  const job = await f.claim('lease-a');
+  expect(await f.control.runPhases(job.id, 'lease-a')).toMatchObject({ state: 'completed' });
+  expect(await outcomeOf(job.id)).toMatchObject({ disposition: 'complete', published: 1 });
+  const rows = await factsOf('meetings/a');
+  for (const p of projected) expect(rows.map(r => [r.row_num, r.fact])).toContainEqual([p.row_num, p.fact]);
+  expect(rows.map(r => [r.row_num, r.fact])).toContainEqual([CONVERSATION_ROW_BASE, 'another writer at the base row']);
+  const own = rows.filter(r => r.row_num > CONVERSATION_ROW_BASE).map(r => r.fact);
+  expect(own).toEqual(['The synthetic cohort renews annually', 'The synthetic launch moved to May', 'EXTRACTION_COMPLETE']);
+}, 120_000);
+
+test('a facts fence that becomes unparseable between admission and apply refuses the publication; nothing is replaced', async () => {
+  await seedPage('meetings/a', 'meeting', MEETING);
+  await coordinated('default', tx => tx.insertFacts([{ fact: 'old derived fact', kind: 'fact', source: PER_SEGMENT_SOURCE_PREFIX, row_num: 3,
+    source_markdown_slug: 'meetings/a' }], { source_id: 'default' }));
+  const f = await fixture();
+  const job = await f.claim('lease-a');
+  const corrupt = `PERFORM set_config('gbrain.write_sources','["default"]',true);
+    UPDATE pages SET compiled_truth=compiled_truth || E'\\n<!--- gbrain:facts:begin -->\\n| not | a | table\\n<!--- gbrain:facts:end -->\\n'
+      WHERE source_id='default' AND slug='meetings/a';`;
+  await withTrigger('persistence_requests', "NEW.operation='extract_facts'", corrupt,
+    async () => { expect(await f.control.runPhases(job.id, 'lease-a')).toMatchObject({ state: 'completed' }); });
+  const [req] = await engine.executeRaw<{ state: string; error_code: string | null }>('SELECT state,error_code FROM persistence_requests WHERE principal_id=$1', [f.client.clientId]);
+  // A body edit moves the page revision, so the coordinator's CAS refuses first (conflict); the preparer's
+  // lossless-parse refusal is the same-revision backstop (an unreadable fence is never disclosed by the adapter).
+  expect(['failed', 'conflict']).toContain(req.state);
+  expect((await factsOf('meetings/a')).map(r => r.fact)).toEqual(['old derived fact']);
 }, 120_000);

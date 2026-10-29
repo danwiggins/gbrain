@@ -968,6 +968,17 @@ NEW `last_source_cycle_at`, and one corrupted outcome means no stamp.
   AND is not a row (row_num + claim) of the page's CURRENT canonical facts
   fence, read under the coordinator's page CAS; an authored or promoted fence
   row with that provenance is preserved.
+- Review round 2: ownership compares against `compileCanonicalFactRows` over
+  BOTH body sections (the publication projection and its normalisation); a
+  fence that cannot be parsed losslessly refuses the publication. Positions
+  are allocated from `CONVERSATION_ROW_BASE` skipping every row number the
+  index or a canonical fence holds, and the fence allocator (fence-write.ts)
+  seeds below the base. The frozen request also carries the embedding
+  provider identity and dimension (one text per send; the guard admits only
+  that `<recipe>:<model>`); planning is refused when an embedding provider is
+  serving but its identity cannot be frozen. The guard's output caps come from
+  the frozen request descriptor; `maxFactsPerTurn` is pinned. The window pages
+  by slug keyset.
 - The preparer re-binds each request to the intent REBUILT from its job's
   frozen plan and segment records (job, client, source, page, revision,
   version token, facts: exact digest).

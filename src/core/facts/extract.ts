@@ -213,7 +213,9 @@ export interface ExtractInput {
    * config re-read of model, token cap, appendix or junk filter) and refuse,
    * before any dispatch, unless the request built from it has this digest.
    */
-  frozenRequest?: { policy: FactsRequestPolicy; digest: string };
+  frozenRequest?: { policy: FactsRequestPolicy; digest: string;
+    /** The frozen embedding provider + dimension (null: no embedding is made; facts keep NULL embeddings). One text per send. */
+    embedding: { model: string; dimensions: number } | null };
 }
 
 /** The frozen request no longer builds the disclosed digest: nothing was sent. */
@@ -715,7 +717,10 @@ export async function extractFactsFromTurnWithOutcome(
 
     let embedding: Float32Array | null = null;
     try {
-      embedding = await embedOne(factText);
+      embedding = !frozen ? await embedOne(factText)
+        : frozen.embedding === null ? null
+        : await embedOne(factText, { embeddingModel: frozen.embedding.model, dimensions: frozen.embedding.dimensions,
+          beforeSend: async texts => { if (texts !== 1) throw new FrozenFactsRequestError(); } });
     } catch (err) {
       if (isAbort(err)) throw err;
       // Gateway-down → NULL embedding; classifier still runs without

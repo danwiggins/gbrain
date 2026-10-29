@@ -34,6 +34,7 @@
  * sees the constraint.
  */
 
+import { CONVERSATION_ROW_BASE } from '../persistence/conversation-facts-publication.ts';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, appendFileSync } from 'node:fs';
 import { dirname, isAbsolute, relative } from 'node:path';
@@ -410,8 +411,8 @@ export async function writeFactsToFence(
       try {
         const rows = await engine.executeRaw<{ max_row_num: number | null }>(
           `SELECT MAX(row_num) AS max_row_num FROM facts
-            WHERE source_id = $1 AND source_markdown_slug = $2`,
-          [target.sourceId, target.slug],
+            WHERE source_id = $1 AND source_markdown_slug = $2 AND row_num < $3`, // conversation rows live at/above CONVERSATION_ROW_BASE
+          [target.sourceId, target.slug, CONVERSATION_ROW_BASE],
         );
         dbMaxRowNum = Number(rows[0]?.max_row_num ?? 0);
       } catch {

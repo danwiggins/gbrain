@@ -21,6 +21,7 @@ import { join } from 'node:path';
 
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { writeFactsToFence, lookupSourceLocalPath } from '../src/core/facts/fence-write.ts';
+import { CONVERSATION_ROW_BASE } from '../src/core/persistence/conversation-facts-publication.ts';
 import type { FenceInputFact } from '../src/core/facts/fence-write.ts';
 import { forgetFactInFence } from '../src/core/facts/forget.ts';
 import { readRecentStubGuardEvents } from '../src/core/facts/stub-guard-audit.ts';
@@ -231,6 +232,18 @@ describe('writeFactsToFence — happy path', () => {
     );
     expect(rows.rows.map((r: { row_num: number; fact: string }) => r.row_num)).toEqual([1, 2, 3]);
     expect(rows.rows.map((r: { fact: string }) => r.fact)).toEqual(['Claim 1', 'Claim 2', 'Claim 3']);
+  });
+
+  test('the fence allocator stays below CONVERSATION_ROW_BASE: protected conversation rows never pull fence numbering into their range', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await (engine as any).db.query(`INSERT INTO facts(source_id,fact,kind,source,row_num,source_markdown_slug,valid_from)
+      VALUES('default','a protected conversation row','fact','cli:extract-conversation-facts',$1,'people/carol',now())`, [CONVERSATION_ROW_BASE]);
+    const result = await writeFactsToFence(engine,
+      { sourceId: 'default', localPath: brainDir, slug: 'people/carol', resolutionSource: 'exact_page' }, [baseInput({ fact: 'Claim 1' })]);
+    expect(result.inserted).toBe(1);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const rows = await (engine as any).db.query(`SELECT row_num FROM facts WHERE source_markdown_slug='people/carol' AND fact='Claim 1'`);
+    expect(rows.rows.map((r: { row_num: number }) => r.row_num)).toEqual([1]);
   });
 
   test('appending to a page that already has a facts fence continues row_num sequence', async () => {
