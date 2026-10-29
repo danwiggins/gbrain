@@ -711,11 +711,15 @@ test.skipIf(!realWindow)('purge: the bound-source delete leaves the same residue
 test.skipIf(!realWindow)('purge: HOLD taking effect between authorization and the DELETE deletes nothing (re-read immediately before the statement)', async () => {
   const old = await tombstone('default', 'd6-flip', (realPolicy.policy as any).classes.pages.hours + 1);
   const f = await fixture('default');
-  let reads = 0; // owner-source reads: preflight, adapter decision, window authorization, then the pre-DELETE re-read
-  policyHook = () => (++reads <= 3 ? realPolicy : { policy: HOLD });
+  // Owner source grants the root file's PAGES window only (volunteer held), so the pages pre-DELETE re-read is the
+  // one place a later HOLD can be seen. Reads: preflight, adapter decision, pages authorization, pages pre-DELETE re-read.
+  const window = realPolicy.policy as Extract<RetentionPolicy, { state: 'approved-window' }>;
+  const pagesOnly: RetentionPolicy = { ...window, classes: { pages: window.classes.pages } };
+  let reads = 0;
+  policyHook = () => (++reads <= 3 ? { policy: pagesOnly } : { policy: HOLD });
   const job = await f.claim('flip');
   expect(await f.control.runPhases(job.id, 'flip')).toMatchObject({ state: 'parked', reason: 'purge_policy_changed' });
-  expect(reads).toBeGreaterThanOrEqual(4);
+  expect(reads).toBe(4);
   expect(await pageExists(old)).toBe(true);
   expect(await artifacts(job.id)).not.toContain(outcomeFile('purge', (await bindingOf(job.id)).generation));
 }, 120_000);
