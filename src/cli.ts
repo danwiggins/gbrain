@@ -3121,7 +3121,7 @@ async function handleCliOnly(command: string, args: string[]) {
         await runMigrateEngine(engine, args);
         break;
       }
-      case 'retrieval-rebuild': { const { runRetrievalRebuildCli } = await import('./commands/retrieval-rebuild.ts'); await runRetrievalRebuildCli(engine, args); break; }
+      case 'retrieval-rebuild': { const { runRetrievalRebuildCli } = await import('./commands/retrieval-rebuild.ts'); const { withHostOperatorEngine } = await import('./commands/operator-engine.ts'); await withHostOperatorEngine(command, engine, activeBrainId === 'host', e => runRetrievalRebuildCli(e, args)); break; }
       case 'retrieval-upgrade': {
         // The command README.md + doctor.ts promised since v0.36 but never
         // dispatched. Alias for `migrate embeddings` (#3390).
