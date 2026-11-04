@@ -29,6 +29,7 @@ describe('protectedSchedulerQueue', () => {
     await q.add('embed-catch-up', { sourceId: 'default' }, { idempotency_key: 'k2' });
     expect(calls.map(c => [c.task, c.sourceId])).toEqual([['embed-backfill', undefined], ['embed-backfill', 'default']]);
     expect(calls[0].built).toEqual({ sourceId: 'default', reason: 'autopilot_embed' });
+    expect(calls.map(c => c.eachSource)).toEqual([true, true]); // unscoped remediation fans out per approved source
   });
   test('a job name with no protected task is refused, never enqueued', async () => {
     const { port, calls } = fakePort(); const q = protectedSchedulerQueue(port);

@@ -28,7 +28,7 @@ export function protectedSchedulerQueue(port: AutopilotSchedulerPort): { add: Ad
         return port.submit({ task: name, sourceId: str(data.source_id), key, input: () => ({ ...data }) });
       }
       if (EMBED_REMEDIATION.has(name)) {
-        return port.submit({ task: 'embed-backfill', sourceId: str(data.sourceId), key,
+        return port.submit({ task: 'embed-backfill', sourceId: str(data.sourceId), key, eachSource: true,
           input: sourceId => ({ sourceId, reason: name === 'embed-backfill' && str(data.reason) ? data.reason : `autopilot_${name}` }) });
       }
       throw new OperationError('autopilot_task_unapproved',

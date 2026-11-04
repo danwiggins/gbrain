@@ -23,7 +23,9 @@ export interface AutopilotSchedulerPort {
    * the approval's bound source. Refuses (no row) any task without a scheduler
    * approval whose policy the same client's worker approval also holds.
    */
-  submit(request: { task: string; sourceId?: string; key: string; input: (sourceId: string) => Record<string, unknown> }):
+  submit(request: { task: string; sourceId?: string; key: string; input: (sourceId: string) => Record<string, unknown>;
+    /** Source-scoped work with no source named: submit once per approved source (keys suffixed by source). */
+    eachSource?: boolean }):
     Promise<{ id: number; coalesced: boolean; task: string; sourceId: string }>;
 }
 const starts = new WeakMap<BrainEngine, () => Promise<AutopilotRuntime>>();
@@ -85,9 +87,14 @@ export function bindFactoryAutopilotRuntime(raw: BrainEngine, facade: BrainEngin
           control: createAutopilotControlService(raw, { enabled: true, approvals: [approval], queue: worker.queues[0], singleFlight: true }) }];
       });
       if (!lanes.length) return unavailable();
-      return Object.freeze({
-        async submit(request: Parameters<AutopilotSchedulerPort['submit']>[0]) {
+      const port: AutopilotSchedulerPort = Object.freeze({
+        async submit(request: Parameters<AutopilotSchedulerPort['submit']>[0]): ReturnType<AutopilotSchedulerPort['submit']> {
           const lane = lanes.filter(l => l.tasks.includes(request.task) && (request.sourceId === undefined || l.approval.sourceId === request.sourceId));
+          if (request.eachSource === true && request.sourceId === undefined && lane.length > 1) {
+            const results = [];
+            for (const l of lane) results.push(await port.submit({ ...request, eachSource: false, sourceId: l.approval.sourceId, key: `${request.key}:${l.approval.sourceId}` }));
+            return { ...results[0], coalesced: results.every(r => r.coalesced) };
+          }
           if (lane.length !== 1 || typeof request.key !== 'string' || !request.key) {
             throw new OperationError('autopilot_task_unapproved', `No single protected scheduler approval admits '${String(request.task).slice(0, 80)}'${request.sourceId === undefined ? '' : ` for source ${String(request.sourceId).slice(0, 80)}`}.`);
           }
@@ -104,6 +111,7 @@ export function bindFactoryAutopilotRuntime(raw: BrainEngine, facade: BrainEngin
           return { id: job.id, coalesced: prior !== null || job.requestId !== requestId, task: request.task, sourceId: approval.sourceId };
         },
       });
+      return port;
     })();
     // A failed start is not cached: provisioning can complete before a later tick.
     const pending = scheduler;
