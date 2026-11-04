@@ -3096,7 +3096,7 @@ async function handleCliOnly(command: string, args: string[]) {
       }
       case 'config': {
         const { runConfig } = await import('./commands/config.ts'); const { withHostOperatorEngine } = await import('./commands/operator-engine.ts');
-        await withHostOperatorEngine(command, engine, activeBrainId === 'host', e => runConfig(e, args));
+        await withHostOperatorEngine(command, engine, activeBrainId === 'host', e => runConfig(e, args, { jobEngine: engine }));
         break;
       }
       // doctor is handled before connectEngine() above

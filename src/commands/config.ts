@@ -219,7 +219,8 @@ export async function tryRunConfigEngineFree(args: string[]): Promise<boolean> {
   return handleDbPlaneRoutedKeys(key, value);
 }
 
-export async function runConfig(engine: BrainEngine, args: string[]) {
+/** `jobEngine`: the runtime engine side effects that enqueue work use (the operator engine edits config only). */
+export async function runConfig(engine: BrainEngine, args: string[], opts: { jobEngine?: BrainEngine } = {}) {
   const action = args[0];
 
   if (action === 'show') {
@@ -1029,7 +1030,7 @@ export async function runConfig(engine: BrainEngine, args: string[]) {
         await runModeSwitchUx({
           oldMode: oldSearchMode && isSearchMode(oldSearchMode) ? oldSearchMode : null,
           newMode: value,
-          engine,
+          engine: opts.jobEngine ?? engine,
           isTty: Boolean(process.stdout.isTTY && process.stdin.isTTY),
           // CLI doesn't thread --yes here today; reserved for /ship-style
           // automation paths that can opt into auto-submit.
