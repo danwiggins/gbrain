@@ -2,6 +2,27 @@
 
 All notable changes to GBrain will be documented in this file.
 
+## [0.51.0.9002] - 2026-11-04
+
+**Downstream qualification candidate; unpublished and not approved for production.**
+
+Built on 0.51.0.9001 (`694eeb656773`). Three operator paths that the deployment
+runtime refused now work on a PostgreSQL brain:
+
+- `gbrain retrieval-rebuild plan|run|status` runs on the isolated host operator
+  engine for the duration of the command, so the operator window can take its
+  per-source locks and seal and install projections.
+- `gbrain config get|set|unset` edits the DB plane through the same operator engine.
+- With protected autopilot owner files installed, the autopilot scheduler submits
+  its protected tasks (cycle, global maintenance, embed-backfill) through the
+  owner's control service under its scheduler approval. Job names without a
+  protected task are refused rather than enqueued. Without an owner, scheduling
+  is unchanged.
+
+The database writer-guard trigger is unchanged. Exact source, build and artifact
+hashes remain required; qualify with the isolated downstream build and test
+procedures.
+
 ## [0.51.0.9001] - 2026-10-25
 
 **Downstream qualification candidate; unpublished and not approved for production.**
