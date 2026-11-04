@@ -149,6 +149,9 @@ function view(row: Row, includeLease = false): ServiceJob {
  */
 export function createAutopilotControlService(engine: BrainEngine, options: {
   enabled?: boolean; approvals: readonly ServiceApproval[]; leaseMs?: number; queue?: string;
+  /** Scheduler single flight: a NEW key whose task already has a pending row for this
+   * client/source returns that row instead of inserting (checked under the grant lock). */
+  singleFlight?: boolean;
 }): AutopilotControlService {
   const queueName = options.queue === undefined ? QUEUE : options.queue;
   assertProtectedServiceQueue(queueName);
@@ -228,6 +231,14 @@ export function createAutopilotControlService(engine: BrainEngine, options: {
           inputDigest: digest({ task: input.task, input: input.input, publications: input.publications }) };
         if (Buffer.byteLength(JSON.stringify(a)) > SERVICE_TASK_HEADER_BYTES) throw new OperationError('request_too_large', 'The original task authority exceeds its recognized private header budget.');
         const key = `${QUEUE}:${v.clientId}:${requestId}`;
+        if (options.singleFlight === true) {
+          const [same] = await tx.executeRaw('SELECT 1 FROM minion_jobs WHERE idempotency_key=$1', [key]);
+          const [pending] = same ? [] : await tx.executeRaw<Row>(`SELECT * FROM minion_jobs WHERE queue=$1 AND name=$2
+            AND status IN ('waiting','active','delayed','waiting-children','paused') AND submission_authority->>'kind'='autopilot_service'
+            AND submission_authority->>'clientId'=$3 AND submission_authority->>'sourceId'=$4 ORDER BY id LIMIT 1`,
+          [queueName, input.task, v.clientId, v.sourceId]);
+          if (pending) { authority(pending, v); return view(pending); }
+        }
         const inserted = await tx.executeRaw<{ id: number }>(`INSERT INTO minion_jobs(name,queue,data,submission_authority,idempotency_key)
           VALUES($1,$2,$3::text::jsonb,$4::text::jsonb,$5) ON CONFLICT(idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING id`,
           [input.task, queueName, JSON.stringify(input.input), JSON.stringify(a), key]);

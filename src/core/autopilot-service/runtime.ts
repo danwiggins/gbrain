@@ -11,7 +11,6 @@ import { resolveAutopilotPause } from './autopilot-pause.ts';
 import { createAutopilotControlService } from './queue-control.ts';
 import { digest } from '../persistence/digest.ts';
 import { createHash } from 'node:crypto';
-import { tryAcquireDbLock } from '../db-lock.ts';
 
 export interface AutopilotRuntime {
   workerControlFor(queueName: string): WorkerControlPort;
@@ -83,7 +82,7 @@ export function bindFactoryAutopilotRuntime(raw: BrainEngine, facade: BrainEngin
         // Only a policy the worker will accept at claim (assertServiceTaskAuthority digest match).
         const tasks = approval.tasks.filter(t => worker.tasks.some(w => digest(w) === digest(t))).map(t => t.name);
         return [{ approval, queue: worker.queues[0], tasks,
-          control: createAutopilotControlService(raw, { enabled: true, approvals: [approval], queue: worker.queues[0] }) }];
+          control: createAutopilotControlService(raw, { enabled: true, approvals: [approval], queue: worker.queues[0], singleFlight: true }) }];
       });
       if (!lanes.length) return unavailable();
       return Object.freeze({
@@ -92,27 +91,17 @@ export function bindFactoryAutopilotRuntime(raw: BrainEngine, facade: BrainEngin
           if (lane.length !== 1 || typeof request.key !== 'string' || !request.key) {
             throw new OperationError('autopilot_task_unapproved', `No single protected scheduler approval admits '${String(request.task).slice(0, 80)}'${request.sourceId === undefined ? '' : ` for source ${String(request.sourceId).slice(0, 80)}`}.`);
           }
-          const { approval, queue, control } = lane[0];
-          // Single flight per task and bound source, like the legacy maxPending/maxWaiting
-          // guards; the check and the insert hold one per-client db lock across schedulers.
-          const lock = await tryAcquireDbLock(raw, `autopilot-scheduler:${queue}:${approval.clientId}`, 2);
-          if (!lock) throw new OperationError('autopilot_scheduler_busy', 'Another autopilot scheduler is submitting for this protected client.');
-          try {
-            const [inflight] = await raw.executeRaw<{ id: number }>(`SELECT id FROM minion_jobs WHERE queue=$1 AND name=$2
-              AND status IN ('waiting','active','delayed','waiting-children','paused') AND submission_authority->>'kind'='autopilot_service'
-              AND submission_authority->>'clientId'=$3 AND submission_authority->>'sourceId'=$4 ORDER BY id LIMIT 1`,
-            [queue, request.task, approval.clientId, approval.sourceId]);
-            const view = { task: request.task, sourceId: approval.sourceId };
-            if (inflight) return { id: Number(inflight.id), coalesced: true, ...view };
-            // Credential IO outside the control transaction; the service re-verifies the token itself.
-            await owner.credentials.prepare(approval.clientId);
-            const bearer = owner.credentials.current(approval.clientId);
-            const requestId = schedulerRequestId(approval.clientId, request.key);
-            const prior = await control.status(bearer, requestId);
-            // Always through schedule(): a same-key replay with different input is an idempotency_conflict.
-            const job = await control.schedule(bearer, { requestId, task: request.task, input: request.input(approval.sourceId), publications: [] });
-            return { id: job.id, coalesced: prior !== null, ...view };
-          } finally { await lock.release(); }
+          const { approval, control } = lane[0];
+          // Credential IO outside the control transaction; the service re-verifies the token itself.
+          await owner.credentials.prepare(approval.clientId);
+          const bearer = owner.credentials.current(approval.clientId);
+          const requestId = schedulerRequestId(approval.clientId, request.key);
+          const prior = await control.status(bearer, requestId);
+          // Always through schedule(): a same-key replay with different input is an
+          // idempotency_conflict; a new key coalesces onto a pending row of the same task
+          // (single flight, decided under the client grant lock in the control transaction).
+          const job = await control.schedule(bearer, { requestId, task: request.task, input: request.input(approval.sourceId), publications: [] });
+          return { id: job.id, coalesced: prior !== null || job.requestId !== requestId, task: request.task, sourceId: approval.sourceId };
         },
       });
     })();

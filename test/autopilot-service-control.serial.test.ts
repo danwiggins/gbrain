@@ -398,3 +398,17 @@ test('ordinary factory control SQL and canonical writes remain denied', async ()
     await expect(ordinary.putPage('nope', { type: 'note', title: 'Nope', compiled_truth: 'No bypass' }, { sourceId: 'default' })).rejects.toMatchObject({ code: 'writer_coordinator_required' });
   } finally { await ordinary.disconnect(); }
 }, 60_000);
+
+test('scheduler single flight: a new key coalesces onto the pending task; a same-key replay with new input conflicts', async () => {
+  const flight = createAutopilotControlService(engine, { enabled: true, approvals: [approval], queue: 'default', singleFlight: true });
+  const first = await flight.schedule(bearer, { requestId: randomUUID(), task: 'probe', input: { slot: 1 }, publications: [] });
+  const keyB = randomUUID();
+  const coalesced = await flight.schedule(bearer, { requestId: keyB, task: 'probe', input: { slot: 2 }, publications: [] });
+  expect(coalesced.id).toBe(first.id); expect(coalesced.requestId).toBe(first.requestId);
+  expect(await flight.status(bearer, keyB)).toBeNull(); // nothing inserted for the new key
+  await expect(flight.schedule(bearer, { requestId: first.requestId, task: 'probe', input: { slot: 9 }, publications: [] }))
+    .rejects.toMatchObject({ code: 'idempotency_conflict' });
+  // Without the option (every existing caller) a new key still inserts its own row.
+  const plain = createAutopilotControlService(engine, { enabled: true, approvals: [approval], queue: 'default' });
+  expect((await plain.schedule(bearer, { requestId: keyB, task: 'probe', input: { slot: 2 }, publications: [] })).id).not.toBe(first.id);
+});
