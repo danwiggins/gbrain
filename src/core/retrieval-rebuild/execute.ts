@@ -11,9 +11,23 @@
  *
  * Every paid dispatch is preceded by an fsync'd journal reservation and
  * followed by a settlement. A provider error, cap, time budget, abort or lost
- * source lock ends the window; nothing is retried inside it. A retained
- * installation always passes the proof on the next window, so it is never paid
- * for again.
+ * source lock ends the window; no provider call is retried inside it. A
+ * retained installation always passes the proof on the next window, so it is
+ * never paid for again.
+ *
+ * Transient contention (0.51.0.9003): one page's own database transaction that
+ * loses a deadlock (40P01) or a serialization failure (40001) to a concurrent
+ * writer was rolled back whole by the server, so that same transaction is run
+ * again, bounded and with jittered backoff. A provider call is never repeated by
+ * this retry and no reservation is added. After the bound the page is skipped
+ * with a journaled reason (a paid page's reservation is settled not-installed)
+ * and the window continues; any other error still ends the window.
+ *
+ * Resume (0.51.0.9003): targets the journal records as installed at their
+ * planned revision are passed over without per-page reads, so a window's
+ * startup is O(pending), not O(installed). The window that would write the
+ * completion receipt first re-proves every passed-over target against the
+ * database in bulk and rebuilds any that no longer hold.
  */
 import { join } from 'node:path';
 import { existsSync, mkdirSync } from 'node:fs';
@@ -31,10 +45,11 @@ import { digest } from '../persistence/digest.ts';
 import { OperationError } from '../ops/contract.ts';
 import { charsPerToken, configuredProfile, databaseIdentity, policyTokens, priceTokens, REBUILD_STATUS_KEY, sameIdentity, type RebuildProfile } from './profile.ts';
 export { REBUILD_STATUS_KEY };
-import { readReadiness, unverifiedChunkIndexes, type PlanTarget, type Readiness } from './inventory.ts';
+import { readReadiness, unverifiedChunkIndexes, verifiedSql, type PlanTarget, type Readiness } from './inventory.ts';
+import { quoteIdentifier } from '../search/embedding-column.ts';
 import { applyAdoption, noRefusals, readOldChunks, type AdoptionRefusals } from './adoption.ts';
 import { acquireRebuildLocks, acquireStateLock, assertRebuildPause, liveWriterLocks, LOCK_TTL_MS, startLockHeartbeat, type LockHeartbeat } from './preconditions.ts';
-import { appendJournal, COMPLETION_FORMAT, cumulativeUsd, journalDigest, loadJournal, openReservations, quarantinedPages, readPinned, stateDir, WINDOW_FORMAT, writeOnce, type JournalState } from './state.ts';
+import { appendJournal, COMPLETION_FORMAT, cumulativeUsd, journalDigest, journalInstalledTargets, loadJournal, openReservations, quarantinedPages, readPinned, stateDir, WINDOW_FORMAT, writeOnce, type JournalState } from './state.ts';
 import type { RebuildDriver, RebuildPlan } from './plan.ts';
 import { PLAN_FORMAT } from './state.ts';
 
@@ -57,10 +72,22 @@ export interface RunOptions {
   /** Failure-boundary injection and clock/heartbeat seams for tests; production never supplies them. */
   boundary?: (name: 'after_projection' | 'after_reserve' | 'after_dispatch' | 'after_install') => Promise<void> | void;
   heartbeatMs?: number; lockTtlMs?: number; now?: () => number;
+  /** Transient-retry seams for tests (attempt bound, sleep, jitter source); production never supplies them. */
+  transientRetry?: { attempts?: number; sleep?: (ms: number) => Promise<void>; random?: () => number };
 }
-type Outcome = 'installed' | 'already_ready' | 'superseded' | 'paid_not_installed' | 'ambiguous_attempt' | 'quarantined';
+type Outcome = 'installed' | 'already_ready' | 'superseded' | 'paid_not_installed' | 'ambiguous_attempt' | 'quarantined' | 'transient_skipped';
+const OUTCOMES: ReadonlySet<string> = new Set<Outcome>(['installed', 'already_ready', 'superseded', 'paid_not_installed', 'ambiguous_attempt', 'quarantined', 'transient_skipped']);
 interface Counts { installed: number; already_ready: number; superseded: number; paid_not_installed: number; ambiguous_attempt: number;
-  ambiguous_retried: number; ambiguous_resolved: number; retry_refused_token_limit: number; quarantined: number; adopted_chunks: number; embedded_chunks: number; adoption_refusals: AdoptionRefusals; provider_dispatches: number }
+  ambiguous_retried: number; ambiguous_resolved: number; retry_refused_token_limit: number; quarantined: number; adopted_chunks: number; embedded_chunks: number; adoption_refusals: AdoptionRefusals; provider_dispatches: number;
+  /** Pages whose own transaction was re-run at least once after 40P01/40001 (skipped pages included). */
+  transient_retried_pages: number; transient_retries: number;
+  /** Pages skipped after the retry bound (journaled `transient_skipped`; never counted as installed). */
+  transient_skipped: number;
+  /** Targets passed over because the journal records them installed at their planned revision. */
+  journal_installed_skipped: number;
+  /** Completion-candidate windows only: passed-over targets re-proven in bulk, and those that no longer held. */
+  journal_installed_reverified: number; journal_installed_regressed: number }
+interface TransientSkip { page_id: number; source_id: string; slug: string; step: string; sqlstate: string; attempts: number }
 
 const refuse = (code: string, message: string): never => { throw new OperationError(code, message); };
 const finite = (n: unknown, max: number) => typeof n === 'number' && Number.isFinite(n) && n > 0 && n <= max;
@@ -68,7 +95,7 @@ const finite = (n: unknown, max: number) => typeof n === 'number' && Number.isFi
 interface Ctx { engine: BrainEngine; plan: RebuildPlan; planSha: string; profile: RebuildProfile; journal: JournalState; window: number;
   tracker: BudgetTracker; cap: number; cpt: number; pacer: DbPacer; opts: RunOptions; counts: Counts;
   heartbeat: LockHeartbeat; signal: AbortSignal; sources: string[]; ambiguous: Map<number, ReturnType<typeof openReservations>>;
-  quarantined: Set<number>; quarantineNow: Set<number> }
+  quarantined: Set<number>; quarantineNow: Set<number>; pageRetried: boolean; transientSkipped: TransientSkip[] }
 
 /** Re-proven before every seal and before EVERY provider send: lock refreshed
  * within its TTL, pause switch, no live cycle/sync writer, operator abort. */
@@ -85,6 +112,57 @@ const halted = (ctx: Ctx): StopReason | null => ctx.heartbeat.lost() ? 'lock_los
 
 /** Thrown by the per-send hook: the gate refused before that send. */
 class GateStop extends Error { constructor(readonly reason: StopReason) { super(`dispatch gate: ${reason}`); } }
+
+/**
+ * SQLSTATEs a page transaction loses to a concurrent writer: deadlock_detected
+ * and serialization_failure. The server rolled that transaction back whole, so
+ * running the same transaction again is safe. Read from the driver error's
+ * structured code (and its cause chain), never from message text.
+ */
+const TRANSIENT_SQLSTATES: ReadonlySet<string> = new Set(['40P01', '40001']);
+export function transientSqlState(error: unknown): string | null {
+  let e: unknown = error;
+  for (let depth = 0; depth < 4 && e !== null && typeof e === 'object'; depth++) {
+    const code = (e as { code?: unknown }).code;
+    if (typeof code === 'string' && TRANSIENT_SQLSTATES.has(code)) return code;
+    e = (e as { cause?: unknown }).cause;
+  }
+  return null;
+}
+/** Attempts per page transaction, the first included. */
+export const TRANSIENT_ATTEMPTS = 5;
+/** Jittered exponential backoff before retry n (1-based): [0.25, 0.5) s, [0.5, 1), [1, 2), [2, 4), capped at 4 s. */
+export const transientBackoffMs = (retry: number, random: number) => Math.min(4_000, 250 * 2 ** (retry - 1) * (1 + Math.min(Math.max(random, 0), 1)));
+
+/** The retry bound was reached; the page is skipped with this reason. */
+class TransientExhausted extends Error {
+  constructor(readonly step: string, readonly sqlstate: string, readonly attempts: number) { super(`${step}: SQLSTATE ${sqlstate} after ${attempts} attempts`); }
+}
+/** The step's own guard refused before a retry (same stop the unretried path would take). */
+class RetryStopped extends Error { constructor(readonly reason: StopReason) { super(`retry stopped: ${reason}`); } }
+
+/**
+ * Runs ONE page transaction (or read), re-running it only on a transient
+ * SQLSTATE. `guard` is re-proven after each backoff, before the re-run.
+ */
+async function transientRetry<T>(ctx: Ctx, step: string, fn: () => Promise<T>,
+  guard?: () => Promise<StopReason | null> | StopReason | null): Promise<T> {
+  const seam = ctx.opts.transientRetry;
+  const attempts = seam?.attempts ?? TRANSIENT_ATTEMPTS;
+  for (let attempt = 1; ; attempt++) {
+    try { return await fn(); } catch (error) {
+      const sqlstate = transientSqlState(error);
+      if (!sqlstate) throw error;
+      if (attempt >= attempts) throw new TransientExhausted(step, sqlstate, attempt);
+      ctx.counts.transient_retries++;
+      if (!ctx.pageRetried) { ctx.pageRetried = true; ctx.counts.transient_retried_pages++; }
+      const ms = transientBackoffMs(attempt, (seam?.random ?? Math.random)());
+      await (seam?.sleep ?? (wait => new Promise<void>(resolve => setTimeout(resolve, wait))))(ms);
+      const stop = guard ? await guard() : null;
+      if (stop) throw new RetryStopped(stop);
+    }
+  }
+}
 
 /** Settlements never go below the reservation (the policy figure is the floor). */
 const settleUsd = (actual: number, estimate: number) => Math.max(actual, estimate);
@@ -112,18 +190,19 @@ async function pageRow(engine: BrainEngine, sourceId: string, slug: string) {
 /** Keyless native projection rebuild of one activation-held page. */
 async function rebuildProjection(ctx: Ctx, target: PlanTarget): Promise<{ adopted: number; chunks: number } | 'superseded' | StopReason> {
   const [sourceId, slug, pageId, revision] = target;
-  const prepared = await ctx.engine.transaction(async tx => {
+  const prepared = await transientRetry(ctx, 'projection_read', () => ctx.engine.transaction(async tx => {
     await tx.lockPageKeys([{ sourceId, slug }]);
     const row = await pageRow(tx, sourceId, slug);
     if (!row || row.job_reason !== 'protocol_activation' || row.job_revision !== revision) return null;
     return readProjectionSnapshot(tx, slug, sourceId, { allowUnsealed: true });
-  });
+  }));
   if (!prepared || prepared.snapshot.revision !== revision || prepared.snapshot.page.id !== pageId) return 'superseded';
   if (prepared.maxChunkTokens !== ctx.profile.max_chunk_tokens) refuse('plan_stale', 'The chunk token limit changed after planning.');
   let chunks: ChunkInput[] = projectionChunkInputs(prepared.snapshot.page, prepared.maxChunkTokens);
   let adopted = 0;
   if (ctx.plan.adoption.enabled) {
-    const result = applyAdoption(chunks, await readOldChunks(ctx.engine, pageId, ctx.profile, true), ctx.profile, prepared.snapshot.page.contextual_retrieval_mode);
+    const old = await transientRetry(ctx, 'old_chunks_read', () => readOldChunks(ctx.engine, pageId, ctx.profile, true));
+    const result = applyAdoption(chunks, old, ctx.profile, prepared.snapshot.page.contextual_retrieval_mode);
     chunks = result.chunks; adopted = result.adopted;
     for (const [field, n] of Object.entries(result.refusals)) ctx.counts.adoption_refusals[field as keyof AdoptionRefusals] += n;
   }
@@ -133,10 +212,12 @@ async function rebuildProjection(ctx: Ctx, target: PlanTarget): Promise<{ adopte
   try {
     // The installer CAS binds the exact old chunk set (identity, text, embedding
     // completion state) read above, so an adopted vector is the one qualified.
-    await installPageProjection(ctx.engine, prepared, chunks,
-      { seal: true, ...(chunks.length && adopted === chunks.length ? { signature: ctx.profile.signature } : {}) });
+    // A re-run re-proves the same guard first: no seal once the window lost it.
+    await transientRetry(ctx, 'projection_install', () => installPageProjection(ctx.engine, prepared, chunks,
+      { seal: true, ...(chunks.length && adopted === chunks.length ? { signature: ctx.profile.signature } : {}) }), () => dispatchGate(ctx));
   } catch (error) {
     if (error instanceof PageRevisionConflictError) return 'superseded';
+    if (error instanceof RetryStopped) return error.reason;
     throw error;
   }
   return { adopted, chunks: chunks.length };
@@ -153,7 +234,7 @@ async function rebuildTarget(ctx: Ctx, target: PlanTarget): Promise<Outcome | St
     ctx.quarantined.add(pageId);
     return 'quarantined';
   }
-  const row = await pageRow(ctx.engine, sourceId, slug);
+  const row = await transientRetry(ctx, 'page_read', () => pageRow(ctx.engine, sourceId, slug));
   if (!row || row.deleted || row.id !== pageId || row.rev !== revision) return superseded();
   let projected = false;
   if (row.tpr !== row.rev) {
@@ -165,15 +246,15 @@ async function rebuildTarget(ctx: Ctx, target: PlanTarget): Promise<Outcome | St
       outcome: 'projected', adopted_chunks: result.adopted, chunks: result.chunks });
     await ctx.opts.boundary?.('after_projection');
   }
-  const prepared: ProjectionSnapshot | null = await readProjectionSnapshot(ctx.engine, slug, sourceId);
+  const prepared: ProjectionSnapshot | null = await transientRetry(ctx, 'snapshot_read', () => readProjectionSnapshot(ctx.engine, slug, sourceId));
   if (!prepared || prepared.snapshot.revision !== revision || prepared.snapshot.page.id !== pageId) return superseded();
-  const missing = new Set(await unverifiedChunkIndexes(ctx.engine, pageId, ctx.profile));
+  const missing = new Set(await transientRetry(ctx, 'proof_read', () => unverifiedChunkIndexes(ctx.engine, pageId, ctx.profile)));
   const record = (embedded: number) => appendJournal(ctx.journal, { kind: 'page', plan_sha256: ctx.planSha, window: ctx.window,
     page_id: pageId, revision, outcome: 'installed', projected, embedded_chunks: embedded });
   if (!missing.size) {
-    const [page] = await ctx.engine.executeRaw<{ sig: string | null }>('SELECT embedding_signature AS sig FROM pages WHERE id=$1', [pageId]);
+    const [page] = await transientRetry(ctx, 'signature_read', () => ctx.engine.executeRaw<{ sig: string | null }>('SELECT embedding_signature AS sig FROM pages WHERE id=$1', [pageId]));
     if (prepared.chunks.length && page?.sig !== ctx.profile.signature
-      && !await installPageEmbeddings(ctx.engine, prepared, [], ctx.profile.signature)) return superseded();
+      && !await transientRetry(ctx, 'signature_install', () => installPageEmbeddings(ctx.engine, prepared, [], ctx.profile.signature))) return superseded();
     // Installed (by an earlier crashed window, adoption or any other path): an
     // open reservation for it is moot and is retired at its full estimate.
     retireOpen(ctx, pageId, true, 'retired_installed');
@@ -257,8 +338,20 @@ async function rebuildTarget(ctx: Ctx, target: PlanTarget): Promise<Outcome | St
   // Cancelled after the response: do not install, do not settle; keep it open.
   const before_install = halted(ctx);
   if (before_install) { keepOpen('cancelled', `cancelled_${before_install}`); return before_install; }
-  const installed = await installPageEmbeddings(ctx.engine, prepared, chunks.map((c, i) => ({ chunk_index: c.chunk_index,
-    chunk_text: c.chunk_text, chunk_source: c.chunk_source, embedding: vectors![i], model: ctx.profile.model })), ctx.profile.signature);
+  let installed: boolean;
+  try {
+    // Only the install transaction is re-run (with the same vectors); the provider is never called again here.
+    installed = await transientRetry(ctx, 'embedding_install', () => installPageEmbeddings(ctx.engine, prepared, chunks.map((c, i) => ({ chunk_index: c.chunk_index,
+      chunk_text: c.chunk_text, chunk_source: c.chunk_source, embedding: vectors![i], model: ctx.profile.model })), ctx.profile.signature), () => halted(ctx));
+  } catch (error) {
+    if (error instanceof RetryStopped) { keepOpen('cancelled', `cancelled_${error.reason}`); return error.reason; }
+    if (error instanceof TransientExhausted) {
+      // Every install attempt rolled back: the vectors were paid for and are not installed.
+      appendJournal(ctx.journal, { kind: 'settle', plan_sha256: ctx.planSha, window: ctx.window, reserve_seq: reserve.seq,
+        actual_usd: settleUsd(actual, estimate), installed: false, error: `transient_${error.sqlstate}`, sends });
+    }
+    throw error;
+  }
   await ctx.opts.boundary?.('after_install');
   const before_settle = halted(ctx);
   if (before_settle) { keepOpen('cancelled', `cancelled_${before_settle}`, installed); return before_settle; }
@@ -267,6 +360,46 @@ async function rebuildTarget(ctx: Ctx, target: PlanTarget): Promise<Outcome | St
   if (!installed) return 'paid_not_installed';
   record(chunks.length); ctx.counts.embedded_chunks += chunks.length;
   return 'installed';
+}
+
+/** One target; a page that exhausted its transient retries is journaled and skipped, never counted installed. */
+async function visitTarget(ctx: Ctx, target: PlanTarget): Promise<Outcome | StopReason> {
+  ctx.pageRetried = false;
+  try { return await rebuildTarget(ctx, target); } catch (error) {
+    if (!(error instanceof TransientExhausted)) throw error;
+    const [sourceId, slug, pageId, revision] = target;
+    const skip: TransientSkip = { page_id: pageId, source_id: sourceId, slug, step: error.step, sqlstate: error.sqlstate, attempts: error.attempts };
+    appendJournal(ctx.journal, { kind: 'page', plan_sha256: ctx.planSha, window: ctx.window, revision, outcome: 'transient_skipped', ...skip });
+    ctx.transientSkipped.push(skip);
+    return 'transient_skipped';
+  }
+}
+
+/**
+ * Passed-over targets that no longer provably hold their installation: the
+ * page is gone or moved, its revision changed, it is unsealed or has a pending
+ * projection job, a chunk fails the strict installed-vector predicate (the
+ * shared `verifiedSql`), or its chunks carry another embedding signature. A
+ * superset of what rebuildTarget would act on; each returned target is visited
+ * by rebuildTarget, which stays the authority. Bulk: 1,000 targets per read.
+ */
+async function regressedTargets(engine: BrainEngine, targets: PlanTarget[], profile: RebuildProfile): Promise<PlanTarget[]> {
+  const col = quoteIdentifier(profile.column.name);
+  const out: PlanTarget[] = [];
+  for (let i = 0; i < targets.length; i += 1000) {
+    const batch = targets.slice(i, i + 1000);
+    const rows = await engine.executeRaw<{ id: number | string }>(`SELECT t.id FROM unnest($1::bigint[],$4::text[],$5::text[],$6::text[]) AS t(id,rev,source_id,slug)
+      WHERE NOT EXISTS (SELECT 1 FROM pages p JOIN sources s ON s.id=p.source_id
+        WHERE p.id=t.id AND p.source_id=t.source_id AND p.slug=t.slug AND p.deleted_at IS NULL AND NOT s.archived
+          AND p.knowledge_revision::text=t.rev AND p.text_projection_revision=p.knowledge_revision
+          AND NOT EXISTS (SELECT 1 FROM page_projection_jobs j WHERE j.source_incarnation=s.incarnation AND j.slug=p.slug)
+          AND NOT EXISTS (SELECT 1 FROM content_chunks c WHERE c.page_id=p.id AND NOT ${verifiedSql(col)})
+          AND (p.embedding_signature IS NOT DISTINCT FROM $7 OR NOT EXISTS (SELECT 1 FROM content_chunks c WHERE c.page_id=p.id)))`,
+    [batch.map(t => t[2]), profile.dimensions, profile.model, batch.map(t => t[3]), batch.map(t => t[0]), batch.map(t => t[1]), profile.signature]);
+    const ids = new Set(rows.map(r => Number(r.id)));
+    out.push(...batch.filter(t => ids.has(t[2])));
+  }
+  return out;
 }
 
 export interface WindowResult {
@@ -316,7 +449,8 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
     const signal = opts.signal ? AbortSignal.any([opts.signal, heartbeat.signal]) : heartbeat.signal;
     const window = journal.windows + 1;
     const counts: Counts = { installed: 0, already_ready: 0, superseded: 0, paid_not_installed: 0, ambiguous_attempt: 0, ambiguous_retried: 0, ambiguous_resolved: 0, retry_refused_token_limit: 0, quarantined: 0,
-      adopted_chunks: 0, embedded_chunks: 0, adoption_refusals: noRefusals(), provider_dispatches: 0 };
+      adopted_chunks: 0, embedded_chunks: 0, adoption_refusals: noRefusals(), provider_dispatches: 0,
+      transient_retried_pages: 0, transient_retries: 0, transient_skipped: 0, journal_installed_skipped: 0, journal_installed_reverified: 0, journal_installed_regressed: 0 };
     const tracker = new BudgetTracker({ maxCostUsd: cap, maxRuntimeMs: opts.maxMinutes * 60_000, label: `retrieval-rebuild:${opts.planSha256.slice(0, 12)}`,
       pricingOverrides: opts.pricingOverrides, auditPath: join(dir, 'budget-audit.jsonl') });
     const now = opts.now ?? Date.now;
@@ -324,7 +458,7 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
     const ambiguous = new Map<number, ReturnType<typeof openReservations>>();
     for (const r of openReservations(journal)) ambiguous.set(r.page_id, [...(ambiguous.get(r.page_id) ?? []), r]);
     const ctx: Ctx = { engine, plan, planSha: opts.planSha256, profile, journal, window, tracker, cap, cpt: charsPerToken(profile.model), pacer, opts, counts,
-      heartbeat, signal, sources, ambiguous, quarantined: quarantinedPages(journal), quarantineNow };
+      heartbeat, signal, sources, ambiguous, quarantined: quarantinedPages(journal), quarantineNow, pageRetried: false, transientSkipped: [] };
     appendJournal(journal, { kind: 'window_start', plan_sha256: opts.planSha256, window, max_usd: opts.maxUsd, window_cap_usd: cap,
       cumulative_before_usd: before, max_minutes: opts.maxMinutes, driver_fingerprint: opts.driver.fingerprint, adoption: plan.adoption.enabled,
       unsettled_reservations: journal.unsettled.length, retry_ambiguous: opts.retryAmbiguous === true });
@@ -335,15 +469,39 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
       cumulative_policy_usd: cumulativeUsd(journal), updated_at: new Date().toISOString(), ...extra }));
     await status({ running: true, complete: false, stop_reason: null, completion_sha256: null });
     let stopReason: StopReason = 'targets_exhausted';
-    for (let i = 0; i < plan.targets.length; i++) {
-      if (opts.signal?.aborted) { stopReason = 'aborted'; break; }
-      if (heartbeat.lost()) { stopReason = 'lock_lost'; break; }
-      if (now() >= deadline) { stopReason = 'time_budget'; break; }
-      if (i > 0 && i % batchSize === 0) { const gate = await dispatchGate(ctx); if (gate) { stopReason = gate; break; } }
-      const outcome = await rebuildTarget(ctx, plan.targets[i]);
-      if (outcome === 'installed' || outcome === 'already_ready' || outcome === 'superseded' || outcome === 'paid_not_installed'
-        || outcome === 'ambiguous_attempt' || outcome === 'quarantined') counts[outcome]++;
-      else { stopReason = outcome; break; }
+    // Resume: journal-installed targets (at their planned revision, with no open
+    // reservation and no quarantine request) are passed over with no read.
+    const installedAt = journalInstalledTargets(journal);
+    const passedOver: PlanTarget[] = [];
+    const resumable = (t: PlanTarget) => installedAt.get(t[2]) === t[3] && !ambiguous.has(t[2]) && !quarantineNow.has(t[2]) && !ctx.quarantined.has(t[2]);
+    const halt = (): StopReason | null => opts.signal?.aborted ? 'aborted' : heartbeat!.lost() ? 'lock_lost' : now() >= deadline ? 'time_budget' : null;
+    // The periodic gate counts visited targets (identical to the plan index when nothing is passed over).
+    let visited = 0;
+    const visit = async (target: PlanTarget): Promise<StopReason | null> => {
+      if (visited > 0 && visited % batchSize === 0) { const gate = await dispatchGate(ctx); if (gate) return gate; }
+      visited++;
+      const outcome = await visitTarget(ctx, target);
+      if (OUTCOMES.has(outcome)) { counts[outcome as Outcome]++; return null; }
+      return outcome as StopReason;
+    };
+    for (const target of plan.targets) {
+      const stop = halt();
+      if (stop) { stopReason = stop; break; }
+      if (resumable(target)) { passedOver.push(target); counts.journal_installed_skipped++; continue; }
+      const outcome = await visit(target);
+      if (outcome) { stopReason = outcome; break; }
+    }
+    // A completion candidate re-proves every passed-over target in bulk first;
+    // any that no longer holds is visited like a pending target.
+    if (stopReason === 'targets_exhausted' && passedOver.length) {
+      const regressed = await regressedTargets(engine, passedOver, profile);
+      counts.journal_installed_reverified = passedOver.length; counts.journal_installed_regressed = regressed.length;
+      for (const target of regressed) {
+        const stop = halt();
+        if (stop) { stopReason = stop; break; }
+        const outcome = await visit(target);
+        if (outcome) { stopReason = outcome; break; }
+      }
     }
     // A cancellation during the last target must not read as a finished window.
     if (stopReason === 'targets_exhausted') stopReason = halted(ctx) ?? stopReason;
@@ -353,13 +511,14 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
     appendJournal(journal, { kind: 'window_end', plan_sha256: opts.planSha256, window, stop_reason: stopReason, counts,
       window_spent_usd: tracker.totalSpent, cumulative_after_usd: after });
     // Completion is proven from the journal, not this window's counters: no open reservation may remain.
-    const complete = stopReason === 'targets_exhausted' && counts.paid_not_installed === 0 && counts.ambiguous_attempt === 0 && ambiguousOpen.length === 0;
+    const complete = stopReason === 'targets_exhausted' && counts.paid_not_installed === 0 && counts.ambiguous_attempt === 0 && ambiguousOpen.length === 0
+      && counts.transient_skipped === 0;
     const receipt = { format: WINDOW_FORMAT, plan_sha256: opts.planSha256, window, generated_at: new Date().toISOString(),
       driver: opts.driver, database: plan.database, profile, price: plan.price, adoption: plan.adoption, retry_ambiguous: opts.retryAmbiguous === true,
       started_at: new Date(started).toISOString(), stop_reason: stopReason, targets: plan.targets.length, counts,
       spend: { cap_usd: opts.maxUsd, window_cap_usd: cap, window_policy_usd: tracker.totalSpent, cumulative_policy_usd: after,
         settled_policy_usd: journal.settledUsd, unsettled_reserved_usd: journal.unsettledUsd, unsettled_reservations: journal.unsettled.length },
-      ambiguous_attempts: ambiguousOpen, quarantine_requested: opts.quarantine ?? [],
+      ambiguous_attempts: ambiguousOpen, transient_skipped_pages: ctx.transientSkipped, quarantine_requested: opts.quarantine ?? [],
       quarantined_pages: [...quarantinedPages(journal)].sort((a, b) => a - b), readiness, journal: journalDigest(journal), production_gates_passed: [], unproven: [...UNPROVEN] };
     mkdirSync(join(dir, 'windows'), { recursive: true, mode: 0o700 });
     const receiptPath = join(dir, 'windows', `${String(window).padStart(4, '0')}.json`);
@@ -376,7 +535,8 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
         journal: journalDigest(journal), production_gates_passed: [], unproven: [...UNPROVEN] }) };
     }
     await status({ running: false, stop_reason: stopReason, complete: completion !== null, completion_sha256: completion?.sha256 ?? null,
-      ambiguous_attempts: ambiguousOpen.length });
+      ambiguous_attempts: ambiguousOpen.length, transient_retried_pages: counts.transient_retried_pages, transient_skipped: counts.transient_skipped,
+      journal_installed_skipped: counts.journal_installed_skipped });
     return { receipt, receiptPath, receiptSha256, completion, readiness, stopReason };
   } finally {
     await heartbeat?.stop();

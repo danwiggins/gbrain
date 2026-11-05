@@ -123,6 +123,19 @@ export function quarantinedPages(j: JournalState): Set<number> {
   return new Set(j.records.filter(r => r.kind === 'page' && r.outcome === 'quarantined').map(r => Number(r.page_id)));
 }
 
+/**
+ * Plan targets this plan's journal records as installed (outcome `installed`,
+ * written only after the installed-vector proof passed and the install
+ * committed): page id -> the planned revision it was installed at. A window
+ * resumes past these without per-page reads; the window that would write the
+ * completion receipt re-proves them against the database in bulk first.
+ */
+export function journalInstalledTargets(j: JournalState): Map<number, string> {
+  const out = new Map<number, string>();
+  for (const r of j.records) if (r.kind === 'page' && r.outcome === 'installed') out.set(Number(r.page_id), String(r.revision));
+  return out;
+}
+
 /** Truncate ONLY the torn suffix in place; the durable prefix is never rewritten.
  * Idempotent: a crash during the truncate leaves either the torn or the repaired
  * file, and both load to the same records. */

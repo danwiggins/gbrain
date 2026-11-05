@@ -702,5 +702,254 @@ for (const kind of ['pglite', 'postgres'] as const) {
       expect(() => parseRebuildArgs(['run', '--max-usd', '1', '--max-usd=2'])).toThrow('Duplicate');
       expect(() => parseRebuildArgs(['apply'])).toThrow('plan, run or status');
     });
+
+    // ---- 0.51.0.9003: transient retry (40P01/40001) and O(pending) resume ----
+
+    /** Runs the matched page transaction for real, then fails it with `code` (the server rolls it back). */
+    function faultTransactions(match: (stack: string) => boolean, code: string, limit = Infinity) {
+      const target = engine as unknown as { transaction: BrainEngine['transaction'] };
+      const original = Object.prototype.hasOwnProperty.call(target, 'transaction') ? target.transaction : undefined;
+      const proto = Object.getPrototypeOf(engine).transaction as BrainEngine['transaction'];
+      const state = { fired: 0, on: true };
+      target.transaction = async function (this: BrainEngine, fn) {
+        const stack = new Error().stack ?? '';
+        if (!state.on || state.fired >= limit || !match(stack)) return proto.call(this, fn);
+        state.fired++;
+        return proto.call(this, async tx => { await fn(tx); throw Object.assign(new Error(code === '40P01' ? 'deadlock detected' : `sqlstate ${code}`), { code }); });
+      } as BrainEngine['transaction'];
+      return { state, restore: () => { if (original) target.transaction = original; else delete (target as { transaction?: unknown }).transaction; } };
+    }
+    const inStack = (name: string) => (stack: string) => stack.includes(name);
+    /** Count of DB round trips started on the engine (top level and inside its transactions). */
+    function countCalls() {
+      const target = engine as unknown as { executeRaw: BrainEngine['executeRaw']; transaction: BrainEngine['transaction'] };
+      const raw = Object.getPrototypeOf(engine).executeRaw as BrainEngine['executeRaw'];
+      const tx = Object.getPrototypeOf(engine).transaction as BrainEngine['transaction'];
+      const c = { raw: 0, tx: 0, pageReads: 0 };
+      target.executeRaw = async function (this: BrainEngine, sql: string, params?: unknown[]) {
+        c.raw++; if (sql.includes('LEFT JOIN page_projection_jobs j ON j.source_incarnation=s.incarnation AND j.slug=p.slug')) c.pageReads++;
+        return raw.call(this, sql, params);
+      } as BrainEngine['executeRaw'];
+      target.transaction = async function (this: BrainEngine, fn) { c.tx++; return tx.call(this, fn); } as BrainEngine['transaction'];
+      return { c, restore: () => { delete (target as { executeRaw?: unknown }).executeRaw; delete (target as { transaction?: unknown }).transaction; } };
+    }
+    const sleeps: number[] = [];
+    const fastRetry = { sleep: async (ms: number) => { sleeps.push(ms); }, random: () => 0.5 };
+
+    test('transient SQLSTATE classification is structural and the backoff is jittered within 0.25-4 s', () => {
+      const { transientSqlState, transientBackoffMs, TRANSIENT_ATTEMPTS } = require('../src/core/retrieval-rebuild/execute.ts') as typeof import('../src/core/retrieval-rebuild/execute.ts');
+      expect(transientSqlState(Object.assign(new Error('deadlock detected'), { code: '40P01' }))).toBe('40P01');
+      expect(transientSqlState(Object.assign(new Error('could not serialize access'), { code: '40001' }))).toBe('40001');
+      expect(transientSqlState(new Error('wrapped', { cause: Object.assign(new Error('x'), { code: '40P01' }) }))).toBe('40P01');
+      // Message text alone, other SQLSTATEs, connection loss and OperationErrors are never transient.
+      expect(transientSqlState(new Error('deadlock detected'))).toBeNull();
+      for (const code of ['23505', '40P02', '57014', '55P03', '08006', 'CONNECTION_CLOSED', 'plan_stale']) {
+        expect(transientSqlState(Object.assign(new Error('x'), { code }))).toBeNull();
+      }
+      expect(transientSqlState(null)).toBeNull(); expect(transientSqlState('40P01')).toBeNull();
+      expect(TRANSIENT_ATTEMPTS).toBe(5);
+      for (let retry = 1; retry < TRANSIENT_ATTEMPTS; retry++) for (const r of [0, 0.5, 0.999999, 1, -3, 7]) {
+        const ms = transientBackoffMs(retry, r);
+        expect(ms).toBeGreaterThanOrEqual(250); expect(ms).toBeLessThanOrEqual(4000);
+        expect(ms).toBeGreaterThanOrEqual(250 * 2 ** (retry - 1));
+      }
+      expect(transientBackoffMs(4, 0.999999)).toBeLessThan(4000); expect(transientBackoffMs(9, 0)).toBe(4000);
+    });
+
+    test('a deadlock on the seal transaction re-runs only that transaction; the window completes and counts the retried page', async () => {
+      const sourceId = await migratedSource(3);
+      const p = await plan(sourceId);
+      sleeps.length = 0;
+      // Two losses on page-0's seal, then none.
+      const fault = faultTransactions(inStack('installPageProjection'), '40P01', 2);
+      let result;
+      try { result = await run(p, { transientRetry: fastRetry }); } finally { fault.restore(); }
+      expect(fault.state.fired).toBe(2);
+      expect(sleeps).toEqual([375, 750]);
+      expect(result.stopReason).toBe('targets_exhausted');
+      expect(calls).toBe(3);
+      expect(result.receipt.counts).toMatchObject({ installed: 3, transient_retried_pages: 1, transient_retries: 2, transient_skipped: 0, provider_dispatches: 3 });
+      expect(result.receipt.transient_skipped_pages).toEqual([]);
+      expect(result.completion).not.toBeNull();
+      expect(JSON.parse((await engine.getConfig(REBUILD_STATUS_KEY))!)).toMatchObject({ complete: true, transient_retried_pages: 1, transient_skipped: 0 });
+      expect(await activeVectors(sourceId)).toEqual({ n: 6, ok: 6 });
+      settlesAtEstimate(p.dir, p.sha256);
+    });
+
+    test('a serialization failure on the paid install re-runs the install with the same vectors: no second dispatch, one reservation, one settlement', async () => {
+      const sourceId = await migratedSource(2);
+      const p = await plan(sourceId);
+      sleeps.length = 0;
+      const fault = faultTransactions(inStack('installPageEmbeddings'), '40001', 1);
+      let result;
+      try { result = await run(p, { transientRetry: fastRetry }); } finally { fault.restore(); }
+      expect(fault.state.fired).toBe(1);
+      expect(calls).toBe(2);
+      expect(result.receipt.counts).toMatchObject({ installed: 2, transient_retried_pages: 1, transient_retries: 1, provider_dispatches: 2 });
+      const records = loadJournal(p.dir, p.sha256).records;
+      expect(records.filter(r => r.kind === 'reserve')).toHaveLength(2);
+      expect(records.filter(r => r.kind === 'settle').map(r => r.installed)).toEqual([true, true]);
+      expect(result.completion).not.toBeNull();
+      expect(await activeVectors(sourceId)).toEqual({ n: 4, ok: 4 });
+      settlesAtEstimate(p.dir, p.sha256);
+    });
+
+    test('after the bound the page is skipped with a journaled reason (paid reservation settled not-installed); the window continues; the next window completes it', async () => {
+      const sourceId = await migratedSource(3);
+      const p = await plan(sourceId);
+      sleeps.length = 0;
+      let dispatches = 0;
+      const fault = faultTransactions(inStack('installPageEmbeddings'), '40P01');
+      fault.state.on = false;
+      let result;
+      try {
+        // Every install attempt of the second page loses.
+        result = await run(p, { transientRetry: fastRetry, boundary: name => {
+          if (name === 'after_dispatch') fault.state.on = ++dispatches === 2;
+        } });
+      } finally { fault.restore(); }
+      expect(fault.state.fired).toBe(5);
+      expect(sleeps).toHaveLength(4);
+      expect(calls).toBe(3);
+      expect(result.stopReason).toBe('targets_exhausted');
+      expect(result.completion).toBeNull();
+      expect(result.receipt.counts).toMatchObject({ installed: 2, transient_skipped: 1, transient_retried_pages: 1, transient_retries: 4 });
+      const pageId = p.built.targets.find(t => t[1] === 'page-1')![2];
+      expect(result.receipt.transient_skipped_pages).toEqual([{ page_id: pageId, source_id: sourceId, slug: 'page-1', step: 'embedding_install', sqlstate: '40P01', attempts: 5 }]);
+      const j = loadJournal(p.dir, p.sha256);
+      expect(j.installedPages).toBe(2);
+      expect(j.unsettled).toHaveLength(0);
+      const skip = j.records.find(r => r.kind === 'page' && r.outcome === 'transient_skipped')!;
+      expect(skip).toMatchObject({ page_id: pageId, step: 'embedding_install', sqlstate: '40P01' });
+      const settle = j.records.find(r => r.kind === 'settle' && r.error === 'transient_40P01')!;
+      expect(settle.installed).toBe(false);
+      expect(JSON.parse((await engine.getConfig(REBUILD_STATUS_KEY))!)).toMatchObject({ complete: false, transient_skipped: 1, transient_retried_pages: 1 });
+      // Next window: the two installed pages are passed over; the skipped page is paid again and installed.
+      const next = await run(p);
+      expect(calls).toBe(4);
+      expect(next.receipt.counts).toMatchObject({ installed: 1, journal_installed_skipped: 2, journal_installed_reverified: 2, journal_installed_regressed: 0, transient_skipped: 0 });
+      expect(next.completion).not.toBeNull();
+      expect(await activeVectors(sourceId)).toEqual({ n: 6, ok: 6 });
+    });
+
+    test('a pre-dispatch page that exhausts its retries is skipped without a reservation', async () => {
+      const sourceId = await migratedSource(2);
+      const p = await plan(sourceId);
+      const fault = faultTransactions(inStack('installPageProjection'), '40P01');
+      let result;
+      try { result = await run(p, { transientRetry: { ...fastRetry, attempts: 2 } }); } finally { fault.restore(); }
+      expect(calls).toBe(0);
+      expect(result.receipt.counts).toMatchObject({ installed: 0, transient_skipped: 2, transient_retries: 2, transient_retried_pages: 2 });
+      const j = loadJournal(p.dir, p.sha256);
+      expect(j.records.filter(r => r.kind === 'reserve')).toHaveLength(0);
+      expect(j.records.filter(r => r.kind === 'page' && r.outcome === 'transient_skipped').map(r => r.step)).toEqual(['projection_install', 'projection_install']);
+      expect(result.completion).toBeNull();
+      expect((await readReadiness(engine, await configuredProfile(engine), { sources: [sourceId] })).pending_activation).toBe(2);
+    });
+
+    test('a non-transient error is never retried: the window ends as before and the next window resumes past its installed pages', async () => {
+      const sourceId = await migratedSource(3);
+      const p = await plan(sourceId);
+      sleeps.length = 0;
+      let projections = 0;
+      const fault = faultTransactions(inStack('installPageProjection'), '23505');
+      fault.state.on = false;
+      try {
+        await expect(run(p, { transientRetry: fastRetry, boundary: name => { if (name === 'after_install' && ++projections === 2) fault.state.on = true; } }))
+          .rejects.toMatchObject({ code: '23505' });
+      } finally { fault.restore(); }
+      expect(fault.state.fired).toBe(1);
+      expect(sleeps).toEqual([]);
+      expect(calls).toBe(2);
+      const resumed = await run(p);
+      expect(resumed.receipt.counts).toMatchObject({ journal_installed_skipped: 2, installed: 1, journal_installed_reverified: 2, journal_installed_regressed: 0 });
+      expect(calls).toBe(3);
+      expect(resumed.completion).not.toBeNull();
+    });
+
+    test('the retry re-proves the window guard: a pause lifted during the backoff stops before the seal is re-run', async () => {
+      const sourceId = await migratedSource(1);
+      const p = await plan(sourceId);
+      let unpaused = false;
+      const fault = faultTransactions(inStack('installPageProjection'), '40P01');
+      let result;
+      try {
+        result = await run(p, { transientRetry: { sleep: async () => { unpaused = true; }, random: () => 0 },
+          readConfig: () => unpaused ? ({ autopilot: { pause: { paused: false } } } as unknown as GBrainConfig) : PAUSED });
+      } finally { fault.restore(); }
+      expect(fault.state.fired).toBe(1);
+      expect(result.stopReason).toBe('autopilot_unpaused');
+      expect(result.receipt.counts).toMatchObject({ transient_retries: 1, transient_skipped: 0, installed: 0 });
+      expect((await readReadiness(engine, await configuredProfile(engine), { sources: [sourceId] })).unsealed_markdown_pages).toBe(1);
+    });
+
+    /** Window 1 installs exactly `k` of `n` pages (budget cap); returns the plan. */
+    async function partlyInstalled(n: number, k: number) {
+      const sourceId = await migratedSource(n);
+      const p = await plan(sourceId);
+      const profile = await configuredProfile(engine);
+      let cap = 0; for (let i = 0; i < k; i++) cap += await expectedPageUsd(sourceId, `page-${i}`, profile);
+      cap += (await expectedPageUsd(sourceId, `page-${k}`, profile)) / 2;
+      const before = calls;
+      const w1 = await run(p, { maxUsd: cap });
+      expect(w1.stopReason).toBe('budget_cap');
+      expect(calls - before).toBe(k);
+      expect(loadJournal(p.dir, p.sha256).installedPages).toBe(k);
+      return { sourceId, p };
+    }
+    /** DB round trips from window start to the first pending page's projection (then the window is aborted). */
+    async function startupCalls(p: { dir: string; sha256: string }) {
+      const abort = new AbortController();
+      const counter = countCalls();
+      let atFirstPage: { raw: number; tx: number; pageReads: number } | null = null;
+      let result;
+      try {
+        result = await run(p, { signal: abort.signal, boundary: name => {
+          if (name === 'after_projection' && !atFirstPage) { atFirstPage = { ...counter.c }; abort.abort(new Error('measured')); }
+        } });
+      } finally { counter.restore(); }
+      expect(result.stopReason).toBe('aborted');
+      return { at: atFirstPage!, counts: result.receipt.counts as Record<string, number> };
+    }
+
+    test('resume startup does not scale with installed pages: identical DB round trips before the first pending page at 2 and 7 installed', async () => {
+      // Each plan is measured and completed before the next source exists (the plan binds the source set).
+      const measured: Array<{ at: { raw: number; tx: number; pageReads: number }; counts: Record<string, number> }> = [];
+      for (const k of [2, 7]) {
+        const { p, sourceId } = await partlyInstalled(9, k);
+        const m = await startupCalls(p);
+        expect(m.counts.journal_installed_skipped).toBe(k);
+        // Only pending pages are read: page-k (sealed by window 1 before its budget stop, so it has no
+        // projection step) and page-(k+1) (its row, then the row inside its projection transaction).
+        expect(m.at.pageReads).toBe(3);
+        measured.push(m);
+        const done = await run(p);
+        expect(done.completion).not.toBeNull();
+        // page-k was paid and installed by the measured window before page-(k+1)'s projection.
+        expect(done.receipt.counts).toMatchObject({ journal_installed_regressed: 0, journal_installed_skipped: k + 1, journal_installed_reverified: k + 1 });
+        expect(await activeVectors(sourceId)).toMatchObject({ ok: 18 });
+      }
+      expect(measured[1].at).toEqual(measured[0].at);
+    });
+
+    test('a passed-over page that lost its installation is caught by the completion re-proof and rebuilt before completion', async () => {
+      const { sourceId, p } = await partlyInstalled(3, 2);
+      const col = quoteIdentifier((await resolveActiveEmbeddingColumnFromEngine(engine)).name);
+      // page-0 is journal-installed; its vectors are removed out of band.
+      await engine.executeRaw(`UPDATE content_chunks SET ${col}=NULL,embedded_at=NULL WHERE page_id=(SELECT id FROM pages WHERE source_id=$1 AND slug='page-0')`, [sourceId]);
+      const before = calls;
+      const done = await run(p);
+      expect(calls - before).toBe(2); // page-2 (pending) and page-0 (regressed)
+      expect(done.receipt.counts).toMatchObject({ journal_installed_skipped: 2, journal_installed_reverified: 2, journal_installed_regressed: 1, installed: 2 });
+      expect(done.completion).not.toBeNull();
+      expect(done.readiness.ready).toBe(true);
+      expect(await activeVectors(sourceId)).toEqual({ n: 6, ok: 6 });
+    });
+
+    test('a passed-over page is still subject to an operator quarantine and to its open reservation', async () => {
+      const { p } = await partlyInstalled(3, 2);
+      const q = await run(p, { quarantine: ['page-0'] });
+      expect(q.receipt.counts).toMatchObject({ quarantined: 1, journal_installed_skipped: 1, installed: 1 });
+    });
   });
 }

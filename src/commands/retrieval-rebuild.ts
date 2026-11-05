@@ -115,12 +115,18 @@ export async function runRetrievalRebuildCli(engine: BrainEngine, args: string[]
       const plan = planSha ? JSON.parse(readFileSync(planPath, 'utf8')) : null;
       const journal = planSha ? loadJournal(dir, planSha) : null;
       let profile = null; try { profile = await configuredProfile(engine); } catch { profile = null; }
+      // The latest window's transient-retry and resume counters (null before any window ended).
+      const lastEnd = journal ? [...journal.records].reverse().find(r => r.kind === 'window_end') : undefined;
+      const lastCounts = (lastEnd?.counts ?? {}) as Record<string, unknown>;
+      const last_window = lastEnd ? { window: lastEnd.window, stop_reason: lastEnd.stop_reason ?? null,
+        transient_retried_pages: lastCounts.transient_retried_pages ?? null, transient_skipped: lastCounts.transient_skipped ?? null,
+        journal_installed_skipped: lastCounts.journal_installed_skipped ?? null } : null;
       const readiness = await readReadiness(engine, profile, { sources: plan ? [...new Set<string>(plan.targets.map((t: [string]) => t[0]))] : null });
       await writeStdoutFinal(JSON.stringify({ status: 'status', plan_sha256: planSha, targets: plan?.targets.length ?? null,
         adoption: plan?.adoption ?? null, windows: journal?.windows ?? 0, cumulative_policy_usd: journal ? cumulativeUsd(journal) : 0,
         unsettled_reservations: journal?.unsettled.length ?? 0, ambiguous_attempts: journal ? openReservations(journal) : [], quarantined_pages: journal ? [...quarantinedPages(journal)] : [], pages_installed: journal?.installedPages ?? 0,
         adopted_chunks: journal?.adoptedChunks ?? 0, reembedded_chunks: journal?.embeddedChunks ?? 0,
-        completion: existsSync(join(dir, 'completion.json')), readiness }, null, 2) + '\n');
+        last_window, completion: existsSync(join(dir, 'completion.json')), readiness }, null, 2) + '\n');
       return;
     }
     process.once('SIGINT', onSignal); process.once('SIGTERM', onSignal);
