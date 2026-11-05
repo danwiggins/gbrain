@@ -244,7 +244,9 @@ describeSandbox('retrieval-rebuild transient retry + O(pending) resume on Postgr
     const f1 = json(w1.stdout);
     expect(f1).toMatchObject({ status: 'failed', code: 'window_failed', step: 'status_start', sqlstate: '40P01', attempts: 5,
       receipt: { window: 1, stop_reason: 'failed', counts: { startup_retries: 4, transient_retries: 0, transient_skipped: 0, journal_installed_skipped: 0 } } });
-    for (const v of Object.values(f1.receipt.counts as Record<string, unknown>)) expect(v === null).toBe(false);
+    const leaves = (o: unknown): unknown[] => o !== null && typeof o === 'object' ? Object.values(o as object).flatMap(leaves) : [o];
+    for (const v of leaves(f1.receipt.counts)) expect(typeof v).toBe('number');
+    expect(Object.keys(f1.receipt.counts)).toContain('startup_retries');
     expect(w1.stderr).toContain('window failed at status_start (SQLSTATE 40P01): deadlock detected');
     expect(await seq('e2e_x21_status_always')).toBeGreaterThanOrEqual(5);
     expect(journal(a.state).map(r => [r.kind, r.window])).toEqual([['window_start', 1], ['window_failed', 1]]);

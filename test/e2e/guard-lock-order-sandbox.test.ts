@@ -61,7 +61,12 @@ describeSandbox('writer-guard install vs the page-transaction lock order (real C
         // Wait until the connecting process is queued for an ACCESS EXCLUSIVE lock.
         const until = Date.now() + 20_000; let waiting = 0;
         while (Date.now() < until) {
-          const [w] = await op.executeRaw<{ n: number }>("SELECT count(*)::int AS n FROM pg_locks WHERE NOT granted AND mode='AccessExclusiveLock'");
+          // The connecting process, waiting for ACCESS EXCLUSIVE on `sources` behind this transaction's FOR SHARE (9004: sources first)
+          // or on a later table while holding `pages` (9003): either way a waiter on a guarded relation.
+          const [w] = await op.executeRaw<{ n: number }>(`SELECT count(*)::int AS n FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid
+            WHERE NOT l.granted AND l.mode='AccessExclusiveLock' AND l.relation IN ('sources'::regclass,'pages'::regclass,'links'::regclass,'files'::regclass,
+              'page_versions'::regclass,'raw_data'::regclass,'timeline_entries'::regclass,'takes'::regclass,'facts'::regclass,'page_aliases'::regclass,
+              'slug_aliases'::regclass,'tags'::regclass) AND a.pid<>pg_backend_pid()`);
           waiting = w.n; if (waiting > 0) break; await Bun.sleep(100);
         }
         events.push(`connect queued for ACCESS EXCLUSIVE: ${waiting > 0}`);

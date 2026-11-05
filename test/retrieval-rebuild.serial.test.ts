@@ -18,7 +18,7 @@ import { installPageEmbeddings, installPageProjection, projectionChunkInputs, re
 import { tryAcquireDbLock, syncLockId } from '../src/core/db-lock.ts';
 import { embedBackfillLockId } from '../src/core/embed-backfill-lock.ts';
 import { buildRebuildPlan, writePlan, type RebuildDriver } from '../src/core/retrieval-rebuild/plan.ts';
-import { runRebuildWindow, REBUILD_STATUS_KEY, WindowFailedError, type RunOptions } from '../src/core/retrieval-rebuild/execute.ts';
+import { runRebuildWindow, REBUILD_STATUS_KEY, WindowFailedError, zeroWindowCounts as next0Counts, type RunOptions } from '../src/core/retrieval-rebuild/execute.ts';
 import { _resetCliExitVerdictForTests } from '../src/core/cli-force-exit.ts';
 import { readReadiness } from '../src/core/retrieval-rebuild/inventory.ts';
 import { configuredProfile, policyTokens, type RebuildProfile } from '../src/core/retrieval-rebuild/profile.ts';
@@ -1037,7 +1037,9 @@ for (const kind of ['pglite', 'postgres'] as const) {
       const receipt = JSON.parse(readFileSync(f.receiptPath!, 'utf8'));
       expect(receipt).toMatchObject({ plan_sha256: p.sha256, window: 1, stop_reason: 'failed', readiness: null,
         failure: { step: 'database_identity', sqlstate: '40P01' }, spend: { cumulative_policy_usd: 0, unsettled_reservations: 0 } });
-      for (const v of Object.values(receipt.counts as Record<string, unknown>)) expect(v === null).toBe(false);
+      const leaves = (o: unknown): unknown[] => o !== null && typeof o === 'object' ? Object.values(o as object).flatMap(leaves) : [o];
+      expect(Object.keys(receipt.counts).sort()).toEqual(Object.keys(next0Counts()).sort());
+      for (const v of leaves(receipt.counts)) expect(typeof v).toBe('number');
       expect(receipt.counts).toMatchObject({ startup_retries: 4, transient_retries: 0, transient_skipped: 0, journal_installed_skipped: 0 });
       const j = loadJournal(p.dir, p.sha256);
       expect(j.records.map(r => r.kind)).toEqual(['window_failed']);
@@ -1045,6 +1047,7 @@ for (const kind of ['pglite', 'postgres'] as const) {
       expect(existsSync(join(p.dir, 'run.lock'))).toBe(false);
       expect(calls).toBe(0);
       const next = await run(p);
+      expect(Object.keys(next.receipt.counts as object).sort()).toEqual(Object.keys(receipt.counts).sort()); // same counter set as a normal window
       expect(next.receipt.window).toBe(2);
       expect(next.completion).not.toBeNull();
     });
