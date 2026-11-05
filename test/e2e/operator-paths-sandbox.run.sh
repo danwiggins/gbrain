@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Root-owner sandbox for test/e2e/operator-paths-sandbox.test.ts (default) and
-# test/e2e/rebuild-resume-sandbox.test.ts. Never a remote database.
+# test/e2e/rebuild-resume-sandbox.test.ts / guard-lock-order-sandbox.test.ts. Never a remote database.
 #
 #   test/e2e/operator-paths-sandbox.run.sh <transcript-dir> [test-file]
 #
@@ -12,7 +12,7 @@ set -euo pipefail
 OUT=${1:?transcript dir}; mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
 SRC=$(cd "$(dirname "$0")/../.." && pwd)
 SUITE=${2:-test/e2e/operator-paths-sandbox.test.ts}
-case "$SUITE" in test/e2e/operator-paths-sandbox.test.ts|test/e2e/rebuild-resume-sandbox.test.ts) ;; *) echo "unknown suite: $SUITE" >&2; exit 2 ;; esac
+case "$SUITE" in test/e2e/operator-paths-sandbox.test.ts|test/e2e/rebuild-resume-sandbox.test.ts|test/e2e/guard-lock-order-sandbox.test.ts) ;; *) echo "unknown suite: $SUITE" >&2; exit 2 ;; esac
 PG=gbrain-opaths-pg; BOUNCER=gbrain-opaths-bouncer; NET=gbrain-opaths-net
 PGIMG=${PGIMG:-pgvector/pgvector@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b}
 BOUNCERIMG=${BOUNCERIMG:-edoburu/pgbouncer@sha256:4c1ca296ef525f108f5d3552cc337c0c09587cf8dae7f0067fd93349e47dc1cd}

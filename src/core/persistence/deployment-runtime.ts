@@ -69,17 +69,75 @@ function singleReadStatement(sql: string): boolean {
     && !/\bset_config\b|\bU\s*&/i.test(tokens);
 }
 
+/** The guard function's exact body and the tables its DO block arms (parsed from the one SQL source). */
+const GUARD_BODY = /AS \$fn\$([\s\S]*?)\$fn\$/.exec(requiredGuard)![1];
+const GUARD_TABLES = /FOREACH target IN ARRAY ARRAY\[([^\]]+)\]/.exec(requiredGuard)![1].split(',').map(t => t.trim().replace(/^'|'$/g, ''));
+/**
+ * Missing or drifted guard pieces: the function (exact body, trigger return,
+ * no arguments) and, on every existing guarded table, one enabled BEFORE
+ * INSERT OR UPDATE OR DELETE FOR EACH ROW trigger (tgtype 31) on exactly that
+ * function, with no column list and no WHEN clause. A catalog read: no lock on
+ * any guarded table.
+ */
+async function guardDrift(engine: BrainEngine): Promise<number> {
+  const [row] = await engine.executeRaw<{ drift: number }>(`SELECT
+      (CASE WHEN EXISTS (SELECT 1 FROM pg_proc p WHERE p.oid=to_regprocedure('gbrain_require_deployment_writer()')
+        AND p.prorettype='trigger'::regtype AND p.prosrc=$2) THEN 0 ELSE 1 END
+      + (SELECT count(*) FROM unnest($1::text[]) AS t(name) WHERE to_regclass(t.name) IS NOT NULL AND NOT EXISTS (
+          SELECT 1 FROM pg_trigger g WHERE g.tgrelid=to_regclass(t.name) AND g.tgname='deployment_writer_guard' AND NOT g.tgisinternal
+            AND g.tgenabled='O' AND g.tgtype=31 AND g.tgfoid=to_regprocedure('gbrain_require_deployment_writer()')
+            AND g.tgqual IS NULL AND g.tgnargs=0 AND cardinality(g.tgattr::int2[])=0)))::int AS drift`, [GUARD_TABLES, GUARD_BODY]);
+  return Number(row?.drift ?? 1);
+}
+/** Lock-order and contention errors the guard (re)install may lose; nothing committed, safe to re-run. */
+const GUARD_RETRY_SQLSTATES = new Set(['40P01', '40001', '55P03']);
+const sqlState = (error: unknown): string | null => {
+  for (let e = error, d = 0; d < 4 && e !== null && typeof e === 'object'; d++, e = (e as { cause?: unknown }).cause) {
+    const code = (e as { code?: unknown }).code; if (typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code)) return code;
+  }
+  return null;
+};
+/** Test seam: attempts, sleep and the DDL lock timeout. Production never sets it. */
+export const guardInstallTuning = { attempts: 5, sleep: (ms: number) => new Promise<void>(r => setTimeout(r, ms)), lockTimeout: '10s' };
+
+/**
+ * (Re)install the deployment writer guard only when the catalog shows it is
+ * missing or drifted. The DDL takes ACCESS EXCLUSIVE on every guarded table;
+ * run on every process connect it was a deadlock partner of every page
+ * transaction (those lock `sources` FOR SHARE, then `pages`; the DO block
+ * locked `pages` first and `sources` later). When it must run, it takes the
+ * locks up front in page-transaction order (`sources` first), under a lock
+ * timeout, and re-runs on 40P01/40001/55P03 (bounded, jittered).
+ */
 async function installGuard(engine: BrainEngine): Promise<void> {
   const [schema] = await engine.executeRaw<{ present: boolean; existing: boolean }>("SELECT to_regclass('persistence_brain') IS NOT NULL AS present,to_regclass('pages') IS NOT NULL AS existing");
   if (!schema?.present && schema?.existing) throw new OperationError('writer_upgrade_required', 'The existing datastore predates the required persistence schema. Migrate it in the isolated operator lifecycle.');
   if (!schema?.present) return; // A fresh engine can only bootstrap its schema.
   if (Number(await engine.getConfig('version')) < 157) throw new OperationError('writer_upgrade_required',
     'The deployment runtime requires the reviewed persistence schema. Use the isolated operator migration lifecycle.');
-  // PGLite query() accepts one statement. Both engines expose a reserved raw
-  // connection; use individual statements via a single DO block for installation.
   const functionEnd = requiredGuard.indexOf('DO $body$');
-  await engine.executeRaw(requiredGuard.slice(0, functionEnd));
-  await engine.executeRaw(requiredGuard.slice(functionEnd));
+  // Installed once per drift, never looped on the check: a successful install ends it.
+  for (let attempt = 1, drift = await guardDrift(engine) > 0; drift; attempt++) {
+    try {
+      // One transaction: lock timeout, every existing guarded table locked sources-first, the
+      // function, then the triggers (PGLite query() accepts one statement per call).
+      await engine.transaction(async tx => {
+        await tx.executeRaw(`SET LOCAL lock_timeout='${guardInstallTuning.lockTimeout}'`);
+        const present = (await tx.executeRaw<{ name: string }>('SELECT t.name FROM unnest($1::text[]) WITH ORDINALITY AS t(name,n) WHERE to_regclass(t.name) IS NOT NULL ORDER BY (t.name<>\'sources\'),t.n', [GUARD_TABLES])).map(r => r.name);
+        if (present.length) await tx.executeRaw(`LOCK TABLE ${present.map(n => `"${n.replaceAll('"', '""')}"`).join(',')} IN ACCESS EXCLUSIVE MODE`);
+        await tx.executeRaw(requiredGuard.slice(0, functionEnd));
+        await tx.executeRaw(requiredGuard.slice(functionEnd));
+      });
+      drift = false;
+    } catch (error) {
+      const state = sqlState(error);
+      if (!state || !GUARD_RETRY_SQLSTATES.has(state) || attempt >= guardInstallTuning.attempts) {
+        if (error !== null && typeof error === 'object') Object.assign(error, { gbrainStartupStep: 'writer_guard_install' });
+        throw error;
+      }
+      await guardInstallTuning.sleep(Math.min(4_000, 250 * 2 ** (attempt - 1) * (1 + Math.random())));
+    }
+  }
   await refreshManagedFilesystemRoots(engine);
 }
 
@@ -143,3 +201,6 @@ export function deploymentMethodDisposition(name: string): string {
   if (['executeRaw','executeRawDirect','transaction','transactionDirect','withReservedConnection'].includes(name)) return 'read-transaction';
   return 'denied';
 }
+
+/** The guard (re)installer, for tests and the isolated operator lifecycle. */
+export const installDeploymentWriterGuard = installGuard;
