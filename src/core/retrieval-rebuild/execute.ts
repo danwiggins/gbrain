@@ -173,7 +173,8 @@ async function transientRetry<T>(ctx: Ctx, step: string, fn: () => Promise<T>,
       if (!ctx.pageRetried) { ctx.pageRetried = true; ctx.counts.transient_retried_pages++; }
       const ms = transientBackoffMs(attempt, (seam?.random ?? Math.random)());
       await (seam?.sleep ?? (wait => new Promise<void>(resolve => setTimeout(resolve, wait))))(ms);
-      const stop = retryHalt(ctx, paid) ?? (guard ? await guard() : null);
+      // Re-checked after the awaited gate too: the re-run starts only if both still pass.
+      const stop = retryHalt(ctx, paid) ?? (guard ? await guard() : null) ?? retryHalt(ctx, paid);
       if (stop) throw new RetryStopped(stop);
     }
   }
@@ -512,6 +513,7 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
     // any that no longer holds is visited like a pending target.
     // Only when nothing already known blocks completion (no ambiguous or
     // paid-uninstalled page, no transient skip); passed-over pages hold none.
+    if (stopReason === 'targets_exhausted') stopReason = halted(ctx) ?? stopReason;
     if (stopReason === 'targets_exhausted' && passedOver.length && counts.paid_not_installed === 0 && counts.ambiguous_attempt === 0
       && counts.transient_skipped === 0 && openReservations(journal).length === 0) {
       const regressed = await regressedTargets(engine, passedOver, profile);
