@@ -2,6 +2,29 @@
 
 All notable changes to GBrain will be documented in this file.
 
+## [0.51.0.9003] - 2026-11-05
+
+**Downstream qualification candidate; unpublished and not approved for production.**
+
+Built on 0.51.0.9002 (`fb8c3b73fc47`). Two fixes to `gbrain retrieval-rebuild run`:
+
+- A page transaction that loses a deadlock or a serialization failure to a
+  concurrent page write is re-run (that transaction only, at most 5 attempts with
+  jittered backoff). No provider call is repeated. After the bound the page is
+  skipped with its reason recorded in the journal and the window receipt, and the
+  window continues; a later window picks the page up. Any other error still ends
+  the window.
+- A window resumes past pages its journal already records as installed without
+  reading them again, so startup time no longer grows with installed pages. The
+  window that would write the completion receipt re-checks those pages in bulk
+  first and rebuilds any that no longer hold.
+
+Window receipts, the status row and `retrieval-rebuild status` carry the new
+retry and resume counters. A plan made by another executable is still refused
+(`driver_changed`): re-plan with this build. Exact source, build and artifact
+hashes remain required; qualify with the isolated downstream build and test
+procedures.
+
 ## [0.51.0.9002] - 2026-11-04
 
 **Downstream qualification candidate; unpublished and not approved for production.**
