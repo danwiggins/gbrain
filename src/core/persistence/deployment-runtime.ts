@@ -73,8 +73,9 @@ function singleReadStatement(sql: string): boolean {
 const GUARD_BODY = /AS \$fn\$([\s\S]*?)\$fn\$/.exec(requiredGuard)![1];
 const GUARD_TABLES = /FOREACH target IN ARRAY ARRAY\[([^\]]+)\]/.exec(requiredGuard)![1].split(',').map(t => t.trim().replace(/^'|'$/g, ''));
 /**
- * Missing or drifted guard pieces: the function (exact body, trigger return,
- * no arguments) and, on every existing guarded table, one enabled BEFORE
+ * Missing or drifted guard pieces: the function (exact body, plpgsql, trigger
+ * return, no arguments, and every attribute CREATE OR REPLACE resets: SECURITY
+ * INVOKER, no SET configuration, VOLATILE, CALLED ON NULL INPUT, not LEAKPROOF) and, on every existing guarded table, one enabled BEFORE
  * INSERT OR UPDATE OR DELETE FOR EACH ROW trigger (tgtype 31) on exactly that
  * function, with no column list and no WHEN clause. A catalog read: no lock on
  * any guarded table.
@@ -82,7 +83,8 @@ const GUARD_TABLES = /FOREACH target IN ARRAY ARRAY\[([^\]]+)\]/.exec(requiredGu
 async function guardDrift(engine: BrainEngine): Promise<number> {
   const [row] = await engine.executeRaw<{ drift: number }>(`SELECT
       (CASE WHEN EXISTS (SELECT 1 FROM pg_proc p WHERE p.oid=to_regprocedure('gbrain_require_deployment_writer()')
-        AND p.prorettype='trigger'::regtype AND p.prosrc=$2) THEN 0 ELSE 1 END
+        AND p.prorettype='trigger'::regtype AND p.prosrc=$2 AND p.prolang=(SELECT oid FROM pg_language WHERE lanname='plpgsql')
+        AND NOT p.prosecdef AND p.proconfig IS NULL AND p.provolatile='v' AND NOT p.proisstrict AND NOT p.proleakproof) THEN 0 ELSE 1 END
       + (SELECT count(*) FROM unnest($1::text[]) AS t(name) WHERE to_regclass(t.name) IS NOT NULL AND NOT EXISTS (
           SELECT 1 FROM pg_trigger g WHERE g.tgrelid=to_regclass(t.name) AND g.tgname='deployment_writer_guard' AND NOT g.tgisinternal
             AND g.tgenabled='O' AND g.tgtype=31 AND g.tgfoid=to_regprocedure('gbrain_require_deployment_writer()')

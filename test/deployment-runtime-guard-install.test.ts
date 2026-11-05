@@ -52,6 +52,10 @@ test('drift is repaired: a missing, disabled or retargeted trigger, or a changed
     'DROP TRIGGER deployment_writer_guard ON links',
     'ALTER TABLE pages DISABLE TRIGGER deployment_writer_guard',
     "CREATE OR REPLACE FUNCTION gbrain_require_deployment_writer() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN RETURN NEW; END $fn$",
+    // Same body, different execution attributes: a function-level SET would authorize writes itself.
+    `ALTER FUNCTION gbrain_require_deployment_writer() SET gbrain.write_sources = '["default"]'`,
+    'ALTER FUNCTION gbrain_require_deployment_writer() SECURITY DEFINER',
+    'ALTER FUNCTION gbrain_require_deployment_writer() STABLE',
   ];
   for (const drift of drifts) {
     await raw.executeRaw(drift);
@@ -62,6 +66,9 @@ test('drift is repaired: a missing, disabled or retargeted trigger, or a changed
     // Locks first, sources before every other guarded table.
     expect(statements[0]).toStartWith('LOCK TABLE "sources",');
     expect((await triggers()).map(r => r.rel).sort()).toEqual([...TABLES].sort());
+    const [fn] = await raw.executeRaw<{ secdef: boolean; config: string[] | null; vol: string }>(
+      "SELECT prosecdef AS secdef,proconfig AS config,provolatile AS vol FROM pg_proc WHERE oid=to_regprocedure('gbrain_require_deployment_writer()')");
+    expect(fn).toEqual({ secdef: false, config: null, vol: 'v' });
     const again = watch();
     try { await installDeploymentWriterGuard(raw); } finally { again.restore(); }
     expect(again.seen.tx).toBe(0); // repaired, so the next connect is a catalog read again
