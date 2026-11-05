@@ -3004,6 +3004,7 @@ async function handleCliOnly(command: string, args: string[]) {
       process.env.GBRAIN_SERVE_DEGRADED !== '0' &&
       process.env.GBRAIN_SERVE_DEGRADED !== 'false' &&
       resolvedEngineKind === 'postgres';
+    { const { REBUILD_CONNECT_FAILURE } = await import('./commands/retrieval-rebuild.ts'); if (await REBUILD_CONNECT_FAILURE(command, args, serveConnectError)) return; } // run: window_failed + receipt
     if (!degradable) throw serveConnectError;
     try {
       const d = classifyDbAccessError(serveConnectError, { url: loadConfig()?.database_url ?? null, brainId: dbMarkerBrainId() });

@@ -6,7 +6,7 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
@@ -18,14 +18,15 @@ import { installPageEmbeddings, installPageProjection, projectionChunkInputs, re
 import { tryAcquireDbLock, syncLockId } from '../src/core/db-lock.ts';
 import { embedBackfillLockId } from '../src/core/embed-backfill-lock.ts';
 import { buildRebuildPlan, writePlan, type RebuildDriver } from '../src/core/retrieval-rebuild/plan.ts';
-import { runRebuildWindow, REBUILD_STATUS_KEY, type RunOptions } from '../src/core/retrieval-rebuild/execute.ts';
+import { runRebuildWindow, REBUILD_STATUS_KEY, WindowFailedError, type RunOptions } from '../src/core/retrieval-rebuild/execute.ts';
+import { _resetCliExitVerdictForTests } from '../src/core/cli-force-exit.ts';
 import { readReadiness } from '../src/core/retrieval-rebuild/inventory.ts';
 import { configuredProfile, policyTokens, type RebuildProfile } from '../src/core/retrieval-rebuild/profile.ts';
 import { adoptionRefusal, md5, type OldChunkRow } from '../src/core/retrieval-rebuild/adoption.ts';
 import { loadJournal, cumulativeUsd, repairTornTail, openReservations } from '../src/core/retrieval-rebuild/state.ts';
 import { parsePricingOverrides } from '../src/core/budget/budget-tracker.ts';
 import { computeRetrievalReadinessCheck } from '../src/commands/doctor/checks/retrieval-readiness.ts';
-import { parseRebuildArgs } from '../src/commands/retrieval-rebuild.ts';
+import { parseRebuildArgs, reportRebuildConnectFailure } from '../src/commands/retrieval-rebuild.ts';
 import { quoteIdentifier, resolveActiveEmbeddingColumnFromEngine } from '../src/core/search/embedding-column.ts';
 import { wrapChunkTextsForStoredMode } from '../src/core/embedding-context.ts';
 import { createNoopPacer, type DbPacer } from '../src/core/db-pacer.ts';
@@ -856,9 +857,14 @@ for (const kind of ['pglite', 'postgres'] as const) {
       fault.state.on = false;
       try {
         await expect(run(p, { transientRetry: fastRetry, boundary: name => { if (name === 'after_install' && ++projections === 2) fault.state.on = true; } }))
-          .rejects.toMatchObject({ code: '23505' });
+          .rejects.toMatchObject({ failure: { step: `page ${sourceId}:page-2`, sqlstate: '23505', attempts: 1 } });
       } finally { fault.restore(); }
       expect(fault.state.fired).toBe(1);
+      // 0.51.0.9004: the failed window is journaled and receipted (counters are numbers).
+      const failedRecord = loadJournal(p.dir, p.sha256).records.find(r => r.kind === 'window_failed')!;
+      expect(failedRecord).toMatchObject({ window: 1, step: `page ${sourceId}:page-2`, sqlstate: '23505' });
+      const failedReceipt = JSON.parse(readFileSync(join(p.dir, 'windows', '0001.json'), 'utf8'));
+      expect(failedReceipt).toMatchObject({ stop_reason: 'failed', failure: { sqlstate: '23505' }, counts: { installed: 2, transient_retries: 0, startup_retries: 0 } });
       expect(sleeps).toEqual([]);
       expect(calls).toBe(2);
       const resumed = await run(p);
@@ -954,6 +960,125 @@ for (const kind of ['pglite', 'postgres'] as const) {
       expect(done.stopReason).toBe('time_budget');
       expect(done.receipt.counts).toMatchObject({ installed: 1, journal_installed_skipped: 2, journal_installed_reverified: 0 });
       expect(done.completion).toBeNull();
+    });
+
+    // ---- 0.51.0.9004: window-level steps retry; a failed window is journaled and receipted ----
+
+    /** Fails statements whose SQL matches, before they run, with `code`, at most `limit` times. */
+    function faultStatements(match: RegExp | ((sql: string, params?: unknown[]) => boolean), code: string, limit = Infinity) {
+      const hit = (sql: string, params?: unknown[]) => match instanceof RegExp ? match.test(sql) : match(sql, params);
+      const target = engine as unknown as { executeRaw: BrainEngine['executeRaw'] };
+      const raw = Object.getPrototypeOf(engine).executeRaw as BrainEngine['executeRaw'];
+      const state = { fired: 0 };
+      target.executeRaw = async function (this: BrainEngine, sql: string, params?: unknown[]) {
+        if (state.fired < limit && hit(sql, params)) { state.fired++; throw Object.assign(new Error(code === '40P01' ? 'deadlock detected' : `sqlstate ${code}`), { code }); }
+        return raw.call(this, sql, params);
+      } as BrainEngine['executeRaw'];
+      return { state, restore: () => { delete (target as { executeRaw?: unknown }).executeRaw; } };
+    }
+    const IDENTITY_SQL = /pg_catalog\.current_database\(\) AS database/;
+    /** Fails the rebuild status-row write with `code`, at most `limit` times. */
+    function faultStatusWrite(code: string, limit: number) {
+      const target = engine as unknown as { setConfig: BrainEngine['setConfig'] };
+      const orig = Object.getPrototypeOf(engine).setConfig as BrainEngine['setConfig'];
+      const state = { fired: 0 };
+      target.setConfig = async function (this: BrainEngine, key: string, value: string) {
+        if (key === REBUILD_STATUS_KEY && state.fired < limit) { state.fired++; throw Object.assign(new Error(`sqlstate ${code}`), { code }); }
+        return orig.call(this, key, value);
+      } as BrainEngine['setConfig'];
+      return { state, restore: () => { delete (target as { setConfig?: unknown }).setConfig; } };
+    }
+
+    test('a deadlock at window start is retried: identity read and status write re-run; the window completes', async () => {
+      const p = await plan(await migratedSource(2));
+      sleeps.length = 0;
+      const identity = faultStatements(IDENTITY_SQL, '40P01', 2);
+      let result;
+      try { result = await run(p, { transientRetry: fastRetry }); } finally { identity.restore(); }
+      expect(identity.state.fired).toBe(2);
+      expect(sleeps).toEqual([375, 750]);
+      expect(result.stopReason).toBe('targets_exhausted');
+      expect(result.completion).not.toBeNull();
+      expect(result.receipt.counts).toMatchObject({ startup_retries: 2, installed: 2 });
+      const q = await plan(await migratedSource(1));
+      const statusWrite = faultStatusWrite('40001', 1);
+      let second;
+      try { second = await run(q, { transientRetry: fastRetry }); } finally { statusWrite.restore(); }
+      expect(statusWrite.state.fired).toBe(1);
+      expect(second.completion).not.toBeNull();
+      expect(second.receipt.counts).toMatchObject({ startup_retries: 1, installed: 1 });
+    });
+
+    test('a window-start step past the bound: window_failed journaled, failure receipt with numeric counters, next window resumes', async () => {
+      const p = await plan(await migratedSource(2));
+      const identity = faultStatements(IDENTITY_SQL, '40P01');
+      let failed: unknown;
+      try { failed = await run(p, { transientRetry: fastRetry }).then(() => null, e => e); } finally { identity.restore(); }
+      expect(identity.state.fired).toBe(5);
+      expect(failed).toBeInstanceOf(WindowFailedError);
+      const f = failed as WindowFailedError;
+      expect(f.failure).toMatchObject({ step: 'database_identity', sqlstate: '40P01', attempts: 5, message: 'deadlock detected' });
+      expect(f.message).toBe('window failed at database_identity (SQLSTATE 40P01): deadlock detected');
+      expect(f.receiptPath).toBe(join(realpathSync(p.dir), 'windows', '0001.json'));
+      const receipt = JSON.parse(readFileSync(f.receiptPath!, 'utf8'));
+      expect(receipt).toMatchObject({ plan_sha256: p.sha256, window: 1, stop_reason: 'failed', readiness: null,
+        failure: { step: 'database_identity', sqlstate: '40P01' }, spend: { cumulative_policy_usd: 0, unsettled_reservations: 0 } });
+      for (const v of Object.values(receipt.counts as Record<string, unknown>)) expect(v === null).toBe(false);
+      expect(receipt.counts).toMatchObject({ startup_retries: 4, transient_retries: 0, transient_skipped: 0, journal_installed_skipped: 0 });
+      const j = loadJournal(p.dir, p.sha256);
+      expect(j.records.map(r => r.kind)).toEqual(['window_failed']);
+      expect(j.windows).toBe(1);
+      expect(existsSync(join(p.dir, 'run.lock'))).toBe(false);
+      expect(calls).toBe(0);
+      const next = await run(p);
+      expect(next.receipt.window).toBe(2);
+      expect(next.completion).not.toBeNull();
+    });
+
+    test('a failure after window_start closes that window as failed (same number); a refusal before it writes nothing', async () => {
+      const p = await plan(await migratedSource(1));
+      const statusWrite = faultStatusWrite('42501', 1);
+      let failed: unknown;
+      try { failed = await run(p).then(() => null, e => e); } finally { statusWrite.restore(); }
+      expect((failed as WindowFailedError).failure).toMatchObject({ step: 'status_start', sqlstate: '42501', attempts: 1 });
+      expect(loadJournal(p.dir, p.sha256).records.map(r => [r.kind, r.window])).toEqual([['window_start', 1], ['window_failed', 1]]);
+      expect(JSON.parse(readFileSync(join(p.dir, 'windows', '0001.json'), 'utf8')).stop_reason).toBe('failed');
+      // Refusals are unchanged: no journal record, no receipt.
+      const r = await plan(await migratedSource(1));
+      await expect(run(r, { driver: { ...DRIVER, fingerprint: 'e'.repeat(64) } })).rejects.toMatchObject({ code: 'driver_changed' });
+      expect(existsSync(join(r.dir, 'journal.jsonl'))).toBe(false);
+      expect(existsSync(join(r.dir, 'windows'))).toBe(false);
+    });
+
+    test('a window-start failure while another run holds the state directory records nothing and says so', async () => {
+      const p = await plan(await migratedSource(1));
+      writeFileSync(join(p.dir, 'run.lock'), '{"pid":1}\n');
+      const identity = faultStatements(IDENTITY_SQL, '57014', 1);
+      let failed: unknown;
+      try { failed = await run(p).then(() => null, e => e); } finally { identity.restore(); rmSync(join(p.dir, 'run.lock')); }
+      expect(failed).toBeInstanceOf(WindowFailedError);
+      expect((failed as WindowFailedError).receiptPath).toBeNull();
+      expect((failed as WindowFailedError).unrecorded).toContain('state_locked');
+      expect(existsSync(join(p.dir, 'journal.jsonl'))).toBe(false);
+    });
+
+    test('a run whose engine connect failed journals window_failed with the connect step and prints it', async () => {
+      const p = await plan(await migratedSource(1));
+      const writes: string[] = [];
+      const origErr = console.error; console.error = (...a: unknown[]) => { writes.push(a.join(' ')); };
+      let handled = false;
+      try {
+        const err = Object.assign(new Error('deadlock detected'), { code: '40P01', gbrainStartupStep: 'writer_guard_install' });
+        handled = await reportRebuildConnectFailure(['run', '--state-dir', p.dir, '--plan-sha256', p.sha256, '--max-usd', '1', '--max-minutes', '5', '--allow-dirty'], err);
+        expect(await reportRebuildConnectFailure(['status', '--state-dir', p.dir], err)).toBe(false);
+      } finally { console.error = origErr; _resetCliExitVerdictForTests(); process.exitCode = 0; }
+      expect(handled).toBe(true);
+      expect(writes.join('\n')).toContain('window failed at connect.writer_guard_install (SQLSTATE 40P01): deadlock detected');
+      const rec = loadJournal(p.dir, p.sha256).records;
+      expect(rec).toHaveLength(1);
+      expect(rec[0]).toMatchObject({ kind: 'window_failed', window: 1, step: 'connect.writer_guard_install', sqlstate: '40P01' });
+      const receipt = JSON.parse(readFileSync(join(p.dir, 'windows', '0001.json'), 'utf8'));
+      expect(receipt).toMatchObject({ stop_reason: 'failed', counts: { startup_retries: 0, transient_retries: 0 }, spend: { cap_usd: 1 } });
     });
 
     test('a journal-installed page is still subject to an operator quarantine', async () => {

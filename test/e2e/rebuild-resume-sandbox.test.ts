@@ -41,6 +41,9 @@ const transcripts = process.env.GBRAIN_TEST_TRANSCRIPT_DIR ?? mkdtempSync('/tmp/
 const home = process.env.GBRAIN_HOME ?? '';
 const source = `rr-iv-${randomUUID().replaceAll('-', '').slice(0, 10)}`;
 const SLUGS = ['iv-0', 'iv-1', 'iv-2', 'iv-3', 'iv-4'];
+// (v) 0.51.0.9004: window-start failures; two more sources seeded before the guard is installed.
+const sourceA = `rr-va-${randomUUID().replaceAll('-', '').slice(0, 10)}`;
+const sourceC = `rr-vc-${randomUUID().replaceAll('-', '').slice(0, 10)}`;
 
 let op: BrainEngine; let server: ReturnType<typeof Bun.serve> | undefined; let embeddingRequests = 0;
 
@@ -61,15 +64,15 @@ async function cli(name: string, args: string[]): Promise<{ code: number; stdout
 const json = (text: string) => JSON.parse(text.slice(text.indexOf('{')));
 
 /** One page re-opened exactly like the protocol migration (unsealed, activation job). */
-async function seedActivationPage(slug: string): Promise<void> {
+async function seedActivationPage(slug: string, sourceId = source): Promise<void> {
   const body = `Synthetic rebuild-resume content for ${slug}: enzyme kinetics, assay design and controls.`;
-  await op.putPage(slug, { type: 'note', title: 'Rebuild resume fixture', compiled_truth: body, timeline: 'Fixture timeline', frontmatter: {} }, { sourceId: source });
-  const snapshot = (await readProjectionSnapshot(op, slug, source, { allowUnsealed: true }))!;
+  await op.putPage(slug, { type: 'note', title: 'Rebuild resume fixture', compiled_truth: body, timeline: 'Fixture timeline', frontmatter: {} }, { sourceId });
+  const snapshot = (await readProjectionSnapshot(op, slug, sourceId, { allowUnsealed: true }))!;
   await installPageProjection(op, snapshot, projectionChunkInputs(snapshot.snapshot.page, snapshot.maxChunkTokens), { seal: true });
-  await op.executeRaw('UPDATE pages SET text_projection_revision=NULL,embedding_signature=NULL WHERE source_id=$1 AND slug=$2', [source, slug]);
+  await op.executeRaw('UPDATE pages SET text_projection_revision=NULL,embedding_signature=NULL WHERE source_id=$1 AND slug=$2', [sourceId, slug]);
   await op.executeRaw(`INSERT INTO page_projection_jobs(source_incarnation,slug,revision,reason) SELECT s.incarnation,p.slug,p.knowledge_revision,'protocol_activation'
     FROM pages p JOIN sources s ON s.id=p.source_id WHERE s.id=$1 AND p.slug=$2
-    ON CONFLICT(source_incarnation,slug) DO UPDATE SET reason='protocol_activation',revision=EXCLUDED.revision`, [source, slug]);
+    ON CONFLICT(source_incarnation,slug) DO UPDATE SET reason='protocol_activation',revision=EXCLUDED.revision`, [sourceId, slug]);
 }
 const seq = async (name: string) => Number((await op.executeRaw<{ v: string }>(`SELECT CASE WHEN is_called THEN last_value ELSE 0 END::text AS v FROM ${name}`))[0].v);
 const faults = async (rows: Array<[string, string | null]>) => {
@@ -87,6 +90,9 @@ describeSandbox('retrieval-rebuild transient retry + O(pending) resume on Postgr
     await op.setConfig('sync.write_through', 'false');
     await op.executeRaw('INSERT INTO sources(id,name) VALUES($1,$1) ON CONFLICT (id) DO NOTHING', [source]);
     for (const slug of SLUGS) await seedActivationPage(slug);
+    await op.executeRaw('INSERT INTO sources(id,name) VALUES($1,$1),($2,$2) ON CONFLICT (id) DO NOTHING', [sourceA, sourceC]);
+    for (const slug of ['va-0', 'va-1']) await seedActivationPage(slug, sourceA);
+    await seedActivationPage('vc-0', sourceC);
     server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
       if (request.method !== 'POST' || !new URL(request.url).pathname.endsWith('/embeddings')) return new Response('not found', { status: 404 });
       embeddingRequests++;
@@ -165,14 +171,18 @@ describeSandbox('retrieval-rebuild transient retry + O(pending) resume on Postgr
     await faults([['crash', 'iv-1']]);
     const w2 = await cli('iv-4-run-window-2-non-transient', runArgs);
     expect(w2.code).toBe(1);
-    expect(json(w2.stderr)).toMatchObject({ status: 'refused', code: 'error' });
-    expect(w2.stderr).toContain('e2e non-transient fault');
+    // 0.51.0.9004: the failed window is journaled, receipted and named (page step, SQLSTATE P0001).
+    const f2 = json(w2.stdout);
+    expect(f2).toMatchObject({ status: 'failed', code: 'window_failed', step: `page ${source}:iv-1`, sqlstate: 'P0001', attempts: 1,
+      message: 'e2e non-transient fault', receipt: { window: 2, stop_reason: 'failed', counts: { journal_installed_skipped: 1, provider_dispatches: 1, transient_retries: 0 } } }); // iv-0 passed over, iv-1 failed
+    expect(w2.stderr).toContain(`window failed at page ${source}:iv-1 (SQLSTATE P0001): e2e non-transient fault`);
     expect(await seq('e2e_x21_crash')).toBe(1);
     const j2 = journal(state);
     const start2 = j2.findIndex(r => r.kind === 'window_start' && r.window === 2);
     // The four installed pages leave no trace: the first record after window_start is iv-1's reservation.
     expect(j2[start2 + 1]).toMatchObject({ kind: 'reserve', window: 2 });
     expect(j2.slice(start2 + 1).some(r => r.kind === 'settle')).toBe(false);
+    expect(j2[j2.length - 1]).toMatchObject({ kind: 'window_failed', window: 2, step: `page ${source}:iv-1`, sqlstate: 'P0001' });
 
     // Window 3: faults off; the ambiguous reservation is re-sent only because the operator asks.
     await faults([]);
@@ -192,5 +202,84 @@ describeSandbox('retrieval-rebuild transient retry + O(pending) resume on Postgr
       AND text_projection_revision=knowledge_revision AND embedding_signature IS NOT NULL`, [source]);
     expect(sealed.n).toBe(5);
     writeFileSync(join(transcripts, 'iv-7-journal.jsonl'), readFileSync(join(state, 'journal.jsonl')));
+  }, 300_000);
+
+  test('(v) window-start deadlocks are re-run; persistent ones are journaled + receipted with the step; connect issues no guard DDL', async () => {
+    // Real server errors on the rebuild status-row write (config upsert at window start).
+    for (const s of ['e2e_x21_status_twice', 'e2e_x21_status_always']) await op.executeRaw(`CREATE SEQUENCE IF NOT EXISTS ${s}`);
+    await op.executeRaw(`CREATE OR REPLACE FUNCTION e2e_x21_status() RETURNS trigger LANGUAGE plpgsql AS $fn$
+      BEGIN
+        IF NEW.key <> 'retrieval_rebuild.status' THEN RETURN NEW; END IF;
+        IF EXISTS (SELECT 1 FROM e2e_x21_fault WHERE mode = 'status-always') THEN
+          PERFORM nextval('e2e_x21_status_always'); RAISE EXCEPTION 'deadlock detected' USING ERRCODE = '40P01';
+        END IF;
+        IF EXISTS (SELECT 1 FROM e2e_x21_fault WHERE mode = 'status-twice') AND nextval('e2e_x21_status_twice') <= 2 THEN
+          RAISE EXCEPTION 'deadlock detected' USING ERRCODE = '40P01';
+        END IF;
+        RETURN NEW;
+      END $fn$`);
+    await op.executeRaw('DROP TRIGGER IF EXISTS e2e_x21_status ON config');
+    await op.executeRaw('CREATE TRIGGER e2e_x21_status BEFORE INSERT OR UPDATE ON config FOR EACH ROW EXECUTE FUNCTION e2e_x21_status()');
+    const guardOids = async () => (await op.executeRaw<{ rel: string; oid: string }>(
+      "SELECT tgrelid::regclass::text AS rel,oid::text AS oid FROM pg_trigger WHERE tgname='deployment_writer_guard' AND NOT tgisinternal ORDER BY 1"));
+
+    const planFor = async (name: string, sourceId: string) => {
+      const dir = mkdtempSync(`/tmp/rebuild-${name}-`); const state = join(dir, 'state'); mkdirSync(state);
+      const plan = await cli(`${name}-plan`, ['retrieval-rebuild', 'plan', '--state-dir', state, '--sources', sourceId, '--allow-dirty']);
+      expect(plan.code).toBe(0);
+      const sha = json(plan.stdout).plan_sha256 as string;
+      return { state, sha, args: ['retrieval-rebuild', 'run', '--state-dir', state, '--plan-sha256', sha, '--max-usd', '0.01', '--max-minutes', '5', '--allow-dirty'] };
+    };
+    const a = await planFor('v-a', sourceA);
+    // Steady state: a process connect re-arms nothing (same trigger OIDs before and after a CLI command).
+    const armed = await guardOids();
+    expect(armed.length).toBeGreaterThanOrEqual(12);
+    expect((await cli('v-1-status-connect', ['retrieval-rebuild', 'status', '--state-dir', a.state])).code).toBe(0);
+    expect(await guardOids()).toEqual(armed);
+
+    // Window 1: the status write loses every attempt -> window_failed at status_start, receipt with numeric counters.
+    await faults([['status-always', null]]);
+    const w1 = await cli('v-2-run-status-always', a.args);
+    expect(w1.code).toBe(1);
+    const f1 = json(w1.stdout);
+    expect(f1).toMatchObject({ status: 'failed', code: 'window_failed', step: 'status_start', sqlstate: '40P01', attempts: 5,
+      receipt: { window: 1, stop_reason: 'failed', counts: { startup_retries: 4, transient_retries: 0, transient_skipped: 0, journal_installed_skipped: 0 } } });
+    for (const v of Object.values(f1.receipt.counts as Record<string, unknown>)) expect(v === null).toBe(false);
+    expect(w1.stderr).toContain('window failed at status_start (SQLSTATE 40P01): deadlock detected');
+    expect(await seq('e2e_x21_status_always')).toBeGreaterThanOrEqual(5);
+    expect(journal(a.state).map(r => [r.kind, r.window])).toEqual([['window_start', 1], ['window_failed', 1]]);
+    expect(existsSync(join(a.state, 'windows', '0001.json'))).toBe(true);
+    const st1 = json((await cli('v-3-status-after-failed', ['retrieval-rebuild', 'status', '--state-dir', a.state])).stdout);
+    expect(st1.last_window).toMatchObject({ window: 1, stop_reason: 'failed', failure: { step: 'status_start', sqlstate: '40P01' } });
+
+    // Window 2: two losses, then the write lands; the window completes.
+    await faults([['status-twice', null]]);
+    const w2 = await cli('v-4-run-status-twice', a.args);
+    expect(w2.code).toBe(0);
+    const r2 = json(w2.stdout);
+    expect(r2.status).toBe('complete');
+    expect(r2.receipt).toMatchObject({ window: 2, counts: { startup_retries: 2, installed: 2 } });
+    await faults([]);
+
+    // Connect step: a drifted guard must be re-armed, and its sources-first lock waits behind a held
+    // FOR SHARE until the lock timeout, every attempt -> window_failed naming connect.writer_guard_install.
+    const c = await planFor('v-c', sourceC);
+    await op.executeRaw('DROP TRIGGER deployment_writer_guard ON links');
+    let wc: Awaited<ReturnType<typeof cli>> | undefined;
+    await op.transaction(async tx => {
+      await tx.executeRaw('SELECT id FROM sources WHERE id=$1 FOR SHARE', [sourceC]);
+      wc = await cli('v-5-run-connect-guard-blocked', c.args);
+    });
+    expect(wc!.code).toBe(1);
+    expect(json(wc!.stdout)).toMatchObject({ status: 'failed', step: 'connect.writer_guard_install', sqlstate: '55P03',
+      receipt: { window: 1, stop_reason: 'failed', counts: { startup_retries: 0 } } });
+    expect(wc!.stderr).toContain('window failed at connect.writer_guard_install (SQLSTATE 55P03)');
+    expect(journal(c.state).map(r => [r.kind, r.window, r.step])).toEqual([['window_failed', 1, 'connect.writer_guard_install']]);
+    // Released: the next run re-arms the guard (links included) and completes as window 2.
+    const ok = await cli('v-6-run-after-release', c.args);
+    expect(ok.code).toBe(0);
+    expect(json(ok.stdout)).toMatchObject({ status: 'complete', receipt: { window: 2 } });
+    expect((await guardOids()).map(r => r.rel)).toContain('links');
+    writeFileSync(join(transcripts, 'v-7-journals.json'), JSON.stringify({ a: journal(a.state), c: journal(c.state) }, null, 2));
   }, 300_000);
 });

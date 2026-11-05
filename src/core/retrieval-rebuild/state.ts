@@ -49,7 +49,7 @@ export function readPinned<T>(path: string, expectedSha: unknown, label: string)
   return JSON.parse(bytes.toString('utf8')) as T;
 }
 
-export type JournalKind = 'window_start' | 'reserve' | 'send' | 'open' | 'settle' | 'page' | 'window_end';
+export type JournalKind = 'window_start' | 'reserve' | 'send' | 'open' | 'settle' | 'page' | 'window_end' | 'window_failed';
 export interface JournalRecord {
   seq: number; prev: string; at: string; kind: JournalKind; plan_sha256: string; window: number;
   [field: string]: unknown;
@@ -88,7 +88,8 @@ export function loadJournal(dir: string, planSha: string): JournalState {
       refuse('journal_corrupt', 'The rebuild journal chain is broken or belongs to another plan.');
     }
     state.lastSha = sha256(line); state.records.push(record);
-    if (record.kind === 'window_start') state.windows = Math.max(state.windows, record.window);
+    // A failed window takes its number too (its receipt holds windows/<n>.json), started or not.
+    if (record.kind === 'window_start' || record.kind === 'window_failed') state.windows = Math.max(state.windows, record.window);
     if (record.kind === 'reserve') reserved.set(record.seq, Number(record.estimate_usd));
     if (record.kind === 'settle') {
       if (!reserved.has(Number(record.reserve_seq))) refuse('journal_corrupt', 'A settlement names no open reservation.');
@@ -156,7 +157,7 @@ export function appendJournal(j: JournalState, record: Omit<JournalRecord, 'seq'
   const fd = openSync(j.path, 'a', 0o600);
   try { writeAll(fd, out); fsyncSync(fd); } finally { closeSync(fd); }
   j.records.push(full); j.lastSha = sha256(line); j.validBytes += out.length;
-  if (full.kind === 'window_start') j.windows = Math.max(j.windows, full.window);
+  if (full.kind === 'window_start' || full.kind === 'window_failed') j.windows = Math.max(j.windows, full.window);
   if (full.kind === 'reserve') { j.unsettled.push(full.seq); j.unsettledUsd += Number(full.estimate_usd); }
   if (full.kind === 'settle') {
     const open = j.records.find(r => r.seq === full.reserve_seq);

@@ -86,7 +86,9 @@ interface Counts { installed: number; already_ready: number; superseded: number;
   /** Targets passed over because the journal records them installed at their planned revision. */
   journal_installed_skipped: number;
   /** Completion-candidate windows only: passed-over targets re-proven in bulk, and those that no longer held. */
-  journal_installed_reverified: number; journal_installed_regressed: number }
+  journal_installed_reverified: number; journal_installed_regressed: number;
+  /** Window-level steps (identity, profile, locks, status, readiness) re-run after 40P01/40001. */
+  startup_retries: number }
 interface TransientSkip { page_id: number; source_id: string; slug: string; step: string; sqlstate: string; attempts: number }
 
 const refuse = (code: string, message: string): never => { throw new OperationError(code, message); };
@@ -424,6 +426,99 @@ async function regressedTargets(engine: BrainEngine, targets: PlanTarget[], prof
   return out;
 }
 
+export const zeroWindowCounts = (): Counts => ({ installed: 0, already_ready: 0, superseded: 0, paid_not_installed: 0, ambiguous_attempt: 0, ambiguous_retried: 0, ambiguous_resolved: 0,
+  retry_refused_token_limit: 0, quarantined: 0, adopted_chunks: 0, embedded_chunks: 0, adoption_refusals: noRefusals(), provider_dispatches: 0,
+  transient_retried_pages: 0, transient_retries: 0, transient_skipped: 0, journal_installed_skipped: 0, journal_installed_reverified: 0, journal_installed_regressed: 0,
+  startup_retries: 0 });
+
+/** A window-level step that failed: non-transient, or transient past the bound. */
+export class WindowStepError extends Error {
+  constructor(readonly step: string, readonly sqlstate: string | null, readonly attempts: number, readonly original: unknown) {
+    super(`${step}: ${original instanceof Error ? original.message : String(original)}`);
+  }
+}
+export interface WindowFailure { step: string; sqlstate: string | null; attempts: number; message: string }
+/** The window failed; its `window_failed` journal record and failure receipt are written when `receiptPath` is set. */
+export class WindowFailedError extends Error {
+  constructor(readonly failure: WindowFailure, readonly receiptPath: string | null, readonly receiptSha256: string | null,
+    readonly receipt: Record<string, unknown> | null, readonly unrecorded: string | null) {
+    super(`window failed at ${failure.step}${failure.sqlstate ? ` (SQLSTATE ${failure.sqlstate})` : ''}: ${failure.message}`);
+  }
+}
+
+/**
+ * One window-level database step (a read, the source locks, a status write):
+ * re-run on 40P01/40001 with the page retry's bound and backoff; a refusal
+ * (OperationError) passes through unchanged; any other error is named.
+ */
+async function windowStep<T>(opts: RunOptions, counts: Counts, step: string, fn: () => Promise<T>): Promise<T> {
+  const seam = opts.transientRetry;
+  const attempts = seam?.attempts ?? TRANSIENT_ATTEMPTS;
+  for (let attempt = 1; ; attempt++) {
+    try { return await fn(); } catch (error) {
+      if (error instanceof OperationError || error instanceof WindowStepError) throw error;
+      const sqlstate = transientSqlState(error);
+      if (!sqlstate || attempt >= attempts) {
+        const code = (error as { code?: unknown } | null)?.code;
+        throw new WindowStepError(step, sqlstate ?? (typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? code : null), attempt, error);
+      }
+      counts.startup_retries++;
+      await (seam?.sleep ?? (wait => new Promise<void>(resolve => setTimeout(resolve, wait))))(transientBackoffMs(attempt, (seam?.random ?? Math.random)()));
+    }
+  }
+}
+
+export function describeWindowFailure(error: unknown, fallbackStep: string): WindowFailure {
+  if (error instanceof WindowStepError) {
+    const inner = error.original instanceof Error ? error.original.message : String(error.original);
+    return { step: error.step, sqlstate: error.sqlstate, attempts: error.attempts, message: inner };
+  }
+  const tagged = (error as { gbrainStartupStep?: unknown } | null)?.gbrainStartupStep;
+  const code = (error as { code?: unknown } | null)?.code;
+  return { step: typeof tagged === 'string' ? `${fallbackStep}.${tagged}` : fallbackStep,
+    sqlstate: typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? code : null, attempts: 1,
+    message: error instanceof Error ? error.message : String(error) };
+}
+
+/** What a failing window knows when it fails. */
+interface FailureState { journal: JournalState | null; stateLocked: boolean; window: number | null; counts: Counts;
+  transientSkipped: TransientSkip[]; receipt: { path: string; sha256: string; body: Record<string, unknown> } | null; started: number | null }
+
+/**
+ * Journal a `window_failed` record and write the window's failure receipt
+ * (counters always numbers). Under the state lock only: a caller that does not
+ * hold it takes it here, and records nothing if another run holds it. A
+ * window that already wrote its receipt is reported, not journaled again.
+ */
+export function recordWindowFailure(dir: string, planSha256: string, plan: RebuildPlan, failure: WindowFailure,
+  st: FailureState, extra: { driver: unknown; maxUsd: number | null }): WindowFailedError {
+  if (st.receipt) return new WindowFailedError(failure, st.receipt.path, st.receipt.sha256, st.receipt.body, null);
+  let lock: { release(): void } | null = null;
+  try {
+    if (!st.stateLocked) {
+      try { lock = acquireStateLock(dir); }
+      catch { return new WindowFailedError(failure, null, null, null, 'state_locked: another run holds this state directory'); }
+    }
+    const journal = st.journal ?? loadJournal(dir, planSha256);
+    const window = st.window ?? journal.windows + 1;
+    appendJournal(journal, { kind: 'window_failed', plan_sha256: planSha256, window, step: failure.step, sqlstate: failure.sqlstate,
+      attempts: failure.attempts, message: failure.message.slice(0, 500), counts: st.counts });
+    const receipt = { format: WINDOW_FORMAT, plan_sha256: planSha256, window, generated_at: new Date().toISOString(), driver: extra.driver,
+      database: plan.database, profile: plan.profile, price: plan.price, adoption: plan.adoption,
+      started_at: st.started === null ? null : new Date(st.started).toISOString(), stop_reason: 'failed', failure, targets: plan.targets.length,
+      counts: st.counts, spend: { cap_usd: extra.maxUsd, cumulative_policy_usd: cumulativeUsd(journal), settled_policy_usd: journal.settledUsd,
+        unsettled_reserved_usd: journal.unsettledUsd, unsettled_reservations: journal.unsettled.length },
+      ambiguous_attempts: openReservations(journal), transient_skipped_pages: st.transientSkipped,
+      quarantined_pages: [...quarantinedPages(journal)].sort((a, b) => a - b), readiness: null, journal: journalDigest(journal),
+      production_gates_passed: [], unproven: [...UNPROVEN] };
+    mkdirSync(join(dir, 'windows'), { recursive: true, mode: 0o700 });
+    const path = join(dir, 'windows', `${String(window).padStart(4, '0')}.json`);
+    return new WindowFailedError(failure, path, writeOnce(path, receipt), receipt, null);
+  } catch (error) {
+    return new WindowFailedError(failure, null, null, null, error instanceof Error ? error.message : String(error));
+  } finally { lock?.release(); }
+}
+
 export interface WindowResult {
   receipt: Record<string, unknown>; receiptPath: string; receiptSha256: string;
   completion: { path: string; sha256: string } | null; readiness: Readiness; stopReason: StopReason;
@@ -440,8 +535,16 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
   if (!Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > 500) refuse('invalid_params', '--batch-size must be 1-500.');
   if (existsSync(join(dir, 'completion.json'))) refuse('already_complete', 'This plan already has a completion receipt.');
   assertRebuildPause(opts.readConfig ? opts.readConfig() : opts.config);
-  if (!sameIdentity(plan.database, await databaseIdentity(engine))) refuse('plan_stale', 'The connected database is not the planned database.');
-  const profile = await configuredProfile(engine);
+  const fst: FailureState = { journal: null, stateLocked: false, window: null, counts: zeroWindowCounts(), transientSkipped: [], receipt: null, started: null };
+  // A database failure before the window begins is journaled and receipted (refusals are not).
+  const early = async <T>(fn: () => Promise<T>): Promise<T> => {
+    try { return await fn(); } catch (error) {
+      if (error instanceof OperationError) throw error;
+      throw recordWindowFailure(dir, opts.planSha256, plan, describeWindowFailure(error, 'window_start'), fst, { driver: opts.driver, maxUsd: opts.maxUsd });
+    }
+  };
+  if (!sameIdentity(plan.database, await early(() => windowStep(opts, fst.counts, 'database_identity', () => databaseIdentity(engine))))) refuse('plan_stale', 'The connected database is not the planned database.');
+  const profile = await early(() => windowStep(opts, fst.counts, 'embedding_profile', () => configuredProfile(engine)));
   if (digest(profile) !== digest(plan.profile)) refuse('plan_stale', 'The embedding model, dimensions, vector column or chunking changed after planning.');
   if (opts.driver.fingerprint !== plan.driver.fingerprint) refuse('driver_changed', 'A different executable or source produced the plan; re-plan with this one.');
   if (!isModelPriceable(profile.model, 'embed', opts.pricingOverrides)) refuse('no_pricing', 'The configured embedding model has no price; the cap cannot be enforced.');
@@ -457,22 +560,23 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
   }
   // Mutual exclusion BEFORE the journal is read: the DB source locks, then the
   // state-directory run lock. A second run on this journal refuses here.
-  const locks = await acquireRebuildLocks(engine, sources);
+  const locks = await early(() => windowStep(opts, fst.counts, 'source_locks', () => acquireRebuildLocks(engine, sources)));
   let stateLock: ReturnType<typeof acquireStateLock> | undefined;
   let heartbeat: LockHeartbeat | undefined;
   const pacer = opts.pacer ?? createNoopPacer();
+  let phase = 'window_start';
   try {
     stateLock = acquireStateLock(dir);
+    fst.stateLocked = true;
     const journal = loadJournal(dir, opts.planSha256);
+    fst.journal = journal;
     const before = cumulativeUsd(journal);
     const cap = Math.min(opts.maxUsd - before, opts.windowMaxUsd ?? Infinity);
     if (!(cap > 0)) refuse('budget_exhausted', `Cumulative policy spend $${before.toFixed(6)} has reached the $${opts.maxUsd} cap.`);
     heartbeat = startLockHeartbeat(locks, { intervalMs: opts.heartbeatMs });
     const signal = opts.signal ? AbortSignal.any([opts.signal, heartbeat.signal]) : heartbeat.signal;
     const window = journal.windows + 1;
-    const counts: Counts = { installed: 0, already_ready: 0, superseded: 0, paid_not_installed: 0, ambiguous_attempt: 0, ambiguous_retried: 0, ambiguous_resolved: 0, retry_refused_token_limit: 0, quarantined: 0,
-      adopted_chunks: 0, embedded_chunks: 0, adoption_refusals: noRefusals(), provider_dispatches: 0,
-      transient_retried_pages: 0, transient_retries: 0, transient_skipped: 0, journal_installed_skipped: 0, journal_installed_reverified: 0, journal_installed_regressed: 0 };
+    const counts: Counts = fst.counts;
     const tracker = new BudgetTracker({ maxCostUsd: cap, maxRuntimeMs: opts.maxMinutes * 60_000, label: `retrieval-rebuild:${opts.planSha256.slice(0, 12)}`,
       pricingOverrides: opts.pricingOverrides, auditPath: join(dir, 'budget-audit.jsonl') });
     const now = opts.now ?? Date.now;
@@ -480,16 +584,20 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
     const ambiguous = new Map<number, ReturnType<typeof openReservations>>();
     for (const r of openReservations(journal)) ambiguous.set(r.page_id, [...(ambiguous.get(r.page_id) ?? []), r]);
     const ctx: Ctx = { engine, plan, planSha: opts.planSha256, profile, journal, window, tracker, cap, cpt: charsPerToken(profile.model), pacer, opts, counts,
-      heartbeat, signal, sources, ambiguous, quarantined: quarantinedPages(journal), quarantineNow, pageRetried: false, transientSkipped: [], now, deadline };
+      heartbeat, signal, sources, ambiguous, quarantined: quarantinedPages(journal), quarantineNow, pageRetried: false, transientSkipped: fst.transientSkipped, now, deadline };
+    fst.started = started;
     appendJournal(journal, { kind: 'window_start', plan_sha256: opts.planSha256, window, max_usd: opts.maxUsd, window_cap_usd: cap,
       cumulative_before_usd: before, max_minutes: opts.maxMinutes, driver_fingerprint: opts.driver.fingerprint, adoption: plan.adoption.enabled,
       unsettled_reservations: journal.unsettled.length, retry_ambiguous: opts.retryAmbiguous === true });
+    fst.window = window;
     // Recorded BEFORE any page is sealed, so doctor fails on missing vectors
     // even if this first window dies before writing its receipt.
     const status = (extra: Record<string, unknown>) => engine.setConfig(REBUILD_STATUS_KEY, JSON.stringify({ plan_sha256: opts.planSha256, window,
       adoption_enabled: plan.adoption.enabled, adopted_chunks: journal.adoptedChunks, reembedded_chunks: journal.embeddedChunks,
       cumulative_policy_usd: cumulativeUsd(journal), updated_at: new Date().toISOString(), ...extra }));
-    await status({ running: true, complete: false, stop_reason: null, completion_sha256: null });
+    phase = 'status_start';
+    await windowStep(opts, counts, 'status_start', () => status({ running: true, complete: false, stop_reason: null, completion_sha256: null }));
+    phase = 'pages';
     let stopReason: StopReason = 'targets_exhausted';
     // Resume: journal-installed targets (at their planned revision, with no open
     // reservation and no quarantine request) are passed over with no read.
@@ -502,6 +610,7 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
     const visit = async (target: PlanTarget): Promise<StopReason | null> => {
       if (visited > 0 && visited % batchSize === 0) { const gate = await dispatchGate(ctx); if (gate) return gate; }
       visited++;
+      phase = `page ${target[0]}:${target[1]}`;
       const outcome = await visitTarget(ctx, target);
       if (OUTCOMES.has(outcome)) { counts[outcome as Outcome]++; return null; }
       return outcome as StopReason;
@@ -520,6 +629,7 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
     if (stopReason === 'targets_exhausted') stopReason = halted(ctx) ?? stopReason;
     if (stopReason === 'targets_exhausted' && passedOver.length && counts.paid_not_installed === 0 && counts.ambiguous_attempt === 0
       && counts.transient_skipped === 0 && openReservations(journal).length === 0) {
+      phase = 'reproof';
       const regressed = await regressedTargets(engine, passedOver, profile, halt);
       if (typeof regressed === 'string') stopReason = regressed;
       else { counts.journal_installed_reverified = passedOver.length; counts.journal_installed_regressed = regressed.length; }
@@ -532,7 +642,8 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
     }
     // A cancellation during the last target must not read as a finished window.
     if (stopReason === 'targets_exhausted') stopReason = halted(ctx) ?? stopReason;
-    const readiness = await readReadiness(engine, profile, { sources });
+    phase = 'readiness';
+    const readiness = await windowStep(opts, counts, 'readiness', () => readReadiness(engine, profile, { sources }));
     const after = cumulativeUsd(journal);
     const ambiguousOpen = openReservations(journal);
     appendJournal(journal, { kind: 'window_end', plan_sha256: opts.planSha256, window, stop_reason: stopReason, counts,
@@ -550,6 +661,7 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
     mkdirSync(join(dir, 'windows'), { recursive: true, mode: 0o700 });
     const receiptPath = join(dir, 'windows', `${String(window).padStart(4, '0')}.json`);
     const receiptSha256 = writeOnce(receiptPath, receipt);
+    fst.receipt = { path: receiptPath, sha256: receiptSha256, body: receipt };
     let completion: WindowResult['completion'] = null;
     if (complete) {
       const path = join(dir, 'completion.json');
@@ -561,10 +673,22 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
         last_window_receipt: { path: receiptPath, sha256: receiptSha256 }, retrieval_ready: readiness.ready, readiness,
         journal: journalDigest(journal), production_gates_passed: [], unproven: [...UNPROVEN] }) };
     }
-    await status({ running: false, stop_reason: stopReason, complete: completion !== null, completion_sha256: completion?.sha256 ?? null,
+    phase = 'status_end';
+    await windowStep(opts, counts, 'status_end', () => status({ running: false, stop_reason: stopReason, complete: completion !== null, completion_sha256: completion?.sha256 ?? null,
       ambiguous_attempts: ambiguousOpen.length, transient_retried_pages: counts.transient_retried_pages, transient_skipped: counts.transient_skipped,
-      journal_installed_skipped: counts.journal_installed_skipped });
+      journal_installed_skipped: counts.journal_installed_skipped }));
     return { receipt, receiptPath, receiptSha256, completion, readiness, stopReason };
+  } catch (error) {
+    // A refusal before the window began stays a refusal; anything after
+    // window_start (or any non-refusal) closes the window as failed.
+    if (error instanceof OperationError && fst.window === null) throw error;
+    const failed = recordWindowFailure(dir, opts.planSha256, plan, describeWindowFailure(error, phase), fst, { driver: opts.driver, maxUsd: opts.maxUsd });
+    // Best effort: the status row stops reading "running".
+    if (fst.window !== null && fst.receipt === null) {
+      try { await engine.setConfig(REBUILD_STATUS_KEY, JSON.stringify({ plan_sha256: opts.planSha256, window: fst.window, running: false, complete: false,
+        stop_reason: 'failed', failure: failed.failure, completion_sha256: null, updated_at: new Date().toISOString() })); } catch { /* reported by the receipt */ }
+    }
+    throw failed;
   } finally {
     await heartbeat?.stop();
     if (!opts.pacer) pacer.dispose();

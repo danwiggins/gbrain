@@ -14,10 +14,11 @@ import { loadPaceModeConfig, readPaceEnv, resolvePaceMode } from '../core/pace-m
 import { driverFingerprint, driverIdentity } from '../core/persistence/recovery-driver-identity.ts';
 import { sha256 } from '../core/persistence/digest.ts';
 import { buildRebuildPlan, writePlan, type RebuildDriver } from '../core/retrieval-rebuild/plan.ts';
-import { runRebuildWindow } from '../core/retrieval-rebuild/execute.ts';
+import { describeWindowFailure, recordWindowFailure, runRebuildWindow, WindowFailedError, zeroWindowCounts } from '../core/retrieval-rebuild/execute.ts';
 import { readReadiness } from '../core/retrieval-rebuild/inventory.ts';
 import { configuredProfile } from '../core/retrieval-rebuild/profile.ts';
-import { cumulativeUsd, loadJournal, openReservations, quarantinedPages, stateDir } from '../core/retrieval-rebuild/state.ts';
+import { cumulativeUsd, loadJournal, openReservations, PLAN_FORMAT, quarantinedPages, readPinned, stateDir } from '../core/retrieval-rebuild/state.ts';
+import type { RebuildPlan } from '../core/retrieval-rebuild/plan.ts';
 
 export const RETRIEVAL_REBUILD_HELP = `Usage:
   gbrain retrieval-rebuild plan   --state-dir <abs-dir> [--adopt-old-vectors --assume-old-context-plain] [--price-model <provider:model,...>]
@@ -83,6 +84,51 @@ export function rebuildDriver(values: Record<string, string>, allowDirty: boolea
     source_tree_clean: d.source_tree_clean, basis: `${d.basis}/${d.runtime}`, fingerprint: driverFingerprint(d) };
 }
 
+/** A failed window: the step, SQLSTATE and receipt on stdout (counters are numbers), one named line on stderr. */
+async function reportWindowFailed(failed: WindowFailedError): Promise<void> {
+  console.error(`retrieval-rebuild run: ${failed.message}`);
+  await writeStdoutFinal(JSON.stringify({ status: 'failed', code: 'window_failed', step: failed.failure.step, sqlstate: failed.failure.sqlstate,
+    attempts: failed.failure.attempts, message: failed.failure.message, receipt_path: failed.receiptPath, receipt_sha256: failed.receiptSha256,
+    unrecorded: failed.unrecorded, receipt: failed.receipt }, null, 2) + '\n');
+  setCliExitVerdict(1);
+}
+
+/**
+ * `retrieval-rebuild run` whose engine connect failed (before any rebuild
+ * code ran): journal `window_failed` + a failure receipt for the pinned plan
+ * when the state directory is free, and report the step. False when this is
+ * not a well-formed `run` (the caller's ordinary error path applies).
+ */
+export async function reportRebuildConnectFailure(args: string[], error: unknown): Promise<boolean> {
+  let parsed: ReturnType<typeof parseRebuildArgs>;
+  try { parsed = parseRebuildArgs(args); } catch { return false; }
+  if (parsed.sub !== 'run') return false;
+  const failure = describeWindowFailure(error, 'connect');
+  let failed: WindowFailedError;
+  try {
+    const dir = stateDir(parsed.values['--state-dir'], false);
+    const plan = readPinned<RebuildPlan>(join(dir, 'plan.json'), parsed.values['--plan-sha256'], 'plan');
+    if (plan.format !== PLAN_FORMAT) throw new OperationError('plan_invalid', 'Unsupported plan format.');
+    let driver: unknown = null;
+    try { driver = rebuildDriver(parsed.values, parsed.flags.has('--allow-dirty')); } catch { driver = null; }
+    const maxUsd = Number(parsed.values['--max-usd']);
+    failed = recordWindowFailure(dir, parsed.values['--plan-sha256'], plan, failure,
+      { journal: null, stateLocked: false, window: null, counts: zeroWindowCounts(), transientSkipped: [], receipt: null, started: null },
+      { driver, maxUsd: Number.isFinite(maxUsd) ? maxUsd : null });
+  } catch (e) {
+    failed = new WindowFailedError(failure, null, null, null, e instanceof Error ? e.message : String(e));
+  }
+  await reportWindowFailed(failed);
+  return true;
+}
+
+/**
+ * cli.ts hook for a failed engine connect (a value import there, so the flag
+ * registry keeps attributing this module's flags to `retrieval-rebuild` only).
+ */
+export const REBUILD_CONNECT_FAILURE = (command: string, args: string[], error: unknown): Promise<boolean> =>
+  command === 'retrieval-rebuild' ? reportRebuildConnectFailure(args, error) : Promise.resolve(false);
+
 async function pacerFor(engine: BrainEngine, mode: string | undefined): Promise<DbPacer> {
   const cfg = await loadPaceModeConfig(engine);
   const { envMode, envOverrides } = readPaceEnv();
@@ -116,9 +162,10 @@ export async function runRetrievalRebuildCli(engine: BrainEngine, args: string[]
       const journal = planSha ? loadJournal(dir, planSha) : null;
       let profile = null; try { profile = await configuredProfile(engine); } catch { profile = null; }
       // The latest window's transient-retry and resume counters (null before any window ended).
-      const lastEnd = journal ? [...journal.records].reverse().find(r => r.kind === 'window_end') : undefined;
+      const lastEnd = journal ? [...journal.records].reverse().find(r => r.kind === 'window_end' || r.kind === 'window_failed') : undefined;
       const lastCounts = (lastEnd?.counts ?? {}) as Record<string, unknown>;
-      const last_window = lastEnd ? { window: lastEnd.window, stop_reason: lastEnd.stop_reason ?? null,
+      const last_window = lastEnd ? { window: lastEnd.window, stop_reason: lastEnd.kind === 'window_failed' ? 'failed' : lastEnd.stop_reason ?? null,
+        failure: lastEnd.kind === 'window_failed' ? { step: lastEnd.step ?? null, sqlstate: lastEnd.sqlstate ?? null } : null,
         transient_retried_pages: lastCounts.transient_retried_pages ?? null, transient_skipped: lastCounts.transient_skipped ?? null,
         journal_installed_skipped: lastCounts.journal_installed_skipped ?? null } : null;
       const readiness = await readReadiness(engine, profile, { sources: plan ? [...new Set<string>(plan.targets.map((t: [string]) => t[0]))] : null });
@@ -143,6 +190,7 @@ export async function runRetrievalRebuildCli(engine: BrainEngine, args: string[]
       if (['provider_error', 'lock_lost', 'writer_active', 'autopilot_unpaused'].includes(result.stopReason)) setCliExitVerdict(1);
     } finally { pacer.dispose(); }
   } catch (error) {
+    if (error instanceof WindowFailedError) { await reportWindowFailed(error); return; }
     const code = error instanceof OperationError ? error.code : 'error';
     console.error(JSON.stringify({ status: 'refused', code, message: error instanceof Error ? error.message : String(error) }));
     setCliExitVerdict(1);
