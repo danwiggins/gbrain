@@ -1,4 +1,4 @@
-<!-- gbrain-plugin-tree-stamp: 0.51.0.9003 -->
+<!-- gbrain-plugin-tree-stamp: 0.51.0.9004 -->
 # gbrain-daily (generated persona variant — do not hand-edit)
 
 Personal knowledge-brain daily use: meetings, tasks, briefings, reading, research. Published as the gbrain-daily marketplace variant.

@@ -2,6 +2,29 @@
 
 All notable changes to GBrain will be documented in this file.
 
+## [0.51.0.9004] - 2026-11-05
+
+**Downstream qualification candidate; unpublished and not approved for production.**
+
+Built on 0.51.0.9003 (`f243df06844c`).
+
+- Connecting a process to a deployment-runtime brain no longer re-installs the
+  database writer guard when it is already in place. The guard is (re)installed
+  only when it is missing or changed, with the table locks taken in the same
+  order page writes use and with a bounded retry. This removes a lock-order
+  conflict between process startup and concurrent page writes that could end a
+  `retrieval-rebuild` window, or the starting command itself, with
+  `deadlock detected`.
+- `gbrain retrieval-rebuild run` re-runs its window-level database steps (not
+  only its page steps) after a transient deadlock or serialization failure. A
+  window that still fails, including one whose database connect failed, is
+  recorded in the journal and gets a window receipt with the failing step, the
+  SQLSTATE and its counters; the command prints the step it failed at.
+
+A plan made by another executable is still refused (`driver_changed`): re-plan
+with this build. Exact source, build and artifact hashes remain required;
+qualify with the isolated downstream build and test procedures.
+
 ## [0.51.0.9003] - 2026-11-05
 
 **Downstream qualification candidate; unpublished and not approved for production.**
