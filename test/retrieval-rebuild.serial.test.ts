@@ -946,10 +946,54 @@ for (const kind of ['pglite', 'postgres'] as const) {
       expect(await activeVectors(sourceId)).toEqual({ n: 6, ok: 6 });
     });
 
-    test('a passed-over page is still subject to an operator quarantine and to its open reservation', async () => {
+    test('a journal-installed page is still subject to an operator quarantine', async () => {
       const { p } = await partlyInstalled(3, 2);
       const q = await run(p, { quarantine: ['page-0'] });
       expect(q.receipt.counts).toMatchObject({ quarantined: 1, journal_installed_skipped: 1, installed: 1 });
+    });
+
+    test('a journal-installed page with a later open reservation is never passed over (crash-carried, no open record)', async () => {
+      const { sourceId, p } = await partlyInstalled(3, 2);
+      const col = quoteIdentifier((await resolveActiveEmbeddingColumnFromEngine(engine)).name);
+      await engine.executeRaw(`UPDATE content_chunks SET ${col}=NULL,embedded_at=NULL WHERE page_id=(SELECT id FROM pages WHERE source_id=$1 AND slug='page-0')`, [sourceId]);
+      // page-2 (pending) is reserved and installed; page-0 is re-proven, found regressed, reserved, then the process dies.
+      let reserves = 0;
+      await expect(run(p, { boundary: name => { if (name === 'after_reserve' && ++reserves === 2) throw new Error('synthetic crash after reserve'); } }))
+        .rejects.toThrow('synthetic crash after reserve');
+      const page0 = p.built.targets.find(t => t[1] === 'page-0')![2];
+      expect(openReservations(loadJournal(p.dir, p.sha256)).map(r => r.page_id)).toEqual([page0]);
+      const before = calls;
+      const next = await run(p);
+      expect(calls).toBe(before);
+      // page-1 and page-2 are passed over; page-0 is visited and held as ambiguous (no operator retry); no completion, no re-proof.
+      expect(next.receipt.counts).toMatchObject({ journal_installed_skipped: 2, ambiguous_attempt: 1, journal_installed_reverified: 0 });
+      expect(next.completion).toBeNull();
+      const resolved = await run(p, { retryAmbiguous: true });
+      expect(resolved.receipt.counts).toMatchObject({ journal_installed_skipped: 2, installed: 1, ambiguous_retried: 1, journal_installed_reverified: 2, journal_installed_regressed: 0 });
+      expect(resolved.completion).not.toBeNull();
+    });
+
+    test('retries stop at the time budget before an unpaid re-run, and on abort before a paid re-install (reservation kept open)', async () => {
+      const a = await plan(await migratedSource(2));
+      let clock = 0;
+      const seal = faultTransactions(inStack('installPageProjection'), '40P01', 1);
+      let timed;
+      try { timed = await run(a, { now: () => clock, maxMinutes: 1, transientRetry: { sleep: async () => { clock = 120_000; }, random: () => 0 } }); }
+      finally { seal.restore(); }
+      expect(timed.stopReason).toBe('time_budget');
+      expect(timed.receipt.counts).toMatchObject({ transient_retries: 1, installed: 0 });
+      expect(calls).toBe(0);
+      const b = await plan(await migratedSource(1));
+      const abort = new AbortController();
+      const install = faultTransactions(inStack('installPageEmbeddings'), '40P01', 1);
+      let aborted;
+      try { aborted = await run(b, { signal: abort.signal, transientRetry: { sleep: async () => { abort.abort(new Error('operator')); }, random: () => 0 } }); }
+      finally { install.restore(); }
+      expect(aborted.stopReason).toBe('aborted');
+      expect(calls).toBe(1);
+      const open = openReservations(loadJournal(b.dir, b.sha256));
+      expect(open).toHaveLength(1);
+      expect(open[0].error_class).toBe('cancelled');
     });
   });
 }

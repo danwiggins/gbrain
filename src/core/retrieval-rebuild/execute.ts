@@ -95,7 +95,9 @@ const finite = (n: unknown, max: number) => typeof n === 'number' && Number.isFi
 interface Ctx { engine: BrainEngine; plan: RebuildPlan; planSha: string; profile: RebuildProfile; journal: JournalState; window: number;
   tracker: BudgetTracker; cap: number; cpt: number; pacer: DbPacer; opts: RunOptions; counts: Counts;
   heartbeat: LockHeartbeat; signal: AbortSignal; sources: string[]; ambiguous: Map<number, ReturnType<typeof openReservations>>;
-  quarantined: Set<number>; quarantineNow: Set<number>; pageRetried: boolean; transientSkipped: TransientSkip[] }
+  quarantined: Set<number>; quarantineNow: Set<number>; pageRetried: boolean; transientSkipped: TransientSkip[];
+  /** Window clock: a retry never starts an unpaid step past the time budget. */
+  now: () => number; deadline: number }
 
 /** Re-proven before every seal and before EVERY provider send: lock refreshed
  * within its TTL, pause switch, no live cycle/sync writer, operator abort. */
@@ -141,12 +143,25 @@ class TransientExhausted extends Error {
 /** The step's own guard refused before a retry (same stop the unretried path would take). */
 class RetryStopped extends Error { constructor(readonly reason: StopReason) { super(`retry stopped: ${reason}`); } }
 
+type RetryGuard = () => Promise<StopReason | null> | StopReason | null;
+/**
+ * Before every re-run (never before a first attempt, so the unretried cadence
+ * is unchanged): abort and a lost source lock always stop; the time budget
+ * stops an UNPAID step. The paid install is the exception on time: its vectors
+ * are already paid for and the CAS install is short, so it may finish past the
+ * deadline exactly as a first attempt may (the base window checks time only
+ * between targets).
+ */
+const retryHalt = (ctx: Ctx, paid: boolean): StopReason | null =>
+  halted(ctx) ?? (!paid && ctx.now() >= ctx.deadline ? 'time_budget' : null);
+
 /**
  * Runs ONE page transaction (or read), re-running it only on a transient
- * SQLSTATE. `guard` is re-proven after each backoff, before the re-run.
+ * SQLSTATE. After each backoff, before the re-run: the common retry halt, then
+ * the step's own `guard` (the gate its first attempt passed).
  */
 async function transientRetry<T>(ctx: Ctx, step: string, fn: () => Promise<T>,
-  guard?: () => Promise<StopReason | null> | StopReason | null): Promise<T> {
+  guard?: RetryGuard, paid = false): Promise<T> {
   const seam = ctx.opts.transientRetry;
   const attempts = seam?.attempts ?? TRANSIENT_ATTEMPTS;
   for (let attempt = 1; ; attempt++) {
@@ -158,7 +173,7 @@ async function transientRetry<T>(ctx: Ctx, step: string, fn: () => Promise<T>,
       if (!ctx.pageRetried) { ctx.pageRetried = true; ctx.counts.transient_retried_pages++; }
       const ms = transientBackoffMs(attempt, (seam?.random ?? Math.random)());
       await (seam?.sleep ?? (wait => new Promise<void>(resolve => setTimeout(resolve, wait))))(ms);
-      const stop = guard ? await guard() : null;
+      const stop = retryHalt(ctx, paid) ?? (guard ? await guard() : null);
       if (stop) throw new RetryStopped(stop);
     }
   }
@@ -342,7 +357,7 @@ async function rebuildTarget(ctx: Ctx, target: PlanTarget): Promise<Outcome | St
   try {
     // Only the install transaction is re-run (with the same vectors); the provider is never called again here.
     installed = await transientRetry(ctx, 'embedding_install', () => installPageEmbeddings(ctx.engine, prepared, chunks.map((c, i) => ({ chunk_index: c.chunk_index,
-      chunk_text: c.chunk_text, chunk_source: c.chunk_source, embedding: vectors![i], model: ctx.profile.model })), ctx.profile.signature), () => halted(ctx));
+      chunk_text: c.chunk_text, chunk_source: c.chunk_source, embedding: vectors![i], model: ctx.profile.model })), ctx.profile.signature), undefined, true);
   } catch (error) {
     if (error instanceof RetryStopped) { keepOpen('cancelled', `cancelled_${error.reason}`); return error.reason; }
     if (error instanceof TransientExhausted) {
@@ -366,6 +381,8 @@ async function rebuildTarget(ctx: Ctx, target: PlanTarget): Promise<Outcome | St
 async function visitTarget(ctx: Ctx, target: PlanTarget): Promise<Outcome | StopReason> {
   ctx.pageRetried = false;
   try { return await rebuildTarget(ctx, target); } catch (error) {
+    // A retry halted before any reservation of this page (reads, seal, signature install).
+    if (error instanceof RetryStopped) return error.reason;
     if (!(error instanceof TransientExhausted)) throw error;
     const [sourceId, slug, pageId, revision] = target;
     const skip: TransientSkip = { page_id: pageId, source_id: sourceId, slug, step: error.step, sqlstate: error.sqlstate, attempts: error.attempts };
@@ -458,7 +475,7 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
     const ambiguous = new Map<number, ReturnType<typeof openReservations>>();
     for (const r of openReservations(journal)) ambiguous.set(r.page_id, [...(ambiguous.get(r.page_id) ?? []), r]);
     const ctx: Ctx = { engine, plan, planSha: opts.planSha256, profile, journal, window, tracker, cap, cpt: charsPerToken(profile.model), pacer, opts, counts,
-      heartbeat, signal, sources, ambiguous, quarantined: quarantinedPages(journal), quarantineNow, pageRetried: false, transientSkipped: [] };
+      heartbeat, signal, sources, ambiguous, quarantined: quarantinedPages(journal), quarantineNow, pageRetried: false, transientSkipped: [], now, deadline };
     appendJournal(journal, { kind: 'window_start', plan_sha256: opts.planSha256, window, max_usd: opts.maxUsd, window_cap_usd: cap,
       cumulative_before_usd: before, max_minutes: opts.maxMinutes, driver_fingerprint: opts.driver.fingerprint, adoption: plan.adoption.enabled,
       unsettled_reservations: journal.unsettled.length, retry_ambiguous: opts.retryAmbiguous === true });
@@ -493,7 +510,10 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
     }
     // A completion candidate re-proves every passed-over target in bulk first;
     // any that no longer holds is visited like a pending target.
-    if (stopReason === 'targets_exhausted' && passedOver.length) {
+    // Only when nothing already known blocks completion (no ambiguous or
+    // paid-uninstalled page, no transient skip); passed-over pages hold none.
+    if (stopReason === 'targets_exhausted' && passedOver.length && counts.paid_not_installed === 0 && counts.ambiguous_attempt === 0
+      && counts.transient_skipped === 0 && openReservations(journal).length === 0) {
       const regressed = await regressedTargets(engine, passedOver, profile);
       counts.journal_installed_reverified = passedOver.length; counts.journal_installed_regressed = regressed.length;
       for (const target of regressed) {
