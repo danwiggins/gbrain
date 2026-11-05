@@ -502,11 +502,11 @@ export function recordWindowFailure(dir: string, planSha256: string, plan: Rebui
     const journal = st.journal ?? loadJournal(dir, planSha256);
     const window = st.window ?? journal.windows + 1;
     appendJournal(journal, { kind: 'window_failed', plan_sha256: planSha256, window, step: failure.step, sqlstate: failure.sqlstate,
-      attempts: failure.attempts, message: failure.message.slice(0, 500), counts: st.counts });
+      attempts: failure.attempts, message: failure.message.slice(0, 500), counts: structuredClone(st.counts) });
     const receipt = { format: WINDOW_FORMAT, plan_sha256: planSha256, window, generated_at: new Date().toISOString(), driver: extra.driver,
       database: plan.database, profile: plan.profile, price: plan.price, adoption: plan.adoption,
       started_at: st.started === null ? null : new Date(st.started).toISOString(), stop_reason: 'failed', failure, targets: plan.targets.length,
-      counts: st.counts, spend: { cap_usd: extra.maxUsd, cumulative_policy_usd: cumulativeUsd(journal), settled_policy_usd: journal.settledUsd,
+      counts: structuredClone(st.counts), spend: { cap_usd: extra.maxUsd, cumulative_policy_usd: cumulativeUsd(journal), settled_policy_usd: journal.settledUsd,
         unsettled_reserved_usd: journal.unsettledUsd, unsettled_reservations: journal.unsettled.length },
       ambiguous_attempts: openReservations(journal), transient_skipped_pages: st.transientSkipped,
       quarantined_pages: [...quarantinedPages(journal)].sort((a, b) => a - b), readiness: null, journal: journalDigest(journal),
@@ -653,7 +653,9 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
       && counts.transient_skipped === 0;
     const receipt = { format: WINDOW_FORMAT, plan_sha256: opts.planSha256, window, generated_at: new Date().toISOString(),
       driver: opts.driver, database: plan.database, profile, price: plan.price, adoption: plan.adoption, retry_ambiguous: opts.retryAmbiguous === true,
-      started_at: new Date(started).toISOString(), stop_reason: stopReason, targets: plan.targets.length, counts,
+      started_at: new Date(started).toISOString(), stop_reason: stopReason, targets: plan.targets.length,
+      // A snapshot: a later status_end retry must not change the counters of a receipt already written.
+      counts: structuredClone(counts),
       spend: { cap_usd: opts.maxUsd, window_cap_usd: cap, window_policy_usd: tracker.totalSpent, cumulative_policy_usd: after,
         settled_policy_usd: journal.settledUsd, unsettled_reserved_usd: journal.unsettledUsd, unsettled_reservations: journal.unsettled.length },
       ambiguous_attempts: ambiguousOpen, transient_skipped_pages: ctx.transientSkipped, quarantine_requested: opts.quarantine ?? [],

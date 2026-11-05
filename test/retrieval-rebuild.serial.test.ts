@@ -1007,6 +1007,20 @@ for (const kind of ['pglite', 'postgres'] as const) {
       expect(statusWrite.state.fired).toBe(1);
       expect(second.completion).not.toBeNull();
       expect(second.receipt.counts).toMatchObject({ startup_retries: 1, installed: 1 });
+      // A retry of the final status write leaves the written receipt and the returned one identical.
+      const r = await plan(await migratedSource(1));
+      let third;
+      const target = engine as unknown as { setConfig: BrainEngine['setConfig'] };
+      const orig = Object.getPrototypeOf(engine).setConfig as BrainEngine['setConfig'];
+      let writes = 0;
+      target.setConfig = async function (this: BrainEngine, key: string, value: string) {
+        if (key === REBUILD_STATUS_KEY && ++writes === 2) throw Object.assign(new Error('deadlock detected'), { code: '40P01' });
+        return orig.call(this, key, value);
+      } as BrainEngine['setConfig'];
+      try { third = await run(r, { transientRetry: fastRetry }); } finally { delete (target as { setConfig?: unknown }).setConfig; }
+      expect(writes).toBe(3);
+      expect(third.receipt.counts).toMatchObject({ startup_retries: 0 });
+      expect(readFileSync(third.receiptPath, 'utf8')).toBe(JSON.stringify(third.receipt, null, 2) + '\n');
     });
 
     test('a window-start step past the bound: window_failed journaled, failure receipt with numeric counters, next window resumes', async () => {
