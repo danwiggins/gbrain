@@ -946,6 +946,16 @@ for (const kind of ['pglite', 'postgres'] as const) {
       expect(await activeVectors(sourceId)).toEqual({ n: 6, ok: 6 });
     });
 
+    test('the bulk re-proof stops at the time budget before its read and records no re-proof', async () => {
+      const { p } = await partlyInstalled(3, 2);
+      // One clock read per halt check: the window starts, visits page-2, then time runs out before the bulk read.
+      let t = 0; const clock = () => t;
+      const done = await run(p, { now: clock, maxMinutes: 1, boundary: name => { if (name === 'after_install') t = 120_000; } });
+      expect(done.stopReason).toBe('time_budget');
+      expect(done.receipt.counts).toMatchObject({ installed: 1, journal_installed_skipped: 2, journal_installed_reverified: 0 });
+      expect(done.completion).toBeNull();
+    });
+
     test('a journal-installed page is still subject to an operator quarantine', async () => {
       const { p } = await partlyInstalled(3, 2);
       const q = await run(p, { quarantine: ['page-0'] });

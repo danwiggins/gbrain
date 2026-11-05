@@ -401,10 +401,14 @@ async function visitTarget(ctx: Ctx, target: PlanTarget): Promise<Outcome | Stop
  * superset of what rebuildTarget would act on; each returned target is visited
  * by rebuildTarget, which stays the authority. Bulk: 1,000 targets per read.
  */
-async function regressedTargets(engine: BrainEngine, targets: PlanTarget[], profile: RebuildProfile): Promise<PlanTarget[]> {
+async function regressedTargets(engine: BrainEngine, targets: PlanTarget[], profile: RebuildProfile,
+  halt: () => StopReason | null): Promise<PlanTarget[] | StopReason> {
   const col = quoteIdentifier(profile.column.name);
   const out: PlanTarget[] = [];
   for (let i = 0; i < targets.length; i += 1000) {
+    // Abort, a lost lock or the time budget stops before the next bulk read.
+    const stop = halt();
+    if (stop) return stop;
     const batch = targets.slice(i, i + 1000);
     const rows = await engine.executeRaw<{ id: number | string }>(`SELECT t.id FROM unnest($1::bigint[],$4::text[],$5::text[],$6::text[]) AS t(id,rev,source_id,slug)
       WHERE NOT EXISTS (SELECT 1 FROM pages p JOIN sources s ON s.id=p.source_id
@@ -516,9 +520,10 @@ export async function runRebuildWindow(engine: BrainEngine, opts: RunOptions): P
     if (stopReason === 'targets_exhausted') stopReason = halted(ctx) ?? stopReason;
     if (stopReason === 'targets_exhausted' && passedOver.length && counts.paid_not_installed === 0 && counts.ambiguous_attempt === 0
       && counts.transient_skipped === 0 && openReservations(journal).length === 0) {
-      const regressed = await regressedTargets(engine, passedOver, profile);
-      counts.journal_installed_reverified = passedOver.length; counts.journal_installed_regressed = regressed.length;
-      for (const target of regressed) {
+      const regressed = await regressedTargets(engine, passedOver, profile, halt);
+      if (typeof regressed === 'string') stopReason = regressed;
+      else { counts.journal_installed_reverified = passedOver.length; counts.journal_installed_regressed = regressed.length; }
+      for (const target of typeof regressed === 'string' ? [] : regressed) {
         const stop = halt();
         if (stop) { stopReason = stop; break; }
         const outcome = await visit(target);
