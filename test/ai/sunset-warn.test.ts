@@ -14,6 +14,7 @@ import {
   resetGateway,
   rerank,
   __setRerankTransportForTests,
+  __setSunsetClockForTests,
   _resetSunsetWarningsForTest,
 } from '../../src/core/ai/gateway.ts';
 
@@ -28,6 +29,8 @@ let stderrChunks: string[] = [];
 let origWrite: typeof process.stderr.write;
 
 beforeEach(() => {
+  // Exercise the warning period. After September 4 the gateway rejects this provider.
+  __setSunsetClockForTests(() => new Date('2026-09-01T00:00:00Z'));
   _resetSunsetWarningsForTest();
   stderrChunks = [];
   origWrite = process.stderr.write.bind(process.stderr);
@@ -45,6 +48,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  __setSunsetClockForTests(null);
   process.stderr.write = origWrite;
   __setRerankTransportForTests(null);
   _resetSunsetWarningsForTest();
