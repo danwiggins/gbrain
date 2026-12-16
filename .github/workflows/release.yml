@@ -32,9 +32,11 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+# Only trusted refs use RunsOn. Fork pull requests keep GitHub-hosted runners.
+# Clear CI_LINUX_RUNNER_8CPU to restore hosted execution for every job.
 jobs:
   version:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNNER_8CPU == 'runs-on' && format('runs-on={0}/runner=2cpu-linux-x64', github.run_id) || 'ubuntu-latest' }}
     timeout-minutes: 10
     outputs:
       version: ${{ steps.v.outputs.version }}
@@ -42,6 +44,8 @@ jobs:
       template_tree_hash: ${{ steps.v.outputs.template_tree_hash }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          persist-credentials: false
       - id: v
         name: Read VERSION and check for an existing complete release
         env:
